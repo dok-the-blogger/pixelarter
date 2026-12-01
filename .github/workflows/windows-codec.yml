@@ -1,0 +1,38 @@
+name: Windows imaging codec
+
+on:
+  pull_request:
+    paths:
+      - 'windows/**'
+      - 'examples/*.pixelart'
+      - 'src/pixelarter/palette/registry.py'
+      - '.github/workflows/windows-codec.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'windows/**'
+      - 'examples/*.pixelart'
+      - 'src/pixelarter/palette/registry.py'
+      - '.github/workflows/windows-codec.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installed-codec:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build x64 codec and installer
+        shell: pwsh
+        run: ./windows/build.ps1
+      - name: Verify installed WIC pixels, Explorer thumbnail and removal
+        shell: pwsh
+        run: ./windows/tests/installed.ps1
+      - name: Upload tested MSI
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pixelarter-Windows-x64
+          path: build/windows/Pixelarter-Windows-x64.msi
+          if-no-files-found: error

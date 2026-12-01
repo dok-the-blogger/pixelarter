@@ -69,6 +69,14 @@ The format supports two main palette modes:
 
 For more details, see the [Format Specification](docs/pixelart_format.md).
 
+### Open .pixelart images in Windows
+
+On Windows x64, install **Pixelarter-Windows-x64.msi** to see Explorer thumbnails
+and open the original files in Windows Imaging Component (WIC) viewers.
+Download the installer from the artifact of a green
+[Windows imaging codec build](https://github.com/dok-the-blogger/pixelarter/actions/workflows/windows-codec.yml).
+See [Windows installation and compatibility](windows/README.md).
+
 ### CLI Usage
 
 The project includes a unified CLI to interact with `.pixelart` files and PNG images.

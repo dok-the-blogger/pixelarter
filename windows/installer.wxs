@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?define Decoder = "{219D2A7A-508A-4719-A3C8-226D13624894}" ?>
+  <?define DecoderCategory = "{7ED96837-96F0-4812-B211-F13C24117ED3}" ?>
+  <?define ThumbnailInterface = "{E357FCCD-A995-4576-B01F-234630154E96}" ?>
+  <?define WicThumbnailProvider = "{C7657C4A-9F68-40FA-A4DF-96BC08EB3551}" ?>
+  <Product Id="*" Name="Pixelarter Windows Imaging Codec (x64)" Language="1033"
+           Version="0.1.0" Manufacturer="Pixelarter" UpgradeCode="{17D1282F-5343-4A66-85CD-71736260DA8B}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"/>
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer Pixelarter codec is installed."/>
+    <MediaTemplate EmbedCab="yes"/>
+
+    <Property Id="PHOTOVIEWER">
+      <DirectorySearch Id="PhotoViewerDir" Path="[ProgramFiles64Folder]Windows Photo Viewer" Depth="0">
+        <FileSearch Id="PhotoViewerFile" Name="PhotoViewer.dll"/>
+      </DirectorySearch>
+    </Property>
+    <Property Id="EXISTINGPROGID">
+      <RegistrySearch Id="ExistingProgId" Root="HKCR" Key=".pixelart" Type="raw" Win64="yes"/>
+    </Property>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Pixelarter Imaging Codec">
+          <Component Id="Codec" Guid="{3159F9B4-0125-49C8-9B8D-8B1005F3A5ED}" Win64="yes">
+            <File Id="DecoderFile" Source="$(var.Stage)\PixelArtCodec.dll" KeyPath="yes"/>
+            <File Id="ProjectLicense" Source="$(var.Stage)\pixelarter-LICENSE.txt"/>
+            <File Id="ParserLicense" Source="$(var.Stage)\yyjson-LICENSE.txt"/>
+            <RegistryKey Root="HKLM" Key="Software\Classes\CLSID\$(var.Decoder)">
+              <RegistryValue Type="string" Value="Pixel Art v1 decoder"/>
+              <RegistryValue Name="FriendlyName" Type="string" Value="Pixel Art v1 decoder"/>
+              <RegistryValue Name="Author" Type="string" Value="Pixelarter"/>
+              <RegistryValue Name="Vendor" Type="string" Value="{9ED1FD63-DAD1-4230-97F8-4A71BC5F2812}"/>
+              <RegistryValue Name="ContainerFormat" Type="string" Value="{EBC71424-2CA8-4B9F-8B45-B6D191873337}"/>
+              <RegistryValue Name="Version" Type="string" Value="0.1.0.0"/>
+              <RegistryValue Name="SpecVersion" Type="string" Value="1.0.0.0"/>
+              <RegistryValue Name="MimeTypes" Type="string" Value="image/x-pixelart"/>
+              <RegistryValue Name="FileExtensions" Type="string" Value=".pixelart"/>
+              <RegistryValue Name="SupportLossless" Type="integer" Value="1"/>
+              <RegistryValue Name="ArbitrationPriority" Type="integer" Value="0"/>
+              <RegistryKey Key="InprocServer32">
+                <RegistryValue Type="string" Value="[#DecoderFile]"/>
+                <RegistryValue Name="ThreadingModel" Type="string" Value="Both"/>
+              </RegistryKey>
+              <RegistryKey Key="Formats\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}" ForceCreateOnInstall="yes"/>
+              <!-- JSON has no fixed magic. These are candidate prefixes only.
+                   Both QueryCapability and Initialize validate the complete v1 document. -->
+              <RegistryKey Key="Patterns\0">
+                <RegistryValue Name="Position" Type="integer" Value="0"/>
+                <RegistryValue Name="Length" Type="integer" Value="1"/>
+                <RegistryValue Name="Pattern" Type="binary" Value="7B"/>
+                <RegistryValue Name="Mask" Type="binary" Value="FF"/>
+              </RegistryKey>
+              <RegistryKey Key="Patterns\1">
+                <RegistryValue Name="Position" Type="integer" Value="0"/>
+                <RegistryValue Name="Length" Type="integer" Value="1"/>
+                <RegistryValue Name="Pattern" Type="binary" Value="20"/>
+                <RegistryValue Name="Mask" Type="binary" Value="FF"/>
+              </RegistryKey>
+              <RegistryKey Key="Patterns\2">
+                <RegistryValue Name="Position" Type="integer" Value="0"/>
+                <RegistryValue Name="Length" Type="integer" Value="1"/>
+                <RegistryValue Name="Pattern" Type="binary" Value="09"/>
+                <RegistryValue Name="Mask" Type="binary" Value="FF"/>
+              </RegistryKey>
+              <RegistryKey Key="Patterns\3">
+                <RegistryValue Name="Position" Type="integer" Value="0"/>
+                <RegistryValue Name="Length" Type="integer" Value="1"/>
+                <RegistryValue Name="Pattern" Type="binary" Value="0A"/>
+                <RegistryValue Name="Mask" Type="binary" Value="FF"/>
+              </RegistryKey>
+              <RegistryKey Key="Patterns\4">
+                <RegistryValue Name="Position" Type="integer" Value="0"/>
+                <RegistryValue Name="Length" Type="integer" Value="1"/>
+                <RegistryValue Name="Pattern" Type="binary" Value="0D"/>
+                <RegistryValue Name="Mask" Type="binary" Value="FF"/>
+              </RegistryKey>
+              <RegistryKey Key="Patterns\5">
+                <RegistryValue Name="Position" Type="integer" Value="0"/>
+                <RegistryValue Name="Length" Type="integer" Value="3"/>
+                <RegistryValue Name="Pattern" Type="binary" Value="EFBBBF"/>
+                <RegistryValue Name="Mask" Type="binary" Value="FFFFFF"/>
+              </RegistryKey>
+            </RegistryKey>
+            <RegistryKey Root="HKLM" Key="Software\Classes\CLSID\$(var.DecoderCategory)\Instance\$(var.Decoder)">
+              <RegistryValue Name="CLSID" Type="string" Value="$(var.Decoder)"/>
+              <RegistryValue Name="FriendlyName" Type="string" Value="Pixel Art v1 decoder"/>
+            </RegistryKey>
+            <RegistryKey Root="HKLM" Key="Software\Classes\.pixelart">
+              <RegistryValue Name="Content Type" Type="string" Value="image/x-pixelart"/>
+              <RegistryValue Name="PerceivedType" Type="string" Value="image"/>
+              <RegistryKey Key="ShellEx\$(var.ThumbnailInterface)">
+                <RegistryValue Type="string" Value="$(var.WicThumbnailProvider)"/>
+              </RegistryKey>
+            </RegistryKey>
+            <RegistryValue Root="HKLM" Key="Software\Classes\SystemFileAssociations\.pixelart\ShellEx\$(var.ThumbnailInterface)"
+                           Type="string" Value="$(var.WicThumbnailProvider)"/>
+            <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Explorer\KindMap" Name=".pixelart" Type="string" Value="picture"/>
+          </Component>
+          <Component Id="StockViewer" Guid="{3B455D0B-D190-4F82-A356-A6D5AC06C6D2}" Win64="yes">
+            <Condition>PHOTOVIEWER</Condition>
+            <RegistryValue Root="HKLM" Key="Software\Classes\Pixelarter.Image" Type="string" Value="Pixel Art image" KeyPath="yes"/>
+            <RegistryValue Root="HKLM" Key="Software\Classes\Pixelarter.Image\shell\open\command" Type="string"
+                           Value="&quot;[System64Folder]rundll32.exe&quot; &quot;[ProgramFiles64Folder]Windows Photo Viewer\PhotoViewer.dll&quot;,ImageView_Fullscreen &quot;%1&quot;"/>
+            <RegistryValue Root="HKLM" Key="Software\Classes\.pixelart\OpenWithProgids" Name="Pixelarter.Image" Type="string" Value=""/>
+          </Component>
+          <Component Id="InitialAssociation" Guid="{77775871-6E5C-4CE0-9C36-FBD9CFB3CB70}" Win64="yes">
+            <Condition>PHOTOVIEWER AND (NOT EXISTINGPROGID OR EXISTINGPROGID = "Pixelarter.Image")</Condition>
+            <RegistryValue Root="HKLM" Key="Software\Classes\.pixelart" Type="string" Value="Pixelarter.Image" KeyPath="yes"/>
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Imaging" Title="Pixel Art image support" Level="1">
+      <ComponentRef Id="Codec"/>
+      <ComponentRef Id="StockViewer"/>
+      <ComponentRef Id="InitialAssociation"/>
+    </Feature>
+  </Product>
+</Wix>

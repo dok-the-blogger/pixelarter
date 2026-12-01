@@ -27,7 +27,7 @@ my_asset.preview.png
 
 You can generate sidecar previews manually via the `preview-sidecar` command, or automatically during import/ingest by supplying the `--write-preview` flag.
 
-## Why Not Native Plugins Yet?
-While it's possible to build native plugins (e.g., for IrfanView) to read `.pixelart` files directly, this adds significant maintenance and limits interoperability across different tools. Using sidecar PNG previews ensures maximum compatibility across **all** tools, cloud storage previews, and chat applications with virtually zero integration cost.
-
-Native integrations are left as a future direction once the format thoroughly matures.
+## Native Windows support
+The optional [Windows imaging codec](../windows/README.md) lets Explorer display
+thumbnails and WIC-based desktop applications read the logical image directly.
+PNG previews remain useful for sharing files and for viewers on other platforms.
