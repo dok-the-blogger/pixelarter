@@ -145,9 +145,9 @@ public:
     HRESULT STDMETHODCALLTYPE GetThumbnail(IWICBitmapSource** result) override {
         if (!result) return E_POINTER;
         *result = nullptr;
-        constexpr UINT extent = 256;
         const UINT longest = std::max(image_.width, image_.height);
         const auto scaled = [longest](UINT n) -> UINT {
+            constexpr UINT extent = 256;
             if (longest <= extent) return n * (extent / longest);
             return std::max(1u, static_cast<UINT>(std::uint64_t(n) * extent / longest));
         };
