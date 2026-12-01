@@ -27,7 +27,21 @@ jobs:
       - name: Build x64 codec and installer
         shell: pwsh
         run: ./windows/build.ps1
-      - name: Verify installed WIC pixels, Explorer thumbnail and removal
+      - name: Check out the previous installer for the upgrade test
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: build/previous-source
+      - name: Verify upgrade from the base of the pull request
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          $baseline = Join-Path $env:RUNNER_TEMP 'pixelarter-baseline'
+          ./build/previous-source/windows/build.ps1 -BuildDir $baseline
+          ./windows/tests/installed.ps1 -PreviousMsi (Join-Path $baseline 'Pixelarter-Windows-x64.msi')
+      - name: Verify fresh installation, decoding, Shell opening and removal
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: ./windows/tests/installed.ps1
       - name: Upload tested MSI

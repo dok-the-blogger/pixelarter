@@ -5,7 +5,7 @@
   <?define ThumbnailInterface = "{E357FCCD-A995-4576-B01F-234630154E96}" ?>
   <?define WicThumbnailProvider = "{C7657C4A-9F68-40FA-A4DF-96BC08EB3551}" ?>
   <Product Id="*" Name="Pixelarter Windows Imaging Codec (x64)" Language="1033"
-           Version="0.1.0" Manufacturer="Pixelarter" UpgradeCode="{17D1282F-5343-4A66-85CD-71736260DA8B}">
+           Version="0.1.1" Manufacturer="Pixelarter" UpgradeCode="{17D1282F-5343-4A66-85CD-71736260DA8B}">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"/>
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer Pixelarter codec is installed."/>
     <MediaTemplate EmbedCab="yes"/>
@@ -100,8 +100,9 @@
           <Component Id="StockViewer" Guid="{3B455D0B-D190-4F82-A356-A6D5AC06C6D2}" Win64="yes">
             <Condition>PHOTOVIEWER</Condition>
             <RegistryValue Root="HKLM" Key="Software\Classes\Pixelarter.Image" Type="string" Value="Pixel Art image" KeyPath="yes"/>
+            <!-- ImageView_Fullscreen consumes the entire remaining string as the filename. -->
             <RegistryValue Root="HKLM" Key="Software\Classes\Pixelarter.Image\shell\open\command" Type="string"
-                           Value="&quot;[System64Folder]rundll32.exe&quot; &quot;[ProgramFiles64Folder]Windows Photo Viewer\PhotoViewer.dll&quot;,ImageView_Fullscreen &quot;%1&quot;"/>
+                           Value="&quot;[System64Folder]rundll32.exe&quot; &quot;[ProgramFiles64Folder]Windows Photo Viewer\PhotoViewer.dll&quot;,ImageView_Fullscreen %1"/>
             <RegistryValue Root="HKLM" Key="Software\Classes\.pixelart\OpenWithProgids" Name="Pixelarter.Image" Type="string" Value=""/>
           </Component>
           <Component Id="InitialAssociation" Guid="{77775871-6E5C-4CE0-9C36-FBD9CFB3CB70}" Win64="yes">
