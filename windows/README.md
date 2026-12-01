@@ -9,7 +9,9 @@ Where classic Windows Photo Viewer is installed, setup registers it as an open
 option and supplies an initial association for an unassociated extension.
 An existing preferred viewer can be changed using **Open with**. Modern Microsoft
 Photos and other viewers may filter extensions or use their own decoding engines.
-The Windows test exercises WIC and the Explorer Shell thumbnail API.
+If version 0.1.0 shows thumbnails but double-clicking a file opens no window,
+install version 0.1.1 or later over it. The updated association passes the
+filename to classic Photo Viewer in the form its entry point expects.
 
 To uninstall, open **Settings → Apps → Installed apps** and remove
 **Pixelarter Windows Imaging Codec (x64)**. Open a new viewer process after a
