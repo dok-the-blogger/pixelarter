@@ -1,47 +1,145 @@
+import json
 import os
+import subprocess
+import sys
 
 import numpy as np
 from PIL import Image
 
 from pixelarter.ingest.models import Verdict
 from pixelarter.ingest.pipeline import inspect_image, process_ingest
+from pixelarter.palette.registry import DB16
+
+
+def _hex_to_rgba(hex_str: str) -> list[int]:
+    h = hex_str.lstrip("#")
+    return [int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 255]
+
+
+def _make_clean_pixelart() -> np.ndarray:
+    data = np.zeros((16, 16, 4), dtype=np.uint8)
+    data[:, :, 3] = 255
+    data[0:8, 0:8, 0] = 255
+    data[8:16, 8:16, 2] = 255
+    data[2, 10, 1] = 255
+    data[10, 2, 1] = 255
+    return data
+
+
+def _make_upscaled_pixelart() -> np.ndarray:
+    data = np.zeros((4, 4, 4), dtype=np.uint8)
+    data[:, :, 3] = 255
+    data[0:2, 0:2] = [255, 0, 0, 255]
+    data[0:2, 2:4] = [0, 255, 0, 255]
+    data[2:4, 0:2] = [0, 0, 255, 255]
+    data[2:4, 2:4] = [255, 255, 0, 255]
+    return data
+
+
+def _make_upscaled_8x() -> np.ndarray:
+    base = np.zeros((4, 4, 4), dtype=np.uint8)
+    base[:, :, 3] = 255
+    base[0:2, 0:2] = [255, 0, 0, 255]
+    base[0:2, 2:4] = [0, 255, 0, 255]
+    base[2:4, 0:2] = [0, 0, 255, 255]
+    base[2:4, 2:4] = [255, 255, 0, 255]
+    base[1, 2] = [255, 255, 255, 255]
+    return np.repeat(np.repeat(base, 8, axis=0), 8, axis=1)
+
+
+def _make_shifted_grid() -> np.ndarray:
+    base = np.zeros((4, 4, 4), dtype=np.uint8)
+    base[:, :, 3] = 255
+    for y in range(4):
+        for x in range(4):
+            base[y, x] = [255, 0, 0, 255] if (x + y) % 2 == 0 else [0, 0, 255, 255]
+    up = np.repeat(np.repeat(base, 4, axis=0), 4, axis=1)
+    return up[1:, 1:].copy()
+
+
+def _make_mixels() -> np.ndarray:
+    base = np.zeros((8, 8, 4), dtype=np.uint8)
+    base[:, :, 3] = 255
+    for y in range(8):
+        for x in range(8):
+            base[y, x] = [220, 40, 40, 255] if (x + y) % 2 == 0 else [40, 40, 220, 255]
+    data = np.repeat(np.repeat(base, 4, axis=0), 4, axis=1)
+    data[5, 5] = [255, 255, 0, 255]
+    data[6, 5] = [255, 255, 0, 255]
+    return data
+
+
+def _make_rgb_aa() -> np.ndarray:
+    data = np.full((24, 24, 4), [20, 20, 20, 255], dtype=np.uint8)
+    data[6:18, 6:18] = [220, 220, 220, 255]
+    mid = [120, 120, 120, 255]
+    data[5, 6:18] = mid
+    data[18, 6:18] = mid
+    data[6:18, 5] = mid
+    data[6:18, 18] = mid
+    return data
+
+
+def _make_dirty_alpha() -> np.ndarray:
+    data = np.zeros((16, 16, 4), dtype=np.uint8)
+    data[2:14, 2:14] = [255, 0, 0, 255]
+    data[2, 2:14, 3] = 128
+    return data
+
+
+def _make_orphan_noise() -> np.ndarray:
+    data = np.full((16, 16, 4), [30, 30, 30, 255], dtype=np.uint8)
+    data[0:8, 0:8] = [200, 50, 50, 255]
+    coords = [(1, 10), (3, 12), (5, 14), (10, 1), (12, 3), (14, 5)]
+    for idx, (y, x) in enumerate(coords):
+        data[y, x] = [10 + idx * 35, 200 - idx * 20, 50 + idx * 30, 255]
+    return data
+
+
+def _make_db16_clean() -> np.ndarray:
+    c0, c1, c2 = _hex_to_rgba(DB16[0]), _hex_to_rgba(DB16[6]), _hex_to_rgba(DB16[11])
+    data = np.full((16, 16, 4), c0, dtype=np.uint8)
+    data[0:8, 0:8] = c1
+    data[2, 10] = c2
+    data[10, 2] = c2
+    return data
+
+
+def _make_transparent_border() -> np.ndarray:
+    data = np.zeros((6, 6, 4), dtype=np.uint8)
+    data[1:5, 1:5, :] = [255, 0, 0, 255]
+    return data
+
+
+def _make_noisy_rejected() -> np.ndarray:
+    np.random.seed(42)
+    data = np.random.randint(0, 256, (10, 10, 4), dtype=np.uint8)
+    data[:, :, 3] = 255
+    return data
+
+
+_IMAGE_BUILDERS = {
+    "clean_pixelart": _make_clean_pixelart,
+    "upscaled_pixelart": _make_upscaled_pixelart,
+    "upscaled_8x": _make_upscaled_8x,
+    "shifted_grid": _make_shifted_grid,
+    "mixels": _make_mixels,
+    "rgb_aa": _make_rgb_aa,
+    "dirty_alpha": _make_dirty_alpha,
+    "orphan_noise": _make_orphan_noise,
+    "db16_clean": _make_db16_clean,
+    "transparent_border": _make_transparent_border,
+    "noisy_rejected": _make_noisy_rejected,
+}
 
 
 def create_test_image(filepath, mode="clean_pixelart"):
-    if mode == "clean_pixelart":
-        # 16x16 clean pixel art with discrete regions, no scale
-        data = np.zeros((16, 16, 4), dtype=np.uint8)
-        data[:, :, 3] = 255
-        # Large enough solid block to pass discreteness heuristic
-        data[0:8, 0:8, 0] = 255
-        data[8:16, 8:16, 2] = 255
-        # Add some single pixels to break any scale > 1
-        data[2, 10, 1] = 255
-        data[10, 2, 1] = 255
-    elif mode == "upscaled_pixelart":
-        # 2x upscale of 2x2
-        # So a 4x4 image
-        data = np.zeros((4, 4, 4), dtype=np.uint8)
-        data[:, :, 3] = 255
-        data[0:2, 0:2] = [255, 0, 0, 255]
-        data[0:2, 2:4] = [0, 255, 0, 255]
-        data[2:4, 0:2] = [0, 0, 255, 255]
-        data[2:4, 2:4] = [255, 255, 0, 255]
-    elif mode == "transparent_border":
-        # 6x6 with 4x4 center
-        data = np.zeros((6, 6, 4), dtype=np.uint8)
-        data[1:5, 1:5, :] = [255, 0, 0, 255]
-    elif mode == "noisy_rejected":
-        # Random noise, 10x10 (should have 100 unique colors)
-        np.random.seed(42)
-        data = np.random.randint(0, 256, (10, 10, 4), dtype=np.uint8)
-        data[:, :, 3] = 255 # solid alpha
-    else:
-        raise ValueError("Unknown mode")
-
-    img = Image.fromarray(data, "RGBA")
-    img.save(filepath)
+    if mode not in _IMAGE_BUILDERS:
+        raise ValueError(f"Unknown mode: {mode}")
+    data = _IMAGE_BUILDERS[mode]()
+    Image.fromarray(data, "RGBA").save(filepath)
     return data
+
 
 def test_inspect_clean_pixelart(tmpdir):
     p = os.path.join(tmpdir, "clean.png")
@@ -50,7 +148,12 @@ def test_inspect_clean_pixelart(tmpdir):
     res = inspect_image(data)
     assert res.verdict == Verdict.ACCEPTED
     assert res.score == 100
+    assert res.pixel_perfect is True
+    assert res.has_mixels is False
+    assert res.has_rgb_antialiasing is False
+    assert res.grid_phase_offset is None
     assert len(res.suggested_normalizations) == 0
+
 
 def test_inspect_upscaled_pixelart(tmpdir):
     p = os.path.join(tmpdir, "upscaled.png")
@@ -60,6 +163,99 @@ def test_inspect_upscaled_pixelart(tmpdir):
     assert res.verdict == Verdict.ACCEPTED_WITH_NORMALIZATION
     assert res.suspected_integer_scale == 2
     assert "collapse_integer_upscale" in res.suggested_normalizations
+    assert res.pixel_perfect is False
+
+
+def test_inspect_upscaled_8x_and_allow_upscale(tmpdir):
+    p = os.path.join(tmpdir, "upscaled_8x.png")
+    data = create_test_image(p, "upscaled_8x")
+
+    # Default max_scale=16 detects 8x
+    res_strict = inspect_image(data, strict=True)
+    assert res_strict.suspected_integer_scale == 8
+    assert res_strict.pixel_perfect is False
+    assert res_strict.verdict == Verdict.REJECTED
+
+    # With allow_strict_upscale=True, strict 8x nearest-neighbor passes as pixel-perfect
+    res_allowed = inspect_image(data, strict=True, allow_strict_upscale=True)
+    assert res_allowed.suspected_integer_scale == 8
+    assert res_allowed.pixel_perfect is True
+    assert res_allowed.verdict == Verdict.ACCEPTED_WITH_NORMALIZATION
+
+
+def test_inspect_shifted_grid_rejected(tmpdir):
+    p = os.path.join(tmpdir, "shifted.png")
+    data = create_test_image(p, "shifted_grid")
+
+    res = inspect_image(data, strict=True)
+    assert res.suspected_integer_scale == 4
+    assert res.grid_phase_offset == (3, 3)
+    assert res.pixel_perfect is False
+    assert res.verdict == Verdict.REJECTED
+    assert any("Shifted or cropped" in r for r in res.reasons)
+
+
+def test_inspect_mixels_rejected(tmpdir):
+    p = os.path.join(tmpdir, "mixels.png")
+    data = create_test_image(p, "mixels")
+
+    res = inspect_image(data)
+    assert res.has_mixels is True
+    assert res.pixel_perfect is False
+    assert res.metadata["mixels"]["dominant_scale"] == 4
+    assert any("mixels" in r.lower() for r in res.reasons)
+
+    res_strict = inspect_image(data, strict=True)
+    assert res_strict.verdict == Verdict.REJECTED
+
+
+def test_inspect_rgb_antialiasing_rejected(tmpdir):
+    p = os.path.join(tmpdir, "rgb_aa.png")
+    data = create_test_image(p, "rgb_aa")
+
+    res = inspect_image(data, strict=True)
+    assert res.has_rgb_antialiasing is True
+    assert res.pixel_perfect is False
+    assert res.verdict == Verdict.REJECTED
+    assert res.metadata["rgb_antialiasing"]["aa_pixel_count"] > 0
+    assert any("RGB anti-aliasing" in r for r in res.reasons)
+
+
+def test_inspect_dirty_alpha_strict_rejected(tmpdir):
+    p = os.path.join(tmpdir, "dirty_alpha.png")
+    data = create_test_image(p, "dirty_alpha")
+
+    res = inspect_image(data, strict=True, binarize_alpha_flag=True)
+    assert res.pixel_perfect is False
+    assert res.verdict == Verdict.REJECTED
+
+
+def test_inspect_orphan_noise_strict_rejected(tmpdir):
+    p = os.path.join(tmpdir, "orphans.png")
+    data = create_test_image(p, "orphan_noise")
+
+    res = inspect_image(data, strict=True)
+    assert res.metadata["structure"]["noise_orphan_count"] >= 6
+    assert res.pixel_perfect is False
+    assert res.verdict == Verdict.REJECTED
+
+
+def test_inspect_palette_compliance(tmpdir):
+    p_ok = os.path.join(tmpdir, "db16_clean.png")
+    data_ok = create_test_image(p_ok, "db16_clean")
+    res_ok = inspect_image(data_ok, strict=True, palette_id="pxa-16-v1")
+    assert res_ok.palette_compliant is True
+    assert res_ok.pixel_perfect is True
+    assert res_ok.verdict == Verdict.ACCEPTED
+
+    p_bad = os.path.join(tmpdir, "clean_non_db16.png")
+    data_bad = create_test_image(p_bad, "clean_pixelart")
+    res_bad = inspect_image(data_bad, strict=True, palette_id="pxa-16-v1")
+    assert res_bad.palette_compliant is False
+    assert res_bad.pixel_perfect is False
+    assert res_bad.verdict == Verdict.REJECTED
+    assert res_bad.metadata["palette"]["off_palette_colors"] > 0
+
 
 def test_inspect_transparent_border(tmpdir):
     p = os.path.join(tmpdir, "border.png")
@@ -68,6 +264,8 @@ def test_inspect_transparent_border(tmpdir):
     res = inspect_image(data)
     assert res.verdict == Verdict.ACCEPTED_WITH_NORMALIZATION
     assert "crop_transparent_border" in res.suggested_normalizations
+    assert res.pixel_perfect is False
+
 
 def test_inspect_noisy_rejected(tmpdir):
     p = os.path.join(tmpdir, "noisy.png")
@@ -77,6 +275,8 @@ def test_inspect_noisy_rejected(tmpdir):
     assert res.verdict == Verdict.REJECTED
     assert res.score < 60
     assert res.unique_colors > 50
+    assert res.pixel_perfect is False
+
 
 def test_ingest_upscaled(tmpdir):
     p = os.path.join(tmpdir, "upscaled.png")
@@ -87,10 +287,9 @@ def test_ingest_upscaled(tmpdir):
     assert pixelart is not None
     assert res.verdict == Verdict.ACCEPTED_WITH_NORMALIZATION
     assert "collapse_integer_upscale" in res.applied_normalizations
-
-    # Original was 4x4, scale is 2, so logical is 2x2
     assert pixelart.width == 2
     assert pixelart.height == 2
+
 
 def test_ingest_rejects_noisy(tmpdir):
     p = os.path.join(tmpdir, "noisy.png")
@@ -101,6 +300,7 @@ def test_ingest_rejects_noisy(tmpdir):
     assert pixelart is None
     assert res.verdict == Verdict.REJECTED
 
+
 def test_ingest_force_noisy(tmpdir):
     p = os.path.join(tmpdir, "noisy.png")
     create_test_image(p, "noisy_rejected")
@@ -109,3 +309,64 @@ def test_ingest_force_noisy(tmpdir):
 
     assert pixelart is not None
     assert res.verdict == Verdict.REJECTED
+
+
+def test_cli_check_perfect_and_strict_exit_codes(tmpdir):
+    clean_path = os.path.join(tmpdir, "clean.png")
+    rgb_aa_path = os.path.join(tmpdir, "rgb_aa.png")
+    up8_path = os.path.join(tmpdir, "up8.png")
+    create_test_image(clean_path, "clean_pixelart")
+    create_test_image(rgb_aa_path, "rgb_aa")
+    create_test_image(up8_path, "upscaled_8x")
+
+    # Clean 1x sprite passes check-perfect (exit 0)
+    r_ok = subprocess.run(
+        [sys.executable, "-m", "pixelarter.cli", "check-perfect", clean_path, "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_ok.returncode == 0
+    payload_ok = json.loads(r_ok.stdout)
+    assert payload_ok["pixel_perfect"] is True
+    assert payload_ok["verdict"] == "accepted"
+
+    # RGB-AA fails check-perfect (exit 1)
+    r_fail = subprocess.run(
+        [sys.executable, "-m", "pixelarter.cli", "check-perfect", rgb_aa_path, "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_fail.returncode == 1
+    payload_fail = json.loads(r_fail.stdout)
+    assert payload_fail["pixel_perfect"] is False
+    assert payload_fail["has_rgb_antialiasing"] is True
+
+    # 8x strict upscale fails default check-perfect, passes with --allow-upscale
+    r_up_fail = subprocess.run(
+        [sys.executable, "-m", "pixelarter.cli", "inspect-png", up8_path, "--strict"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_up_fail.returncode == 1
+
+    r_up_ok = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pixelarter.cli",
+            "check-perfect",
+            up8_path,
+            "--allow-upscale",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_up_ok.returncode == 0
+    payload_up = json.loads(r_up_ok.stdout)
+    assert payload_up["pixel_perfect"] is True
+    assert payload_up["suspected_integer_scale"] == 8

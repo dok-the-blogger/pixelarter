@@ -122,13 +122,17 @@ The project includes a unified CLI to interact with `.pixelart` files and PNG im
    pixelarter inspect input.pixelart
    ```
 
-6. **Inspecting a PNG for Ingest Suitability**:
+6. **Inspecting a PNG & Checking Pixel-Art Perfect Compliance**:
    ```bash
    # Analyzes the PNG and prints an inspection report
    pixelarter inspect-png input.png
 
-   # For machine-readable output:
-   pixelarter inspect-png input.png --json
+   # Strict pixel-art perfect check (exit code 0 on pass, 1 on fail):
+   pixelarter check-perfect input.png
+   pixelarter check-perfect input.png --allow-upscale --palette pxa-16-v1 --json
+
+   # Equivalent strict flags on inspect-png:
+   pixelarter inspect-png input.png --strict --json
    ```
 
 7. **Ingesting a PNG (Gatekeeper Pipeline)**:
