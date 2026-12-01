@@ -15,7 +15,7 @@ def cmd_import_png(args):
         save_pixelart(img, args.output)
         print(f"Successfully saved .pixelart to {args.output}")
         if args.write_preview:
-            preview_img = render_preview(img, scale=8) # Default scale 8 for sidecars
+            preview_img = render_preview(img, scale=8)  # Default scale 8 for sidecars
             sidecar_path = get_sidecar_path(args.output)
             preview_img.save(sidecar_path, format="PNG")
             print(f"Successfully saved sidecar preview to {sidecar_path}")
@@ -64,6 +64,56 @@ def cmd_inspect(args):
         sys.exit(1)
 
 
+def _print_list_section(title: str, items: list[str]) -> None:
+    if not items:
+        return
+    print(f"\n{title}:")
+    for item in items:
+        print(f"  - {item}")
+
+
+def _print_png_report(filepath: str, res) -> None:
+    print("--- PNG Inspection Report ---")
+    print(f"File:          {filepath}")
+    print(f"Verdict:       {res.verdict.value.upper()}")
+    print(f"Pixel-Perfect: {'YES' if res.pixel_perfect else 'NO'}")
+    print(f"Score:         {res.score}/100")
+    print(f"Dimensions:    {res.source_width} x {res.source_height}")
+    print(f"Colors:        {res.unique_colors} unique")
+    print(f"Alpha:         {res.alpha_mode_summary}")
+
+    optional_lines = [
+        (res.suspected_integer_scale, f"Suspected Scale: x{res.suspected_integer_scale}"),
+        (
+            res.grid_phase_offset is not None,
+            f"Grid Phase:    x={res.grid_phase_offset[0]}, y={res.grid_phase_offset[1]}"
+            if res.grid_phase_offset is not None
+            else "",
+        ),
+        (res.has_mixels, "Mixels:        DETECTED"),
+        (res.has_rgb_antialiasing, "RGB AA/Blur:   DETECTED"),
+        (
+            res.target_palette_id is not None,
+            f"Palette ({res.target_palette_id}): {'PASS' if res.palette_compliant else 'FAIL'}",
+        ),
+    ]
+    for condition, line in optional_lines:
+        if condition:
+            print(line)
+
+    structure = res.metadata.get("structure")
+    if structure:
+        print(
+            f"Structure:     orphans={structure['orphan_count']} "
+            f"(noise={structure['noise_orphan_count']}), "
+            f"double_corners={structure['double_corner_count']}"
+        )
+
+    _print_list_section("Reasons", res.reasons)
+    _print_list_section("Warnings", res.warnings)
+    _print_list_section("Suggested Normalizations", res.suggested_normalizations)
+
+
 def cmd_inspect_png(args):
     try:
         img_rgba = load_image_rgba(args.input)
@@ -71,40 +121,50 @@ def cmd_inspect_png(args):
             img_rgba,
             max_scale=args.max_scale_candidate,
             allow_near_color_merge=args.allow_near_color_merge,
-            binarize_alpha_flag=args.binarize_alpha
+            binarize_alpha_flag=args.binarize_alpha,
+            strict=args.strict,
+            palette_id=args.palette,
+            allow_strict_upscale=args.allow_upscale,
         )
 
         if args.json:
             print(json.dumps(res.to_dict(), indent=2))
         else:
-            print("--- PNG Inspection Report ---")
-            print(f"File:        {args.input}")
-            print(f"Verdict:     {res.verdict.value.upper()}")
-            print(f"Score:       {res.score}/100")
-            print(f"Dimensions:  {res.source_width} x {res.source_height}")
-            print(f"Colors:      {res.unique_colors} unique")
-            print(f"Alpha:       {res.alpha_mode_summary}")
+            _print_png_report(args.input, res)
 
-            if res.suspected_integer_scale:
-                print(f"Suspected Scale: x{res.suspected_integer_scale}")
+        if args.strict and not res.pixel_perfect:
+            sys.exit(1)
 
-            if res.reasons:
-                print("\nReasons:")
-                for r in res.reasons:
-                    print(f"  - {r}")
-
-            if res.warnings:
-                print("\nWarnings:")
-                for w in res.warnings:
-                    print(f"  - {w}")
-
-            if res.suggested_normalizations:
-                print("\nSuggested Normalizations:")
-                for n in res.suggested_normalizations:
-                    print(f"  - {n}")
-
+    except SystemExit:
+        raise
     except Exception as e:
         print(f"Error inspecting PNG: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_check_perfect(args):
+    try:
+        img_rgba = load_image_rgba(args.input)
+        res = inspect_image(
+            img_rgba,
+            max_scale=args.max_scale_candidate,
+            strict=True,
+            palette_id=args.palette,
+            allow_strict_upscale=args.allow_upscale,
+        )
+
+        if args.json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            _print_png_report(args.input, res)
+
+        if not res.pixel_perfect:
+            sys.exit(1)
+
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"Error checking image: {e}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -117,7 +177,7 @@ def cmd_ingest_png(args):
             allow_near_color_merge=args.allow_near_color_merge,
             binarize_alpha_flag=args.binarize_alpha,
             force=args.force,
-            palette_id=args.builtin_palette
+            palette_id=args.builtin_palette,
         )
 
         if args.report:
@@ -136,7 +196,7 @@ def cmd_ingest_png(args):
             print(f"Applied normalizations: {', '.join(res.applied_normalizations)}")
 
         if args.write_preview and pixelart is not None:
-            preview_img = render_preview(pixelart, scale=8) # Default scale 8 for sidecars
+            preview_img = render_preview(pixelart, scale=8)  # Default scale 8 for sidecars
             sidecar_path = get_sidecar_path(args.output)
             preview_img.save(sidecar_path, format="PNG")
             print(f"Successfully saved sidecar preview to {sidecar_path}")
@@ -154,7 +214,7 @@ def cmd_view(args):
             scale=args.scale,
             grid=args.grid,
             bg_mode=args.bg_mode,
-            bg_color=args.bg_color
+            bg_color=args.bg_color,
         )
         print(f"Opening viewer for {args.input}...")
         preview_img.show(title=f"pixelarter view: {args.input}")
@@ -171,7 +231,7 @@ def cmd_preview(args):
             scale=args.scale,
             grid=args.grid,
             bg_mode=args.bg_mode,
-            bg_color=args.bg_color
+            bg_color=args.bg_color,
         )
         preview_img.save(args.output, format="PNG")
         print(f"Successfully exported preview PNG to {args.output} (scale x{args.scale})")
@@ -188,7 +248,7 @@ def cmd_preview_sidecar(args):
             scale=args.scale,
             grid=args.grid,
             bg_mode=args.bg_mode,
-            bg_color=args.bg_color
+            bg_color=args.bg_color,
         )
         sidecar_path = get_sidecar_path(args.input)
         preview_img.save(sidecar_path, format="PNG")
@@ -206,15 +266,29 @@ def main():
     parser_import = subparsers.add_parser("import-png", help="Convert PNG to .pixelart format")
     parser_import.add_argument("-i", "--input", required=True, help="Input PNG file")
     parser_import.add_argument("-o", "--output", required=True, help="Output .pixelart file")
-    parser_import.add_argument("-p", "--palette", help="Builtin palette ID to use (e.g., pxa-16-v1). If not provided, embedded mode is used.")
-    parser_import.add_argument("--write-preview", action="store_true", help="Automatically generate a sidecar preview PNG")
+    parser_import.add_argument(
+        "-p",
+        "--palette",
+        help="Builtin palette ID to use (e.g., pxa-16-v1). If not provided, embedded mode is used.",
+    )
+    parser_import.add_argument(
+        "--write-preview",
+        action="store_true",
+        help="Automatically generate a sidecar preview PNG",
+    )
     parser_import.set_defaults(func=cmd_import_png)
 
     # export-png command
     parser_export = subparsers.add_parser("export-png", help="Convert .pixelart to PNG format")
     parser_export.add_argument("-i", "--input", required=True, help="Input .pixelart file")
     parser_export.add_argument("-o", "--output", required=True, help="Output PNG file")
-    parser_export.add_argument("-s", "--scale", type=int, default=1, help="Integer scale factor for the output PNG (default 1)")
+    parser_export.add_argument(
+        "-s",
+        "--scale",
+        type=int,
+        default=1,
+        help="Integer scale factor for the output PNG (default 1)",
+    )
     parser_export.set_defaults(func=cmd_export_png)
 
     # inspect command
@@ -223,54 +297,171 @@ def main():
     parser_inspect.set_defaults(func=cmd_inspect)
 
     # inspect-png command
-    parser_inspect_png = subparsers.add_parser("inspect-png", help="Inspect a PNG file for pixel-art ingest suitability")
+    parser_inspect_png = subparsers.add_parser(
+        "inspect-png", help="Inspect a PNG file for pixel-art ingest suitability"
+    )
     parser_inspect_png.add_argument("input", help="Input PNG file")
     parser_inspect_png.add_argument("--json", action="store_true", help="Output machine-readable JSON")
-    parser_inspect_png.add_argument("--max-scale-candidate", type=int, default=6, help="Maximum integer scale to check (default: 6)")
-    parser_inspect_png.add_argument("--allow-near-color-merge", action="store_true", help="Allow merging very similar colors")
-    parser_inspect_png.add_argument("--binarize-alpha", action="store_true", help="Allow binarizing slightly dirty alpha channels")
+    parser_inspect_png.add_argument(
+        "--max-scale-candidate",
+        type=int,
+        default=16,
+        help="Maximum integer scale to check (default: 16)",
+    )
+    parser_inspect_png.add_argument(
+        "--allow-near-color-merge",
+        action="store_true",
+        help="Allow merging very similar colors",
+    )
+    parser_inspect_png.add_argument(
+        "--binarize-alpha",
+        action="store_true",
+        help="Allow binarizing slightly dirty alpha channels",
+    )
+    parser_inspect_png.add_argument(
+        "--strict",
+        action="store_true",
+        help="Strict pixel-art perfect validation (fails with exit code 1 on any defect or warning)",
+    )
+    parser_inspect_png.add_argument(
+        "--allow-upscale",
+        action="store_true",
+        help="In strict mode, allow clean unshifted integer nearest-neighbor upscales",
+    )
+    parser_inspect_png.add_argument(
+        "-p",
+        "--palette",
+        help="Verify exact color compliance against a builtin palette ID (e.g., pxa-16-v1)",
+    )
     parser_inspect_png.set_defaults(func=cmd_inspect_png)
 
+    # check-perfect command
+    parser_check_perfect = subparsers.add_parser(
+        "check-perfect",
+        help="Strictly validate whether an image file is pixel-art perfect (exit 0 on pass, 1 on fail)",
+    )
+    parser_check_perfect.add_argument("input", help="Input image file (PNG or Pillow-supported raster)")
+    parser_check_perfect.add_argument(
+        "--json", action="store_true", help="Output machine-readable JSON"
+    )
+    parser_check_perfect.add_argument(
+        "--max-scale-candidate",
+        type=int,
+        default=16,
+        help="Maximum integer scale to check (default: 16)",
+    )
+    parser_check_perfect.add_argument(
+        "--allow-upscale",
+        action="store_true",
+        help="Allow clean unshifted integer nearest-neighbor upscales as pixel-perfect",
+    )
+    parser_check_perfect.add_argument(
+        "-p",
+        "--palette",
+        help="Verify exact color compliance against a builtin palette ID (e.g., pxa-16-v1)",
+    )
+    parser_check_perfect.set_defaults(func=cmd_check_perfect)
+
     # ingest-png command
-    parser_ingest_png = subparsers.add_parser("ingest-png", help="Ingest a PNG file, normalize safely, and save as .pixelart")
+    parser_ingest_png = subparsers.add_parser(
+        "ingest-png", help="Ingest a PNG file, normalize safely, and save as .pixelart"
+    )
     parser_ingest_png.add_argument("input", help="Input PNG file")
     parser_ingest_png.add_argument("-o", "--output", required=True, help="Output .pixelart file")
     parser_ingest_png.add_argument("--report", help="Save a detailed ingest report to a JSON file")
-    parser_ingest_png.add_argument("--force", action="store_true", help="Force ingest even if rejected")
-    parser_ingest_png.add_argument("--allow-near-color-merge", action="store_true", help="Allow merging very similar colors")
-    parser_ingest_png.add_argument("--binarize-alpha", action="store_true", help="Allow binarizing slightly dirty alpha channels")
-    parser_ingest_png.add_argument("--max-scale-candidate", type=int, default=6, help="Maximum integer scale to check (default: 6)")
-    parser_ingest_png.add_argument("--builtin-palette", help="Remap to a builtin palette ID (e.g., pxa-16-v1)")
-    parser_ingest_png.add_argument("--embedded-palette", action="store_true", help="Explicitly use embedded palette (default behavior)")
-    parser_ingest_png.add_argument("--write-preview", action="store_true", help="Automatically generate a sidecar preview PNG")
+    parser_ingest_png.add_argument(
+        "--force", action="store_true", help="Force ingest even if rejected"
+    )
+    parser_ingest_png.add_argument(
+        "--allow-near-color-merge",
+        action="store_true",
+        help="Allow merging very similar colors",
+    )
+    parser_ingest_png.add_argument(
+        "--binarize-alpha",
+        action="store_true",
+        help="Allow binarizing slightly dirty alpha channels",
+    )
+    parser_ingest_png.add_argument(
+        "--max-scale-candidate",
+        type=int,
+        default=16,
+        help="Maximum integer scale to check (default: 16)",
+    )
+    parser_ingest_png.add_argument(
+        "--builtin-palette", help="Remap to a builtin palette ID (e.g., pxa-16-v1)"
+    )
+    parser_ingest_png.add_argument(
+        "--embedded-palette",
+        action="store_true",
+        help="Explicitly use embedded palette (default behavior)",
+    )
+    parser_ingest_png.add_argument(
+        "--write-preview",
+        action="store_true",
+        help="Automatically generate a sidecar preview PNG",
+    )
     parser_ingest_png.set_defaults(func=cmd_ingest_png)
 
     # view command
     parser_view = subparsers.add_parser("view", help="View a .pixelart file")
     parser_view.add_argument("input", help="The .pixelart file to view")
-    parser_view.add_argument("-s", "--scale", type=int, default=8, help="Integer scale factor for viewing (default 8)")
+    parser_view.add_argument(
+        "-s", "--scale", type=int, default=8, help="Integer scale factor for viewing (default 8)"
+    )
     parser_view.add_argument("--grid", action="store_true", help="Show grid overlay")
-    parser_view.add_argument("--bg-mode", choices=["transparent", "checker", "solid"], default="transparent", help="Background compositing mode")
+    parser_view.add_argument(
+        "--bg-mode",
+        choices=["transparent", "checker", "solid"],
+        default="transparent",
+        help="Background compositing mode",
+    )
     parser_view.add_argument("--bg-color", help="Background hex color for solid mode (e.g., '#FFFFFF')")
     parser_view.set_defaults(func=cmd_view)
 
     # preview command
-    parser_preview = subparsers.add_parser("preview", help="Generate a preview PNG from a .pixelart file")
+    parser_preview = subparsers.add_parser(
+        "preview", help="Generate a preview PNG from a .pixelart file"
+    )
     parser_preview.add_argument("input", help="Input .pixelart file")
     parser_preview.add_argument("-o", "--output", required=True, help="Output PNG file")
-    parser_preview.add_argument("-s", "--scale", type=int, default=1, help="Integer scale factor for the output PNG (default 1)")
+    parser_preview.add_argument(
+        "-s", "--scale", type=int, default=1, help="Integer scale factor for the output PNG (default 1)"
+    )
     parser_preview.add_argument("--grid", action="store_true", help="Show grid overlay")
-    parser_preview.add_argument("--bg-mode", choices=["transparent", "checker", "solid"], default="transparent", help="Background compositing mode")
-    parser_preview.add_argument("--bg-color", help="Background hex color for solid mode (e.g., '#FFFFFF')")
+    parser_preview.add_argument(
+        "--bg-mode",
+        choices=["transparent", "checker", "solid"],
+        default="transparent",
+        help="Background compositing mode",
+    )
+    parser_preview.add_argument(
+        "--bg-color", help="Background hex color for solid mode (e.g., '#FFFFFF')"
+    )
     parser_preview.set_defaults(func=cmd_preview)
 
     # preview-sidecar command
-    parser_preview_sidecar = subparsers.add_parser("preview-sidecar", help="Generate a sidecar preview PNG next to a .pixelart file")
+    parser_preview_sidecar = subparsers.add_parser(
+        "preview-sidecar", help="Generate a sidecar preview PNG next to a .pixelart file"
+    )
     parser_preview_sidecar.add_argument("input", help="Input .pixelart file")
-    parser_preview_sidecar.add_argument("-s", "--scale", type=int, default=8, help="Integer scale factor for the sidecar PNG (default 8)")
+    parser_preview_sidecar.add_argument(
+        "-s",
+        "--scale",
+        type=int,
+        default=8,
+        help="Integer scale factor for the sidecar PNG (default 8)",
+    )
     parser_preview_sidecar.add_argument("--grid", action="store_true", help="Show grid overlay")
-    parser_preview_sidecar.add_argument("--bg-mode", choices=["transparent", "checker", "solid"], default="transparent", help="Background compositing mode")
-    parser_preview_sidecar.add_argument("--bg-color", help="Background hex color for solid mode (e.g., '#FFFFFF')")
+    parser_preview_sidecar.add_argument(
+        "--bg-mode",
+        choices=["transparent", "checker", "solid"],
+        default="transparent",
+        help="Background compositing mode",
+    )
+    parser_preview_sidecar.add_argument(
+        "--bg-color", help="Background hex color for solid mode (e.g., '#FFFFFF')"
+    )
     parser_preview_sidecar.set_defaults(func=cmd_preview_sidecar)
 
     args = parser.parse_args()
