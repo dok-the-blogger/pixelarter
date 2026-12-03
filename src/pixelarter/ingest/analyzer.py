@@ -81,32 +81,15 @@ def detect_integer_scale(img_rgba: np.ndarray, max_scale: int = 16) -> tuple[int
     return None, False
 
 
-def _grid_cells_are_uniform(
-    img_rgba: np.ndarray, scale: int, ox: int, oy: int
-) -> bool:
-    h, w, _ = img_rgba.shape
-    x_bounds = sorted({0, w, *range(ox, w, scale)})
-    y_bounds = sorted({0, h, *range(oy, h, scale)})
-
-    for yi in range(len(y_bounds) - 1):
-        y0, y1 = y_bounds[yi], y_bounds[yi + 1]
-        for xi in range(len(x_bounds) - 1):
-            x0, x1 = x_bounds[xi], x_bounds[xi + 1]
-            cell = img_rgba[y0:y1, x0:x1]
-            if np.any(cell != cell[0, 0]):
-                return False
-    return True
-
-
 def detect_shifted_grid(
-    img_rgba: np.ndarray, max_scale: int = 16
+    img_rgba: np.ndarray, max_scale: int = 16, *, min_scale: int = 2
 ) -> tuple[int | None, tuple[int, int] | None]:
     """
     Detect a strict integer pixel grid that is phase-shifted or has cropped edges
     (so width/height are not cleanly divisible by scale or transitions start at non-zero offset).
     """
     h, w, _ = img_rgba.shape
-    if h < 4 or w < 4:
+    if h < 4 or w < 4 or min_scale > max_scale:
         return None, None
 
     x_trans = np.nonzero(np.any(img_rgba[:, 1:] != img_rgba[:, :-1], axis=(0, 2)))[0] + 1
@@ -115,7 +98,7 @@ def detect_shifted_grid(
     if len(x_trans) == 0 or len(y_trans) == 0 or (len(x_trans) < 2 and len(y_trans) < 2):
         return None, None
 
-    for scale in range(max_scale, 1, -1):
+    for scale in range(max_scale, min_scale - 1, -1):
         if h < scale or w < scale:
             continue
 
@@ -128,8 +111,8 @@ def detect_shifted_grid(
         if ox == 0 and oy == 0 and h % scale == 0 and w % scale == 0:
             continue
 
-        if _grid_cells_are_uniform(img_rgba, scale, ox, oy):
-            return scale, (ox, oy)
+        # Every change lies on a cell boundary, including at partially cropped cells.
+        return scale, (ox, oy)
 
     return None, None
 
