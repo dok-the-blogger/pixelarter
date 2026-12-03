@@ -1,6 +1,7 @@
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from pixelarter.formats.pixelart import load_pixelart, save_pixelart
 from pixelarter.formats.png import export_to_png, import_from_png
@@ -258,6 +259,51 @@ def cmd_preview_sidecar(args):
         sys.exit(1)
 
 
+def _print_evaluation_summary(report):
+    for case, methods in report["summary"].items():
+        for method, score in methods.items():
+            changed = f", {score['changed_clean_cells']} changed" if case == "clean" else ""
+            print(f"{case} {method}: {score['correct_cells']}/{score['visible_cells']} cells, "
+                  f"{score['correct_edge_cells']}/{score['edge_cells']} contour cells{changed}")
+
+
+def cmd_evaluate(args):
+    from pixelarter.evaluation import evaluate, load_rgb_predictor, select_works, write_report
+
+    try:
+        if bool(args.checkpoint) != bool(args.config):
+            raise ValueError("Supply --config and --checkpoint together for the RGB model.")
+        works = select_works(args.input)
+        if not works:
+            raise ValueError("No .pixelart references selected for evaluation.")
+        protected = [args.input, *(work.path for work in works)]
+        if args.input.is_dir():
+            protected.append(args.input / "manifest.json")
+        if args.checkpoint:
+            protected.extend([args.checkpoint, args.config])
+        if args.report and (args.report.suffix.lower() == ".pixelart"
+                            or args.report.resolve() in {p.resolve() for p in protected}):
+            raise ValueError("Choose a report path distinct from the evaluation inputs.")
+
+        predict = None
+        model_info = None
+        if args.checkpoint:
+            predict, model_info = load_rgb_predictor(args.config, args.checkpoint, args.device)
+
+        report = evaluate(works, predict)
+        report["model"] = model_info
+        output = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
+        if not args.report:
+            print(output)
+            return
+
+        write_report(args.report, output)
+        print(f"{len(works)} work(s). Report saved to {args.report}")
+        _print_evaluation_summary(report)
+    except Exception as error:
+        sys.exit(f"Evaluation failed: {error}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="pixelarter CLI tool")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -463,6 +509,14 @@ def main():
         "--bg-color", help="Background hex color for solid mode (e.g., '#FFFFFF')"
     )
     parser_preview_sidecar.set_defaults(func=cmd_preview_sidecar)
+
+    assessment = subparsers.add_parser("evaluate", help="Score restoration on a fixed holdout benchmark")
+    assessment.add_argument("input", type=Path, help="Corpus manifest/root, selected directory or .pixelart file")
+    assessment.add_argument("--report", type=Path, help="Write the JSON report here (default: stdout)")
+    assessment.add_argument("--checkpoint", type=Path, help="Also evaluate a trained RGB checkpoint")
+    assessment.add_argument("--config", type=Path, help="Inference YAML for this checkpoint")
+    assessment.add_argument("--device", choices=("cpu", "cuda"), help="Model device (default: auto)")
+    assessment.set_defaults(func=cmd_evaluate)
 
     args = parser.parse_args()
     args.func(args)

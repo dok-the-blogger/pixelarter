@@ -182,6 +182,10 @@ The project includes a unified CLI to interact with `.pixelart` files and PNG im
    For detailed rules and heuristics about the ingest process, refer to the [Ingest Pipeline Documentation](docs/ingest_pipeline.md).
    For more on the viewing and preview philosophy, see the [Viewing and Previews Documentation](docs/viewing_and_preview.md).
 
+## Measuring restoration quality
+
+Run `pixelarter evaluate path/to/corpus/manifest.json --report nearest.json` for a nearest-palette baseline on held-out works. Supply `--config` and `--checkpoint` to compare the RGB model on identical inputs. The report includes contour accuracy and changes on clean inputs. [Evaluation protocol and examples](docs/evaluation.md)
+
 ## Roadmap
 
 See [docs/roadmap.md](docs/roadmap.md) for the development stages and future plans.
