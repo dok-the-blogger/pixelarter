@@ -24,6 +24,7 @@ training:
   log_every_n_steps: 10
 
 degradation:
+  profile: "baseline"
   enabled: true
   scale_range: [1.0, 4.0]
   noise_var_range: [0.0, 0.002]

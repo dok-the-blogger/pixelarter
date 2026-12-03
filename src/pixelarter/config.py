@@ -43,6 +43,11 @@ class DegradationConfig:
     blur_prob: float = 0.3
     jpeg_prob: float = 0.2
     shift_prob: float = 0.5
+    profile: Literal["baseline", "clean_weak_mix"] = "baseline"
+
+    def __post_init__(self):
+        if self.profile not in ("baseline", "clean_weak_mix"):
+            raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 
 @dataclass
 class Config:
