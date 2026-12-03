@@ -16,13 +16,15 @@ from pixelarter.training.loop import train_loop
 TRAIN = Path(__file__).resolve().parents[1] / "scripts" / "train.py"
 
 
-def write_config(root, epochs=1, run="run", source_format="auto"):
+def write_config(root, epochs=1, run="run", source_format="auto", profile=None):
     path = root / f"{run}.yaml"
     config = {
         "dataset": {"data_dir": str(root / "data"), "epoch_length": 2, "source_format": source_format},
         "dataloader": {"batch_size": 1, "num_workers": 0},
         "training": {"device": "cpu", "epochs": epochs, "save_dir": str(root / run)},
     }
+    if profile is not None:
+        config["degradation"] = {"profile": profile}
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     return path
 
@@ -99,10 +101,11 @@ def test_resume_legacy_checkpoint_to_new_directory(tmp_path):
     torch.save(legacy, original)
     previous = original.read_bytes()
 
-    target = write_config(tmp_path, epochs=2, run="continued")
+    target = write_config(tmp_path, epochs=2, run="continued", profile="clean_weak_mix")
     train_cli(target, "--resume", original)
     destination = tmp_path / "continued" / "latest_model.pth"
     resumed = torch.load(destination, weights_only=True)
+    assert resumed["config"]["degradation"]["profile"] == "clean_weak_mix"
     assert resumed["epoch"] == 1
     for state in resumed["optimizer_state_dict"]["state"].values():
         assert state["step"].item() == 4

@@ -53,6 +53,13 @@ The default `auto` uses canonical files if present under the selected directory 
 uses raster images. Use `raster` to select PNG/JPEG explicitly. The RGB trainer accepts all three settings.
 An empty or missing training directory stops the run before it writes a checkpoint.
 
+The default `degradation.profile: baseline` uses the original pipeline. Set
+`degradation.profile: clean_weak_mix` to sample a clean patch with probability 25%,
+a single Gaussian blur (radius 0.5) with probability 12.5%, a single JPEG pass
+(quality 95, 4:4:4) with probability 12.5%, and the original pipeline with probability
+50%. The selected profile is recorded in the checkpoint configuration. A resumed run
+uses the profile in its new training config.
+
 Use `--resume` to continue from the last completed epoch in `training.save_dir`.
 
 ```bash

@@ -6,6 +6,14 @@ import torchvision.transforms.functional as F
 from PIL import Image, ImageFilter
 
 
+def _jpeg(img, quality, *, subsampling=-1):
+    with io.BytesIO() as buffer:
+        img.save(buffer, format="JPEG", quality=quality, subsampling=subsampling)
+        buffer.seek(0)
+        with Image.open(buffer) as decoded:
+            return decoded.convert("RGB")
+
+
 class DegradationPipeline:
     """
     Baseline degradation pipeline to synthesize 'nearly-pixel-art' from clean pixel art.
@@ -25,6 +33,17 @@ class DegradationPipeline:
         if not self.cfg.enabled:
             return img
 
+        if getattr(self.cfg, "profile", "baseline") == "clean_weak_mix":
+            draw = random.random()
+            if draw < 0.25:
+                return img
+            if draw < 0.375:
+                return img.filter(ImageFilter.GaussianBlur(radius=0.5))
+            if draw < 0.5:
+                return _jpeg(img, 95, subsampling=0)
+        return self._baseline(img)
+
+    def _baseline(self, img):
         # 1. Scaling degradation (simulate upscaled pixel art with artifacts)
         scale = random.uniform(self.cfg.scale_range[0], self.cfg.scale_range[1])
         w, h = img.size
@@ -65,10 +84,7 @@ class DegradationPipeline:
         # 5. JPEG-like artifact
         if random.random() < self.cfg.jpeg_prob:
             quality = random.randint(60, 95)
-            buffer = io.BytesIO()
-            img.save(buffer, format="JPEG", quality=quality)
-            buffer.seek(0)
-            img = Image.open(buffer).convert("RGB")
+            img = _jpeg(img, quality)
 
         # 6. Noise
         noise_var = random.uniform(self.cfg.noise_var_range[0], self.cfg.noise_var_range[1])
