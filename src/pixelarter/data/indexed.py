@@ -1,6 +1,10 @@
+import os
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from random import choice, randint
+from threading import Lock
 
 import numpy as np
 import torch
@@ -32,6 +36,90 @@ def _context_axis(length: int, input_size: int, target_size: int) -> tuple[np.nd
     return coords.clip(0, length - 1), (coords >= 0) & (coords < length)
 
 
+@dataclass(slots=True)
+class _DecodedWork:
+    indices: np.ndarray
+    palette: np.ndarray
+    transparent_index: int | None
+
+    @property
+    def cache_bytes(self) -> int:
+        # Allow 1 KiB per entry for array headers, the file signature and LRU bookkeeping.
+        return self.indices.nbytes + self.palette.nbytes + 1024
+
+
+def _decode_work(path: Path) -> _DecodedWork:
+    try:
+        work = load_pixelart(str(path))
+        colors = (
+            get_builtin_palette(work.palette_id) if work.palette_mode == "builtin" else work.palette
+        )
+        palette = np.array([hex_to_rgb(color) for color in colors], dtype=np.uint8)
+        if not work.indices.size or work.indices.min() < 0 or work.indices.max() >= len(palette):
+            raise ValueError("Grid is empty or contains an index outside the work palette")
+        transparent = work.transparent_index
+        if transparent is not None and not (
+            type(transparent) is int and 0 <= transparent < len(palette)
+        ):
+            raise ValueError("transparent_index is outside the work palette or is not an integer")
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    return _DecodedWork(work.indices, palette, transparent)
+
+
+def _file_signature(path: Path) -> tuple[int, ...]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+class _WorkCache:
+    def __init__(self, limit_bytes: int):
+        self.limit_bytes = limit_bytes
+        self._reset()
+
+    def _reset(self) -> None:
+        self._pid = os.getpid()
+        self._lock = Lock()
+        self._used_bytes = 0
+        self._entries: OrderedDict[Path, tuple[tuple[int, ...], _DecodedWork]] = OrderedDict()
+
+    def __reduce__(self):
+        # Spawned DataLoader workers start empty, even if the parent sampled a work.
+        return type(self), (self.limit_bytes,)
+
+    def load(self, path: Path) -> _DecodedWork:
+        if not self.limit_bytes:
+            return _decode_work(path)
+        if self._pid != os.getpid():
+            # A forked worker may inherit a populated cache or a lock held by the parent.
+            self._reset()
+        with self._lock:
+            return self._load_cached(path)
+
+    def _load_cached(self, path: Path) -> _DecodedWork:
+        signature = _file_signature(path)
+        entry = self._entries.get(path)
+        if entry is not None:
+            cached_signature, cached_work = entry
+            if cached_signature == signature:
+                self._entries.move_to_end(path)
+                return cached_work
+            del self._entries[path]
+            self._used_bytes -= cached_work.cache_bytes
+
+        work = _decode_work(path)
+        size = work.cache_bytes
+        if size > self.limit_bytes or _file_signature(path) != signature:
+            return work
+
+        while self._used_bytes + size > self.limit_bytes:
+            _, (_, oldest) = self._entries.popitem(last=False)
+            self._used_bytes -= oldest.cache_bytes
+        self._entries[path] = (signature, work)
+        self._used_bytes += size
+        return work
+
+
 class IndexedPixelartDataset(Dataset):
     """Sample one work, then one clean logical target and its surrounding degraded RGB context."""
 
@@ -42,6 +130,10 @@ class IndexedPixelartDataset(Dataset):
             raise ValueError("Expected 0 < target_size <= input_size")
         self.epoch_length = config.epoch_length
         self.pipeline = DegradationPipeline(degradation_config)
+        cache_mib = getattr(config, "pixelart_cache_mib", DatasetConfig.pixelart_cache_mib)
+        if type(cache_mib) is not int or cache_mib < 0:
+            raise ValueError("pixelart_cache_mib must be a nonnegative integer")
+        self._cache = _WorkCache(cache_mib * 1024**2)
         self.image_paths = sorted(pixelart_files(Path(config.data_dir)))
         if not self.image_paths:
             raise ValueError(f"No .pixelart works found in {config.data_dir}")
@@ -52,33 +144,11 @@ class IndexedPixelartDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         if not -len(self) <= idx < len(self):
             raise IndexError(idx)
-        path = choice(self.image_paths)
-        try:
-            work = load_pixelart(str(path))
-            colors = (
-                get_builtin_palette(work.palette_id)
-                if work.palette_mode == "builtin"
-                else work.palette
-            )
-            palette = np.array([hex_to_rgb(color) for color in colors], dtype=np.uint8)
-            if (
-                not work.indices.size
-                or work.indices.min() < 0
-                or work.indices.max() >= len(palette)
-            ):
-                raise ValueError("Grid is empty or contains an index outside the work palette")
-            transparent = work.transparent_index
-            if transparent is not None and not (
-                type(transparent) is int and 0 <= transparent < len(palette)
-            ):
-                raise ValueError(
-                    "transparent_index is outside the work palette or is not an integer"
-                )
-        except ValueError as exc:
-            raise ValueError(f"{path}: {exc}") from exc
-
-        ys, y_valid = _context_axis(work.height, self.input_size, self.target_size)
-        xs, x_valid = _context_axis(work.width, self.input_size, self.target_size)
+        work = self._cache.load(choice(self.image_paths))
+        height, width = work.indices.shape
+        palette, transparent = work.palette, work.transparent_index
+        ys, y_valid = _context_axis(height, self.input_size, self.target_size)
+        xs, x_valid = _context_axis(width, self.input_size, self.target_size)
         indices = work.indices[np.ix_(ys, xs)]
         valid = y_valid[:, None] & x_valid
         if transparent is not None:

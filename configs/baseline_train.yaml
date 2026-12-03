@@ -3,6 +3,7 @@ dataset:
   input_size: 32
   target_size: 16
   epoch_length: 500
+  pixelart_cache_mib: 32
 
 dataloader:
   batch_size: 16
