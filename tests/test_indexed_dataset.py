@@ -1,6 +1,10 @@
 import json
+import os
+import pickle
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -10,7 +14,7 @@ from torch.utils.data import ConcatDataset, DataLoader
 
 from pixelarter.config import DatasetConfig, DegradationConfig
 from pixelarter.data.dataset import IndexedPixelartDataset, PixelartDataset, collate_indexed_patches
-from pixelarter.formats.pixelart import save_pixelart
+from pixelarter.formats.pixelart import load_pixelart, save_pixelart
 from pixelarter.models.pixelart import PixelArtImage
 from pixelarter.palette.registry import get_builtin_palette
 
@@ -164,3 +168,89 @@ def test_missing_or_invalid_canonical_work_fails(tmp_path):
         (tmp_path / "bad.pixelart").write_text(json.dumps({**base, field: value}))
         with pytest.raises(ValueError, match="bad.pixelart"):
             dataset(tmp_path)[0]
+
+
+@pytest.mark.parametrize(("cache_mib", "decodes"), [(0, 3), (1, 1)])
+def test_cache_reuses_work_and_keeps_draws_independent(tmp_path, monkeypatch, cache_mib, decodes):
+    rows = np.indices((24, 24)).sum(axis=0) % 3
+    write_work(tmp_path, rows, ["#002040", "#ffaa11", "#000000"], transparent=2)
+    data = dataset(tmp_path, pixelart_cache_mib=cache_mib)
+    origins = iter([0, 0, 4, 0, 0, 0])
+    monkeypatch.setattr("pixelarter.data.indexed.randint", lambda low, high: next(origins))
+    with patch("pixelarter.data.indexed.load_pixelart", wraps=load_pixelart) as decode:
+        first = data[0]
+        expected = {key: tensor.clone() for key, tensor in first.items()}
+        for tensor in first.values():
+            tensor.zero_()
+        second = data[0]
+        third = data[0]
+    assert not torch.equal(second["target_indices"], expected["target_indices"])
+    for key in expected:
+        assert torch.equal(third[key], expected[key])
+    assert decode.call_count == decodes
+
+
+def test_cache_evicts_by_bytes_and_recency_and_skips_oversized_works(tmp_path, monkeypatch):
+    for name, side in [("a", 300), ("b", 300), ("c", 300), ("large", 512)]:
+        write_work(tmp_path, np.zeros((side, side), dtype=np.int32), ["#123456"])
+        (tmp_path / "work.pixelart").rename(tmp_path / f"{name}.pixelart")
+    data = dataset(tmp_path, pixelart_cache_mib=1)
+    # Two 300x300 int32 grids fit together. The larger grid alone exceeds the budget.
+    names = ["a", "b", "a", "large", "large", "c", "a", "b", "a"]
+    paths = iter(tmp_path / f"{name}.pixelart" for name in names)
+    monkeypatch.setattr("pixelarter.data.indexed.choice", lambda choices: next(paths))
+    with patch("pixelarter.data.indexed.load_pixelart", wraps=load_pixelart) as decode:
+        for _ in names:
+            data[0]
+    assert [Path(call.args[0]).stem for call in decode.call_args_list] == [
+        "a", "b", "large", "large", "c", "b"
+    ]
+
+
+def test_cache_detects_replaced_invalid_and_removed_files(tmp_path):
+    write_work(tmp_path, np.zeros((16, 16), dtype=int), ["#000000"])
+    path = tmp_path / "work.pixelart"
+    data = dataset(tmp_path)
+    assert not data[0]["palette"].any()
+    stat = path.stat()
+    updated = path.read_bytes().replace(b"#000000", b"#ffffff")
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(updated)
+    os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    replacement.replace(path)
+    assert data[0]["palette"].eq(1).all()
+    path.write_bytes(b"{")
+    with pytest.raises(ValueError, match="work.pixelart"):
+        data[0]
+    path.write_bytes(updated)
+    assert data[0]["palette"].eq(1).all()
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        data[0]
+
+
+def test_warm_cache_is_local_to_each_worker_copy(tmp_path):
+    shutil.copy(EXAMPLES / "small_builtin.pixelart", tmp_path)
+    data = dataset(tmp_path)
+    with patch("pixelarter.data.indexed.load_pixelart", wraps=load_pixelart) as decode:
+        reference = data[0]
+        worker_copy = pickle.loads(pickle.dumps(data))
+        for owner in [worker_copy, data, worker_copy]:
+            assert torch.equal(owner[0]["palette"], reference["palette"])
+        assert decode.call_count == 2
+
+
+def test_concurrent_reads_of_one_work_decode_once(tmp_path):
+    shutil.copy(EXAMPLES / "small_embedded.pixelart", tmp_path)
+    data = dataset(tmp_path)
+    with patch("pixelarter.data.indexed.load_pixelart", wraps=load_pixelart) as decode:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            samples = list(pool.map(data.__getitem__, [0] * 12))
+        assert decode.call_count == 1
+    assert all(torch.equal(s["target_indices"], samples[0]["target_indices"]) for s in samples)
+
+
+@pytest.mark.parametrize("budget", [-1, 0.5, True])
+def test_invalid_cache_budget(tmp_path, budget):
+    with pytest.raises(ValueError, match="pixelart_cache_mib"):
+        dataset(tmp_path, pixelart_cache_mib=budget)

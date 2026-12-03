@@ -70,6 +70,12 @@ New checkpoints also preserve random state for sampling and degradation. Checkpo
 older runs resume with fresh randomness, and those containing a `Config` object require
 PyTorch 2.5 or later.
 
+The indexed dataset and the RGB trainer reuse decoded `.pixelart` grids and palettes across random
+patches. `dataset.pixelart_cache_mib` sets the cache budget per dataset in each loader process.
+The default is 32 MiB (128 MiB of cache budget with four workers). Set it to `0` to disable caching.
+The loader evicts the least recently used works first and reads oversized works on demand.
+File changes invalidate the cached work. Cropping and degradation run on every draw.
+
 #### Indexed training patches
 
 ```python

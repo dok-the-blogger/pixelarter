@@ -11,6 +11,7 @@ class DatasetConfig:
     target_size: int = 16
     epoch_length: int = 1000
     source_format: Literal["auto", "pixelart", "raster"] = "auto"
+    pixelart_cache_mib: int = 32
 
 @dataclass
 class DataLoaderConfig:
