@@ -68,6 +68,14 @@ with probability 25% (quality 95, 4:4:4 chroma). The target is always clean.
 For paired model runs, use the same training split, `training.seed`, patch count,
 batch size, and loader settings. Resume each model from its own checkpoint.
 
+For stronger native-grid artifacts without losing 1× pixel positions, set
+`degradation.profile` to `near_pixelart_hard_v1`. It samples a clean patch with
+probability 20%, a stronger Gaussian blur with probability 30% (radius 0.45 to
+0.95 native pixels), a harsh JPEG pass with probability 30% (quality 50 to 80,
+80% 4:2:0 / 20% 4:4:4 chroma), or a compound blur + JPEG pass with probability
+20% (blur radius 0.35 to 0.75 followed by JPEG quality 55 to 85, 80% 4:2:0 /
+20% 4:4:4 chroma).
+
 Use `--resume` to continue from the last completed epoch in `training.save_dir`.
 
 ```bash
