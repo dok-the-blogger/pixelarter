@@ -40,6 +40,14 @@ class DegradationPipeline:
             return img
 
         profile = getattr(self.cfg, "profile", "baseline")
+        if profile == "near_pixelart_v1":
+            draw = random.random()
+            if draw < 0.5:
+                return img
+            if draw < 0.75:
+                radius = random.uniform(0.25, 0.5)
+                return img.filter(ImageFilter.GaussianBlur(radius=radius))
+            return _jpeg(img, 95, subsampling=0)
         if profile == "clean_weak_mix":
             draw = random.random()
             if draw < 0.25:

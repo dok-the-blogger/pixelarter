@@ -60,6 +60,14 @@ a single Gaussian blur (radius 0.5) with probability 12.5%, a single JPEG pass
 50%. The selected profile is recorded in the checkpoint configuration. A resumed run
 uses the profile in its new training config.
 
+For nearly clean artwork, set `degradation.profile` to `near_pixelart_v1`.
+Each training patch stays on its native grid. The pipeline keeps the input clean
+with probability 50%, applies one Gaussian blur with probability 25% (radius
+sampled uniformly from 0.25 to 0.5 native pixels), or applies one JPEG pass
+with probability 25% (quality 95, 4:4:4 chroma). The target is always clean.
+For paired model runs, use the same training split, `training.seed`, patch count,
+batch size, and loader settings. Resume each model from its own checkpoint.
+
 Use `--resume` to continue from the last completed epoch in `training.save_dir`.
 
 ```bash
