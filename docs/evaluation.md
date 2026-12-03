@@ -11,7 +11,7 @@ The second command scores both methods in one pass. Use `--device cpu` or `--dev
 
 ## References
 
-Pass the corpus root or its version 1 `manifest.json`. Only `samples` with `split` equal to `holdout` enter the report. Their `id`, relative `.pixelart` path and `source_group` identify the work. The evaluator checks for duplicate holdout entries and for files or source groups shared with training.
+Pass the corpus root or its version 1 `manifest.json`. Only `samples` with `split` equal to `holdout` enter the report. Their `id`, relative `.pixelart` path and `source_group` identify the work. The evaluator checks for duplicate holdout entries and for files or source groups shared with training. When an entry provides `sha256`, its file must match that digest.
 
 You can also pass a single `.pixelart` file or a directory such as `holdout/pixelart`. With an explicitly selected directory, the caller supplies the split. When a corpus directory contains a `holdout` subdirectory, the evaluator selects that subdirectory.
 

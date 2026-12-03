@@ -30,6 +30,7 @@ class Work:
     id: str
     path: Path
     source_group: str | None = None
+    expected_sha256: str | None = None
 
 
 def _manifest_holdout(manifest_path: Path) -> list[Work]:
@@ -66,7 +67,7 @@ def _manifest_holdout(manifest_path: Path) -> list[Work]:
         group = entry.get("source_group")
         if group in train_groups or path in train_paths:
             raise ValueError(f"{work_id}: source group or file also occurs in train.")
-        works.append(Work(work_id, path, group))
+        works.append(Work(work_id, path, group, entry.get("sha256")))
     if len({w.id for w in works}) != len(works) or len({w.path for w in works}) != len(works):
         raise ValueError("Duplicate holdout id or file in corpus manifest.")
     return sorted(works, key=lambda w: w.id)
@@ -254,6 +255,8 @@ def evaluate(
     for work in works:
         try:
             reference = Reference(work.path)
+            if work.expected_sha256 is not None and work.expected_sha256 != reference.source_sha256:
+                raise ValueError("The .pixelart file does not match the manifest SHA-256.")
             cases = {}
             for case, image in fixed_inputs(reference.image):
                 scores = {"nearest_palette": reference.score(image)}

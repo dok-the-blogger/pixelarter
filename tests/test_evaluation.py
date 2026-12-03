@@ -98,7 +98,13 @@ def test_manifest_holdout_only_and_report_safety(tmp_path):
             "path": "train/missing.pixelart",
             "source_group": "a",
         },
-        {"id": "held", "split": "holdout", "path": inside, "source_group": "b"},
+        {
+            "id": "held",
+            "split": "holdout",
+            "path": inside,
+            "source_group": "b",
+            "sha256": hashlib.sha256((tmp_path / inside).read_bytes()).hexdigest(),
+        },
     ]
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({"version": 1, "samples": samples}))
@@ -116,6 +122,11 @@ def test_manifest_holdout_only_and_report_safety(tmp_path):
     assert result.returncode != 0 and "also occurs in train" in result.stderr
     assert report_file.read_bytes() == previous
     samples.pop(0)
+    samples[0]["sha256"] = "0" * 64
+    manifest.write_text(json.dumps({"version": 1, "samples": samples}))
+    result = cli(manifest, "--report", report_file)
+    assert result.returncode != 0 and "manifest SHA-256" in result.stderr
+    assert report_file.read_bytes() == previous
     samples[0]["path"] = "../elsewhere.pixelart"
     manifest.write_text(json.dumps({"version": 1, "samples": samples}))
     with pytest.raises(ValueError, match="within the corpus"):
