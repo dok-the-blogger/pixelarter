@@ -33,15 +33,12 @@ class PixelartDataset(Dataset):
 
         self.pipeline = DegradationPipeline(degradation_config)
 
-        # Load all valid image paths
-        self.image_paths = []
-        if self.data_dir.exists():
-            for ext in ['.png', '.jpg', '.jpeg']:
-                self.image_paths.extend(list(self.data_dir.rglob(f"*{ext}")))
-
-        # Avoid crashing if empty, but issue warning
-        if len(self.image_paths) == 0:
-            print(f"Warning: No images found in {self.data_dir}")
+        self.image_paths = sorted(
+            path for path in self.data_dir.rglob("*")
+            if path.suffix.lower() in {".png", ".jpg", ".jpeg"} and path.is_file()
+        )
+        if not self.image_paths:
+            raise ValueError(f"No training images found in {self.data_dir} (source_format={source_format})")
 
     def __len__(self):
         return self.epoch_length
@@ -51,13 +48,9 @@ class PixelartDataset(Dataset):
             sample = self.indexed_dataset[idx]
             return sample["input_rgb"], sample["target_rgb"]
 
-        if not self.image_paths:
-            # Fallback for empty dataset (e.g., during tests)
-            img = Image.new("RGB", (64, 64), color="black")
-        else:
-            path = random.choice(self.image_paths)
-            with Image.open(path) as source:
-                img = source.convert("RGB")
+        path = random.choice(self.image_paths)
+        with Image.open(path) as source:
+            img = source.convert("RGB")
 
         w, h = img.size
         # Ensure image is large enough for the patch
