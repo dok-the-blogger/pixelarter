@@ -8,16 +8,54 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from ..config import Config
+from ..config import Config, ModelConfig
 from ..data.dataset import PixelartDataset
 from ..inference.checkpoint import load_checkpoint
-from ..models.baseline import BaselineCNN
+from ..models.factory import build_model, canonical_model_name
 
 LATEST_CHECKPOINT = "latest_model.pth"
 
 
+def _seed_rng(seed: int, device: torch.device) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(seed)
+
+
+def _save_checkpoint(
+    checkpoint_path: Path,
+    epoch: int,
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    avg_loss: float,
+    run_config: dict,
+    device: torch.device,
+) -> None:
+    rng_state = {"python": random.getstate(), "torch": torch.get_rng_state()}
+    if device.type == "cuda":
+        rng_state["cuda"] = torch.cuda.get_rng_state(device)
+    checkpoint = {
+        "epoch": epoch,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "loss": avg_loss,
+        "config": run_config,
+        "rng_state": rng_state,
+    }
+    # Keep the previous epoch available until the new file is complete.
+    with TemporaryDirectory(dir=checkpoint_path.parent) as staging_dir:
+        staged_path = Path(staging_dir) / checkpoint_path.name
+        torch.save(checkpoint, staged_path)
+        staged_path.replace(checkpoint_path)
+
+
 def _restore_training_state(
-    path: str | Path, model: BaselineCNN, optimizer: torch.optim.Adam, device: torch.device
+    path: str | Path,
+    model: nn.Module,
+    model_config: ModelConfig,
+    optimizer: torch.optim.Adam,
+    device: torch.device,
 ) -> int:
     """Restore the last completed epoch and return the next zero-based epoch."""
     checkpoint = load_checkpoint(path)
@@ -31,10 +69,15 @@ def _restore_training_state(
     saved_config = checkpoint.get("config", {})
     if isinstance(saved_config, Config):
         saved_head = saved_config.model.head_type
+        saved_name = saved_config.model.name
     else:
-        saved_head = saved_config.get("model", {}).get("head_type", model.head_type)
-    if saved_head != model.head_type:
+        saved_model = saved_config.get("model", {})
+        saved_head = saved_model.get("head_type", model_config.head_type)
+        saved_name = saved_model.get("name", model_config.name)
+    if saved_head != model_config.head_type:
         raise ValueError(f"Cannot resume {path}: model head_type differs from the checkpoint")
+    if canonical_model_name(saved_name) != canonical_model_name(model_config.name):
+        raise ValueError(f"Cannot resume {path}: model name differs from the checkpoint")
     model.load_state_dict(checkpoint["model_state_dict"])
     optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
 
@@ -51,36 +94,35 @@ def _restore_training_state(
 def train_loop(config: Config, *, resume_from: str | Path | None = None):
     device = torch.device(config.training.device if torch.cuda.is_available() else "cpu")
 
-    # Dataset & DataLoader
+    # Seed model initialization deterministically when configured.
+    if resume_from is None and config.training.seed is not None:
+        _seed_rng(config.training.seed, device)
+
     dataset = PixelartDataset(config.dataset, config.degradation)
     dataloader = DataLoader(
         dataset,
         batch_size=config.dataloader.batch_size,
         shuffle=config.dataloader.shuffle,
-        num_workers=config.dataloader.num_workers
+        num_workers=config.dataloader.num_workers,
     )
 
-    # Model
-    model = BaselineCNN(
-        in_channels=config.model.in_channels,
-        out_channels=config.model.out_channels,
-        head_type=config.model.head_type
-    ).to(device)
+    model = build_model(config.model).to(device)
 
-    # Optimizer
+    # Reset RNG after model construction so different architectures with the same
+    # training.seed receive the exact same patch and degradation stream.
+    if resume_from is None and config.training.seed is not None:
+        _seed_rng(config.training.seed, device)
+
     optimizer = torch.optim.Adam(model.parameters(), lr=config.training.lr)
-
-    # Loss
-    if config.model.head_type == 'rgb':
-        criterion = nn.MSELoss()
+    if config.model.head_type == "rgb":
+        criterion = nn.L1Loss() if config.training.loss == "l1" else nn.MSELoss()
     else:
-        # CrossEntropy for classification in future palette mode
         criterion = nn.CrossEntropyLoss()
 
     checkpoint_path = Path(config.training.save_dir) / LATEST_CHECKPOINT
     start_epoch = 0
     if resume_from is not None:
-        start_epoch = _restore_training_state(resume_from, model, optimizer, device)
+        start_epoch = _restore_training_state(resume_from, model, config.model, optimizer, device)
         if start_epoch >= config.training.epochs:
             print(
                 f"Checkpoint has completed {start_epoch} epoch(s), "
@@ -109,15 +151,11 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
             optimizer.zero_grad()
             outputs = model(inputs)
 
-            # Crop output to target size for loss calculation
-            # By default, BaselineCNN outputs the full input size (e.g. 32x32).
-            # We take the center crop (e.g. 16x16) to match the target.
-            b, c, h, w = outputs.shape
+            # Models output the full input size (e.g. 32x32); match the center crop (e.g. 16x16).
+            _, _, h, w = outputs.shape
             th, tw = targets.shape[-2:]
-
             h_start = (h - th) // 2
             w_start = (w - tw) // 2
-
             cropped_outputs = outputs[:, :, h_start:h_start+th, w_start:w_start+tw]
 
             loss = criterion(cropped_outputs, targets)
@@ -125,27 +163,10 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
             optimizer.step()
 
             total_loss += loss.item()
-
             if (i + 1) % config.training.log_every_n_steps == 0:
-                progress_bar.set_postfix({'loss': loss.item()})
+                progress_bar.set_postfix({"loss": loss.item()})
 
         avg_loss = total_loss / len(dataloader)
         print(f"Epoch [{epoch+1}/{config.training.epochs}] Average Loss: {avg_loss:.4f}")
-
-        rng_state = {"python": random.getstate(), "torch": torch.get_rng_state()}
-        if device.type == "cuda":
-            rng_state["cuda"] = torch.cuda.get_rng_state(device)
-        checkpoint = {
-            'epoch': epoch,
-            'model_state_dict': model.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict(),
-            'loss': avg_loss,
-            'config': run_config,
-            'rng_state': rng_state,
-        }
-        # Keep the previous epoch available until the new file is complete.
-        with TemporaryDirectory(dir=checkpoint_path.parent) as staging_dir:
-            staged_path = Path(staging_dir) / checkpoint_path.name
-            torch.save(checkpoint, staged_path)
-            staged_path.replace(checkpoint_path)
+        _save_checkpoint(checkpoint_path, epoch, model, optimizer, avg_loss, run_config, device)
     print("Training complete.")
