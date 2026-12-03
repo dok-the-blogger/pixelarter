@@ -5,8 +5,8 @@ import sys
 import torch
 
 from pixelarter.config import load_config
+from pixelarter.inference.checkpoint import load_baseline_model
 from pixelarter.inference.pipeline import run_tiled_inference
-from pixelarter.models.baseline import BaselineCNN
 
 
 def main():
@@ -27,15 +27,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Loading checkpoint {args.checkpoint} on {device}")
 
-    model = BaselineCNN(
-        in_channels=config.model.in_channels,
-        out_channels=config.model.out_channels,
-        head_type=config.model.head_type
-    )
-
-    checkpoint = torch.load(args.checkpoint, map_location=device)
-    model.load_state_dict(checkpoint['model_state_dict'])
-    model.to(device)
+    model = load_baseline_model(args.checkpoint, config.model, device)
 
     run_tiled_inference(
         model=model,

@@ -49,13 +49,15 @@ To run the baseline training on synthetic degraded pairs:
 ### Inference
 
 To run inference on a single degraded image:
-1. Ensure you have a trained checkpoint (e.g., `runs/baseline/best_model.pth`).
+1. Training saves the last completed epoch to `latest_model.pth` in `training.save_dir`
+   (by default `runs/baseline`). Checkpoints from earlier versions that stored a
+   `Config` object can be opened with PyTorch 2.5 or later.
 2. Run the inference script:
    ```bash
    python scripts/infer.py --config configs/baseline_infer.yaml \
        --input data/test_image.png \
        --output data/test_image_restored.png \
-       --checkpoint runs/baseline/best_model.pth
+       --checkpoint runs/baseline/latest_model.pth
    ```
 
 ## The `.pixelart` Format
