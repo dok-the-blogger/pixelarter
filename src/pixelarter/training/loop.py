@@ -1,4 +1,6 @@
-import os
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 import torch.nn as nn
@@ -39,8 +41,8 @@ def train_loop(config: Config):
         # CrossEntropy for classification in future palette mode
         criterion = nn.CrossEntropyLoss()
 
-    # Create save dir
-    os.makedirs(config.training.save_dir, exist_ok=True)
+    checkpoint_path = Path(config.training.save_dir) / "latest_model.pth"
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     print(f"Starting training on {device}...")
     for epoch in range(config.training.epochs):
@@ -77,13 +79,16 @@ def train_loop(config: Config):
         avg_loss = total_loss / len(dataloader)
         print(f"Epoch [{epoch+1}/{config.training.epochs}] Average Loss: {avg_loss:.4f}")
 
-        # Save checkpoint
-        ckpt_path = os.path.join(config.training.save_dir, "latest_model.pth")
-        torch.save({
+        checkpoint = {
             'epoch': epoch,
             'model_state_dict': model.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
             'loss': avg_loss,
-            'config': config
-        }, ckpt_path)
+            'config': asdict(config),
+        }
+        # Keep the previous epoch available until the new file is complete.
+        with TemporaryDirectory(dir=checkpoint_path.parent) as staging_dir:
+            staged_path = Path(staging_dir) / checkpoint_path.name
+            torch.save(checkpoint, staged_path)
+            staged_path.replace(checkpoint_path)
     print("Training complete.")
