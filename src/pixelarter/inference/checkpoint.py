@@ -14,10 +14,8 @@ from ..config import (
 from ..models.baseline import BaselineCNN
 
 
-def load_baseline_model(
-    checkpoint_path: str | Path, model_config: ModelConfig, device: str | torch.device
-) -> BaselineCNN:
-    """Restore the baseline for inference using the architecture from the supplied config."""
+def load_checkpoint(checkpoint_path: str | Path) -> dict:
+    """Read current and legacy Pixelarter checkpoints onto CPU."""
     try:
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     except UnpicklingError as error:
@@ -37,6 +35,16 @@ def load_baseline_model(
         ):
             checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
 
+    if not isinstance(checkpoint, dict):
+        raise ValueError(f"Expected a checkpoint dictionary in {checkpoint_path}")
+    return checkpoint
+
+
+def load_baseline_model(
+    checkpoint_path: str | Path, model_config: ModelConfig, device: str | torch.device
+) -> BaselineCNN:
+    """Restore the baseline for inference using the architecture from the supplied config."""
+    checkpoint = load_checkpoint(checkpoint_path)
     model = BaselineCNN(
         in_channels=model_config.in_channels,
         out_channels=model_config.out_channels,

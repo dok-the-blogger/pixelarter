@@ -51,6 +51,24 @@ For a canonical corpus, set `dataset.data_dir` to the directory for the training
 `dataset.source_format` to `pixelart`. This requires at least one `.pixelart` file.
 The default `auto` uses canonical files if present under the selected directory and otherwise
 uses raster images. Use `raster` to select PNG/JPEG explicitly. The RGB trainer accepts all three settings.
+An empty or missing training directory stops the run before it writes a checkpoint.
+
+Use `--resume` to continue from the last completed epoch in `training.save_dir`.
+
+```bash
+python scripts/train.py --config configs/baseline_train.yaml --resume
+```
+
+To continue a checkpoint from another run, pass its path after `--resume` and choose
+a new `training.save_dir`. The first new epoch writes `latest_model.pth` there.
+Subsequent restarts use `--resume` alone. The saved weights and Adam state, including the
+learning rate, carry over. `training.epochs` is the total target. For example, resuming
+after epoch 7 with a target of 10 runs epochs 8 through 10. Repeating the command
+after reaching the target leaves the checkpoint intact. Without `--resume`, training starts fresh.
+
+New checkpoints also preserve random state for sampling and degradation. Checkpoints from
+older runs resume with fresh randomness, and those containing a `Config` object require
+PyTorch 2.5 or later.
 
 #### Indexed training patches
 
