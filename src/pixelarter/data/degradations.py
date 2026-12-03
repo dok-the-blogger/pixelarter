@@ -14,6 +14,12 @@ def _jpeg(img, quality, *, subsampling=-1):
             return decoded.convert("RGB")
 
 
+def _rescale(img: Image.Image, scale: float, down_method, up_method) -> Image.Image:
+    w, h = img.size
+    new_w, new_h = max(1, int(w / scale)), max(1, int(h / scale))
+    return img.resize((new_w, new_h), resample=down_method).resize((w, h), resample=up_method)
+
+
 class DegradationPipeline:
     """
     Baseline degradation pipeline to synthesize 'nearly-pixel-art' from clean pixel art.
@@ -33,7 +39,8 @@ class DegradationPipeline:
         if not self.cfg.enabled:
             return img
 
-        if getattr(self.cfg, "profile", "baseline") == "clean_weak_mix":
+        profile = getattr(self.cfg, "profile", "baseline")
+        if profile == "clean_weak_mix":
             draw = random.random()
             if draw < 0.25:
                 return img
@@ -41,7 +48,53 @@ class DegradationPipeline:
                 return img.filter(ImageFilter.GaussianBlur(radius=0.5))
             if draw < 0.5:
                 return _jpeg(img, 95, subsampling=0)
+            return self._baseline(img)
+        if profile == "restoration_v1":
+            return self._restoration_v1(img)
         return self._baseline(img)
+
+    def _restoration_v1(self, img: Image.Image) -> Image.Image:
+        """
+        Physically grounded degradation mix for 1x-grid pixel art restoration.
+
+        Omits hue rotation and blind subpixel affine shifts that force MSE models
+        into spatial/color averaging.
+        """
+        draw = random.random()
+        if draw < 0.20:
+            return img
+        if draw < 0.45:
+            radius = random.uniform(0.3, 1.0)
+            return img.filter(ImageFilter.GaussianBlur(radius=radius))
+        if draw < 0.70:
+            scale = random.uniform(1.25, 2.25)
+            down_method = random.choice(
+                [Image.Resampling.BILINEAR, Image.Resampling.BICUBIC, Image.Resampling.BOX]
+            )
+            up_method = random.choice([Image.Resampling.BILINEAR, Image.Resampling.BICUBIC])
+            return _rescale(img, scale, down_method, up_method)
+        if draw < 0.90:
+            quality = random.randint(65, 95)
+            subsampling = 2 if random.random() < 0.5 else 0
+            return _jpeg(img, quality, subsampling=subsampling)
+
+        # Mild compound degradation: soft blur or mild rescale + JPEG + optional light noise.
+        if random.random() < 0.5:
+            out = img.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.3, 0.6)))
+        else:
+            out = _rescale(
+                img,
+                random.uniform(1.25, 1.75),
+                Image.Resampling.BILINEAR,
+                Image.Resampling.BILINEAR,
+            )
+        out = _jpeg(out, random.randint(70, 92), subsampling=2 if random.random() < 0.5 else 0)
+        noise_std = random.uniform(0.0, 0.015)
+        if noise_std > 0:
+            t_img = F.to_tensor(out)
+            t_img = torch.clamp(t_img + torch.randn_like(t_img) * noise_std, 0.0, 1.0)
+            out = F.to_pil_image(t_img)
+        return out
 
     def _baseline(self, img):
         # 1. Scaling degradation (simulate upscaled pixel art with artifacts)

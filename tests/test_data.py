@@ -90,3 +90,37 @@ def test_baseline_and_disabled_mix_do_not_draw_a_profile(monkeypatch):
     assert DegradationPipeline(DegradationConfig(profile="clean_weak_mix", enabled=False)).apply(image) is image
     with pytest.raises(ValueError, match="degradation profile"):
         DegradationConfig(profile="typo")
+
+
+@pytest.mark.parametrize(
+    ("draw", "branch"),
+    [(0.0, "clean"), (0.1999, "clean"), (0.20, "blur"), (0.4499, "blur"),
+     (0.45, "rescale"), (0.6999, "rescale"), (0.70, "jpeg"), (0.8999, "jpeg"),
+     (0.90, "compound"), (0.9999, "compound")],
+)
+def test_restoration_v1_selects_expected_branch(monkeypatch, draw, branch):
+    image = Image.new("RGB", (32, 32))
+    image.putdata([((i * 55) % 256, (i * 31) % 256, (i * 79) % 256) for i in range(1024)])
+    pipe = DegradationPipeline(DegradationConfig(profile="restoration_v1"))
+    draws = iter([draw, 0.25, 0.25, 0.25])
+    monkeypatch.setattr(random, "random", lambda: next(draws, 0.25))
+    output = pipe.apply(image)
+    assert output.size == image.size
+    assert output.mode == "RGB"
+    if branch == "clean":
+        assert output is image
+    else:
+        assert output.tobytes() != image.tobytes()
+
+
+def test_restoration_v1_preserves_flat_color_without_hue_shift():
+    # Solid patch under blur/rescale/jpeg branches must not suffer hue rotation.
+    solid = Image.new("RGB", (32, 32), (136, 112, 216))
+    pipe = DegradationPipeline(DegradationConfig(profile="restoration_v1"))
+    random.seed(7)
+    for _ in range(25):
+        out = pipe.apply(solid.copy())
+        r, g, b = out.getpixel((16, 16))
+        assert abs(r - 136) <= 12
+        assert abs(g - 112) <= 12
+        assert abs(b - 216) <= 12

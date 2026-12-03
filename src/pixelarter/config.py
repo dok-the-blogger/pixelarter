@@ -13,11 +13,13 @@ class DatasetConfig:
     source_format: Literal["auto", "pixelart", "raster"] = "auto"
     pixelart_cache_mib: int = 32
 
+
 @dataclass
 class DataLoaderConfig:
     batch_size: int = 32
     num_workers: int = 4
     shuffle: bool = True
+
 
 @dataclass
 class ModelConfig:
@@ -25,6 +27,17 @@ class ModelConfig:
     in_channels: int = 3
     out_channels: int = 3
     head_type: str = "rgb"
+    base_channels: int = 32
+    num_blocks: int = 6
+
+    def __post_init__(self):
+        if self.name not in ("baseline_unet", "baseline_cnn", "residual_cnn"):
+            raise ValueError(f"Unknown model name: {self.name!r}")
+        if self.base_channels < 1:
+            raise ValueError(f"base_channels must be >= 1, got {self.base_channels!r}")
+        if self.num_blocks < 1:
+            raise ValueError(f"num_blocks must be >= 1, got {self.num_blocks!r}")
+
 
 @dataclass
 class TrainingConfig:
@@ -33,6 +46,15 @@ class TrainingConfig:
     device: str = "cuda"
     save_dir: str = "runs/baseline"
     log_every_n_steps: int = 50
+    loss: Literal["mse", "l1"] = "mse"
+    seed: int | None = None
+
+    def __post_init__(self):
+        if self.loss not in ("mse", "l1"):
+            raise ValueError(f"Unknown training loss: {self.loss!r}")
+        if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
+            raise ValueError(f"training.seed must be a non-negative integer or None, got {self.seed!r}")
+
 
 @dataclass
 class DegradationConfig:
@@ -43,11 +65,12 @@ class DegradationConfig:
     blur_prob: float = 0.3
     jpeg_prob: float = 0.2
     shift_prob: float = 0.5
-    profile: Literal["baseline", "clean_weak_mix"] = "baseline"
+    profile: Literal["baseline", "clean_weak_mix", "restoration_v1"] = "baseline"
 
     def __post_init__(self):
-        if self.profile not in ("baseline", "clean_weak_mix"):
+        if self.profile not in ("baseline", "clean_weak_mix", "restoration_v1"):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
+
 
 @dataclass
 class Config:
@@ -57,21 +80,22 @@ class Config:
     training: TrainingConfig
     degradation: DegradationConfig = field(default_factory=DegradationConfig)
 
+
 def load_config(path: str) -> Config:
-    with open(path, encoding='utf-8') as f:
+    with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f)
 
     # Simple manual mapping to dataclasses
-    dataset_cfg = DatasetConfig(**data.get('dataset', {}))
-    dataloader_cfg = DataLoaderConfig(**data.get('dataloader', {}))
-    model_cfg = ModelConfig(**data.get('model', {}))
-    training_cfg = TrainingConfig(**data.get('training', {}))
+    dataset_cfg = DatasetConfig(**data.get("dataset", {}))
+    dataloader_cfg = DataLoaderConfig(**data.get("dataloader", {}))
+    model_cfg = ModelConfig(**data.get("model", {}))
+    training_cfg = TrainingConfig(**data.get("training", {}))
 
-    deg_data = data.get('degradation', {})
-    if 'scale_range' in deg_data and isinstance(deg_data['scale_range'], list):
-        deg_data['scale_range'] = tuple(deg_data['scale_range'])
-    if 'noise_var_range' in deg_data and isinstance(deg_data['noise_var_range'], list):
-        deg_data['noise_var_range'] = tuple(deg_data['noise_var_range'])
+    deg_data = data.get("degradation", {})
+    if "scale_range" in deg_data and isinstance(deg_data["scale_range"], list):
+        deg_data["scale_range"] = tuple(deg_data["scale_range"])
+    if "noise_var_range" in deg_data and isinstance(deg_data["noise_var_range"], list):
+        deg_data["noise_var_range"] = tuple(deg_data["noise_var_range"])
 
     degradation_cfg = DegradationConfig(**deg_data)
 
@@ -80,5 +104,5 @@ def load_config(path: str) -> Config:
         dataloader=dataloader_cfg,
         model=model_cfg,
         training=training_cfg,
-        degradation=degradation_cfg
+        degradation=degradation_cfg,
     )
