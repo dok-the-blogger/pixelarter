@@ -41,13 +41,9 @@ class DegradationPipeline:
 
         profile = getattr(self.cfg, "profile", "baseline")
         if profile == "near_pixelart_v1":
-            draw = random.random()
-            if draw < 0.5:
-                return img
-            if draw < 0.75:
-                radius = random.uniform(0.25, 0.5)
-                return img.filter(ImageFilter.GaussianBlur(radius=radius))
-            return _jpeg(img, 95, subsampling=0)
+            return self._near_pixelart_v1(img)
+        if profile == "near_pixelart_hard_v1":
+            return self._near_pixelart_hard_v1(img)
         if profile == "clean_weak_mix":
             draw = random.random()
             if draw < 0.25:
@@ -60,6 +56,39 @@ class DegradationPipeline:
         if profile == "restoration_v1":
             return self._restoration_v1(img)
         return self._baseline(img)
+
+    def _near_pixelart_v1(self, img: Image.Image) -> Image.Image:
+        draw = random.random()
+        if draw < 0.5:
+            return img
+        if draw < 0.75:
+            radius = random.uniform(0.25, 0.5)
+            return img.filter(ImageFilter.GaussianBlur(radius=radius))
+        return _jpeg(img, 95, subsampling=0)
+
+    def _near_pixelart_hard_v1(self, img: Image.Image) -> Image.Image:
+        """
+        Harsher native-1x-grid degradation mix that preserves logical pixel positions.
+
+        20% clean, 30% stronger 1x-grid Gaussian blur (0.45..0.95 px),
+        30% harsh JPEG (quality 50..80, 80% 4:2:0 / 20% 4:4:4 chroma),
+        and 20% compound blur (0.35..0.75 px) + harsh JPEG (quality 55..85, 80% 4:2:0).
+        """
+        draw = random.random()
+        if draw < 0.20:
+            return img
+        if draw < 0.50:
+            radius = random.uniform(0.45, 0.95)
+            return img.filter(ImageFilter.GaussianBlur(radius=radius))
+        if draw < 0.80:
+            quality = random.randint(50, 80)
+            subsampling = 2 if random.random() < 0.8 else 0
+            return _jpeg(img, quality, subsampling=subsampling)
+
+        blurred = img.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.35, 0.75)))
+        quality = random.randint(55, 85)
+        subsampling = 2 if random.random() < 0.8 else 0
+        return _jpeg(blurred, quality, subsampling=subsampling)
 
     def _restoration_v1(self, img: Image.Image) -> Image.Image:
         """
