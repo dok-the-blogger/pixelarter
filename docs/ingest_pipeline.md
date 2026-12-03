@@ -33,6 +33,8 @@ Every image is assigned a score (`0` to `100`), a boolean `pixel_perfect` flag, 
 
 In **strict mode** (`--strict` or `check-perfect`), any warning, defect, or required normalization fails validation (`pixel_perfect = false`, `verdict = rejected`, exit code `1`). Pass `--allow-upscale` if clean unshifted nearest-neighbor `Nx` upscales should be treated as pixel-perfect.
 
+For an exact, aligned enlargement, inspection measures color frequencies, edges, isolated pixels and mixels on the recovered 1× grid. Their counts and ratios match those of the original sprite. The input grid's scale and phase are reported in source pixels. If a larger shifted or cropped grid also fits, it takes precedence over a smaller aligned scale. Strict validation rejects that crop, and ordinary ingest skips scale collapse.
+
 ## Safe Normalizations
 
 The normalizations performed during `ingest-png` are strictly non-destructive:

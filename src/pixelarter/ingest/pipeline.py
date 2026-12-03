@@ -80,17 +80,21 @@ def _evaluate_color_and_alpha(
 
 def _evaluate_grid_and_artifacts(
     res: PngInspectionResult,
-    scale: int | None,
     is_strict_scale: bool,
-    shifted_scale: int | None,
-    phase_offset: tuple[int, int] | None,
     mixel_info: tuple[bool, int | None, float],
     aa_info: tuple[bool, int, float],
     allow_near_color_merge: bool,
     strict: bool,
 ) -> int:
     penalty = 0
-    if scale is not None:
+    scale = res.suspected_integer_scale
+    if res.grid_phase_offset is not None:
+        ox, oy = res.grid_phase_offset
+        res.reasons.append(
+            f"Shifted or cropped integer grid detected (x{scale}, phase offset x={ox}, y={oy})."
+        )
+        penalty += 35
+    elif scale is not None:
         if is_strict_scale:
             res.warnings.append(f"Strict integer upscale detected (x{scale}).")
             res.suggested_normalizations.append("collapse_integer_upscale")
@@ -105,12 +109,6 @@ def _evaluate_grid_and_artifacts(
                 f"Non-strict upscale detected (x{scale}) without near-color-merge allowed. Rejecting hidden magic."
             )
             penalty += 40
-    elif shifted_scale is not None and phase_offset is not None:
-        res.reasons.append(
-            f"Shifted or cropped integer grid detected (x{shifted_scale}, "
-            f"phase offset x={phase_offset[0]}, y={phase_offset[1]})."
-        )
-        penalty += 35
 
     has_mixels, mixel_scale, mixel_off_grid_ratio = mixel_info
     if has_mixels:
@@ -226,37 +224,44 @@ def inspect_image(
         target_palette_id=palette_id,
     )
 
-    num_unique, _, unique_ratio, rare_ratio = analyze_colors(img_rgba)
-    res.unique_colors = num_unique
-
-    alpha_mode, has_dirty_alpha = analyze_alpha(img_rgba)
-    res.alpha_mode_summary = alpha_mode
-
     scale, is_strict_scale = detect_integer_scale(img_rgba, max_scale)
-    shifted_scale, phase_offset = (
-        (None, None) if scale is not None else detect_shifted_grid(img_rgba, max_scale)
+    # A cropped 4x grid can still consist of perfectly aligned 2x blocks.
+    shifted_scale, phase_offset = detect_shifted_grid(
+        img_rgba, max_scale, min_scale=(scale or 1) + 1
     )
     if shifted_scale is not None:
-        res.grid_phase_offset = phase_offset
-    res.suspected_integer_scale = scale if scale is not None else shifted_scale
+        scale, is_strict_scale = shifted_scale, False
+    res.suspected_integer_scale = scale
+    res.grid_phase_offset = phase_offset
+
+    logical_img = img_rgba
+    if is_strict_scale and scale is not None:
+        logical_img, _ = collapse_integer_upscale(img_rgba, scale)
+        res.logical_height, res.logical_width = logical_img.shape[:2]
+
+    num_unique, _, unique_ratio, rare_ratio = analyze_colors(logical_img)
+    res.unique_colors = num_unique
+
+    alpha_mode, has_dirty_alpha = analyze_alpha(logical_img)
+    res.alpha_mode_summary = alpha_mode
 
     mixel_info = (
         (False, None, 0.0)
-        if ((scale is not None and is_strict_scale) or shifted_scale is not None)
-        else detect_mixels(img_rgba, max_scale)
+        if shifted_scale is not None
+        else detect_mixels(logical_img, max_scale)
     )
     res.has_mixels = mixel_info[0]
 
-    aa_info = analyze_rgb_antialiasing(img_rgba)
+    aa_info = analyze_rgb_antialiasing(logical_img)
     res.has_rgb_antialiasing = aa_info[0]
 
-    flat_ratio = analyze_discreteness(img_rgba)
-    orphan_info = analyze_orphans(img_rgba)
-    double_corner_count = analyze_doubles(img_rgba)
+    flat_ratio = analyze_discreteness(logical_img)
+    orphan_info = analyze_orphans(logical_img)
+    double_corner_count = analyze_doubles(logical_img)
 
     palette_info: tuple[bool | None, int, float] = (None, 0, 0.0)
     if palette_id is not None:
-        palette_info = analyze_palette_compliance(img_rgba, palette_id)
+        palette_info = analyze_palette_compliance(logical_img, palette_id)
         res.palette_compliant = palette_info[0]
 
     penalty = _evaluate_color_and_alpha(
@@ -271,10 +276,7 @@ def inspect_image(
     )
     penalty += _evaluate_grid_and_artifacts(
         res,
-        scale,
         is_strict_scale,
-        shifted_scale,
-        phase_offset,
         mixel_info,
         aa_info,
         allow_near_color_merge,
@@ -328,7 +330,7 @@ def inspect_image(
         "unique_ratio": float(unique_ratio),
         "rare_ratio": float(rare_ratio),
         "flat_ratio": float(flat_ratio),
-        "is_strict_scale": bool(is_strict_scale) if scale is not None else False,
+        "is_strict_scale": is_strict_scale,
         "strict_mode": bool(strict),
         "allow_strict_upscale": bool(allow_strict_upscale),
         "mixels": {

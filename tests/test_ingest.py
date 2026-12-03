@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from pixelarter.ingest.models import Verdict
@@ -47,14 +48,17 @@ def _make_upscaled_8x() -> np.ndarray:
     return np.repeat(np.repeat(base, 8, axis=0), 8, axis=1)
 
 
-def _make_shifted_grid() -> np.ndarray:
+def _make_checkerboard_4x() -> np.ndarray:
     base = np.zeros((4, 4, 4), dtype=np.uint8)
     base[:, :, 3] = 255
     for y in range(4):
         for x in range(4):
             base[y, x] = [255, 0, 0, 255] if (x + y) % 2 == 0 else [0, 0, 255, 255]
-    up = np.repeat(np.repeat(base, 4, axis=0), 4, axis=1)
-    return up[1:, 1:].copy()
+    return np.repeat(np.repeat(base, 4, axis=0), 4, axis=1)
+
+
+def _make_shifted_grid() -> np.ndarray:
+    return _make_checkerboard_4x()[1:, 1:].copy()
 
 
 def _make_mixels() -> np.ndarray:
@@ -193,6 +197,49 @@ def test_inspect_shifted_grid_rejected(tmpdir):
     assert res.pixel_perfect is False
     assert res.verdict == Verdict.REJECTED
     assert any("Shifted or cropped" in r for r in res.reasons)
+
+
+@pytest.mark.parametrize("scale", [2, 4])
+@pytest.mark.parametrize("make_image", [_make_rgb_aa, _make_orphan_noise, _make_mixels])
+def test_allowed_upscale_preserves_artifact_diagnostics(make_image, scale):
+    original = make_image()
+    reference = inspect_image(original, strict=True)
+    enlarged = original.repeat(scale, axis=0).repeat(scale, axis=1)
+    result = inspect_image(enlarged, strict=True, allow_strict_upscale=True)
+
+    assert result.suspected_integer_scale == scale
+    assert result.verdict == reference.verdict == Verdict.REJECTED
+    assert result.pixel_perfect is False
+    assert result.reasons == reference.reasons
+    assert result.score == reference.score
+    assert (result.logical_height, result.logical_width) == original.shape[:2]
+    assert (result.source_height, result.source_width) == enlarged.shape[:2]
+    for key in ("rgb_antialiasing", "structure", "mixels"):
+        assert result.metadata[key] == reference.metadata[key]
+
+
+@pytest.mark.parametrize(
+    ("top", "left", "phase"),
+    [(2, 2, (2, 2)), (2, 0, (0, 2)), (0, 0, (0, 0))],
+)
+def test_cropped_grid_beats_smaller_aligned_scale(tmp_path, top, left, phase):
+    cropped = _make_checkerboard_4x()[top:top + 14, left:left + 14]
+    result = inspect_image(cropped, strict=True, allow_strict_upscale=True)
+
+    assert result.verdict == Verdict.REJECTED
+    assert result.pixel_perfect is False
+    assert result.suspected_integer_scale == 4
+    assert result.grid_phase_offset == phase
+    assert any("Shifted or cropped" in reason for reason in result.reasons)
+    assert "collapse_integer_upscale" not in result.suggested_normalizations
+
+    path = tmp_path / "cropped.png"
+    Image.fromarray(cropped).save(path)
+    pixelart, report = process_ingest(str(path))
+    assert pixelart is not None
+    assert (pixelart.width, pixelart.height) == (14, 14)
+    assert report.grid_phase_offset == phase
+    assert "collapse_integer_upscale" not in report.applied_normalizations
 
 
 def test_inspect_mixels_rejected(tmpdir):
