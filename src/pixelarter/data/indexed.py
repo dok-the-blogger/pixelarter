@@ -1,0 +1,114 @@
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from random import choice, randint
+
+import numpy as np
+import torch
+import torchvision.transforms.functional as F
+from PIL import Image
+from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import Dataset, default_collate
+
+from pixelarter.config import DatasetConfig, DegradationConfig
+from pixelarter.formats.pixelart import load_pixelart
+from pixelarter.formats.png import hex_to_rgb
+from pixelarter.palette.registry import get_builtin_palette
+
+from .degradations import DegradationPipeline
+
+
+def pixelart_files(directory: Path) -> Iterator[Path]:
+    return (p for p in directory.rglob("*") if p.suffix.lower() == ".pixelart" and p.is_file())
+
+
+def _context_axis(length: int, input_size: int, target_size: int) -> tuple[np.ndarray, np.ndarray]:
+    # Sample all possible target origins, including the edges. Center a smaller work in the target.
+    origin = (
+        randint(0, length - target_size)
+        if length >= target_size
+        else -((target_size - length) // 2)
+    )
+    coords = np.arange(input_size) + origin - (input_size - target_size) // 2
+    return coords.clip(0, length - 1), (coords >= 0) & (coords < length)
+
+
+class IndexedPixelartDataset(Dataset):
+    """Sample one work, then one clean logical target and its surrounding degraded RGB context."""
+
+    def __init__(self, config: DatasetConfig, degradation_config: DegradationConfig):
+        self.input_size = config.input_size
+        self.target_size = config.target_size
+        if not 0 < self.target_size <= self.input_size:
+            raise ValueError("Expected 0 < target_size <= input_size")
+        self.epoch_length = config.epoch_length
+        self.pipeline = DegradationPipeline(degradation_config)
+        self.image_paths = sorted(pixelart_files(Path(config.data_dir)))
+        if not self.image_paths:
+            raise ValueError(f"No .pixelart works found in {config.data_dir}")
+
+    def __len__(self) -> int:
+        return self.epoch_length
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        if not -len(self) <= idx < len(self):
+            raise IndexError(idx)
+        path = choice(self.image_paths)
+        try:
+            work = load_pixelart(str(path))
+            colors = (
+                get_builtin_palette(work.palette_id)
+                if work.palette_mode == "builtin"
+                else work.palette
+            )
+            palette = np.array([hex_to_rgb(color) for color in colors], dtype=np.uint8)
+            if (
+                not work.indices.size
+                or work.indices.min() < 0
+                or work.indices.max() >= len(palette)
+            ):
+                raise ValueError("Grid is empty or contains an index outside the work palette")
+            transparent = work.transparent_index
+            if transparent is not None and not (
+                type(transparent) is int and 0 <= transparent < len(palette)
+            ):
+                raise ValueError(
+                    "transparent_index is outside the work palette or is not an integer"
+                )
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+
+        ys, y_valid = _context_axis(work.height, self.input_size, self.target_size)
+        xs, x_valid = _context_axis(work.width, self.input_size, self.target_size)
+        indices = work.indices[np.ix_(ys, xs)]
+        valid = y_valid[:, None] & x_valid
+        if transparent is not None:
+            indices[~valid] = transparent
+        rgb = palette[indices]
+        if transparent is not None:
+            rgb[indices == transparent] = 0  # Match the canonical render on a black background.
+
+        start = (self.input_size - self.target_size) // 2
+        center = slice(start, start + self.target_size)
+        labels = torch.from_numpy(indices[center, center].astype(np.int64))
+        transparent_index = -1 if transparent is None else transparent
+        return {
+            "input_rgb": F.to_tensor(self.pipeline.apply(Image.fromarray(rgb))).float(),
+            "target_rgb": F.to_tensor(rgb[center, center]).float(),
+            "target_indices": labels,
+            "palette": torch.from_numpy(palette).float().div_(255),
+            "transparent_mask": labels == transparent_index,
+            "transparent_index": torch.tensor(transparent_index, dtype=torch.long),
+            "valid_mask": torch.from_numpy(valid[center, center].copy()),
+        }
+
+
+def collate_indexed_patches(samples: Sequence[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+    """Stack patches and pad only the palettes, keeping each work's local labels intact."""
+    palettes = [sample["palette"] for sample in samples]
+    batch = default_collate(
+        [{k: v for k, v in sample.items() if k != "palette"} for sample in samples]
+    )
+    batch["palette"] = pad_sequence(palettes, batch_first=True)
+    lengths = torch.tensor([len(palette) for palette in palettes])
+    batch["palette_mask"] = torch.arange(batch["palette"].size(1)) < lengths[:, None]
+    return batch

@@ -46,6 +46,41 @@ To run the baseline training on synthetic degraded pairs:
    python scripts/train.py --config configs/baseline_train.yaml
    ```
 
+For a canonical corpus, set `dataset.data_dir` to the directory for the training split
+(for example, `data/corpus-v1/train/pixelart`) and
+`dataset.source_format` to `pixelart`. This requires at least one `.pixelart` file.
+The default `auto` uses canonical files if present under the selected directory and otherwise
+uses raster images. Use `raster` to select PNG/JPEG explicitly. The RGB trainer accepts all three settings.
+
+#### Indexed training patches
+
+```python
+from torch.utils.data import DataLoader
+from pixelarter.config import load_config
+from pixelarter.data.dataset import IndexedPixelartDataset, collate_indexed_patches
+
+cfg = load_config("configs/baseline_train.yaml")  # Set dataset.data_dir to train/pixelart.
+data = IndexedPixelartDataset(cfg.dataset, cfg.degradation)
+batch = next(iter(DataLoader(data, batch_size=8, collate_fn=collate_indexed_patches)))
+```
+
+Each draw samples a work uniformly and chooses a target on its logical grid. The default sample contains
+
+| Field | Shape | Meaning |
+| --- | --- | --- |
+| `input_rgb` | 3 × 32 × 32 | Degraded RGB context, float32 in [0, 1] |
+| `target_rgb` | 3 × 16 × 16 | Clean RGB center in the same range, with transparent cells rendered black |
+| `target_indices` | 16 × 16 | int64 labels in the work's original palette order |
+| `palette` | K × 3 | Complete builtin or embedded RGB palette in [0, 1], including unused entries |
+| `transparent_mask` | 16 × 16 | True where the target index equals the work's transparent index |
+| `transparent_index` | scalar | Original index, or −1 for a work without transparency |
+| `valid_mask` | 16 × 16 | True for cells inside the source artwork |
+
+Small works keep their logical cell size. Padding uses the transparent index when available and
+repeats edge indices for opaque works. To select visible artwork cells, use
+`batch["valid_mask"] & ~batch["transparent_mask"]`. Batching pads palettes to the longest in
+the batch. `palette_mask[b, k]` is true for each real palette entry of work `b`.
+
 ### Inference
 
 To run inference on a single degraded image:

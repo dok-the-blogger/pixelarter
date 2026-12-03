@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Literal
 
 import yaml
 
@@ -9,6 +10,7 @@ class DatasetConfig:
     input_size: int = 32
     target_size: int = 16
     epoch_length: int = 1000
+    source_format: Literal["auto", "pixelart", "raster"] = "auto"
 
 @dataclass
 class DataLoaderConfig:
