@@ -136,3 +136,37 @@ def test_invalid_resume_preserves_existing_output(tmp_path):
     assert failed.returncode != 0
     assert "optimizer_state_dict" in failed.stderr
     assert checkpoint.read_bytes() == b"previous output"
+
+
+def test_cosine_fork_uses_absolute_horizon_and_restores_the_optimizer(tmp_path):
+    from pixelarter.training.loop import cosine_lr
+
+    write_image(tmp_path)
+    torch.set_num_threads(1)
+    base = load_config(write_config(tmp_path, epochs=1, run="parent"))
+    base.training.seed = 42
+    train_loop(base)
+    parent = tmp_path / "parent" / "latest_model.pth"
+    config = load_config(write_config(tmp_path, epochs=2, run="split"))
+    training = config.training
+    training.lr_schedule = "cosine"
+    training.lr_decay_start_epoch, training.lr_decay_end_epoch = 1, 3
+    train_loop(config, resume_from=parent)
+    split = tmp_path / "split" / parent.name
+    midpoint = torch.load(split, weights_only=True)
+    assert midpoint["last_lr"] == pytest.approx(5.5e-5)
+    assert midpoint["optimizer_state_dict"]["param_groups"][0]["lr"] == midpoint["last_lr"]
+    training.epochs = 3
+    train_loop(config, resume_from=split)
+    training.save_dir = str(tmp_path / "continuous")
+    train_loop(config, resume_from=parent)
+    actual = torch.load(split, weights_only=True)
+    expected = torch.load(tmp_path / "continuous" / parent.name, weights_only=True)
+    for key in ("model_state_dict", "optimizer_state_dict", "rng_state"):
+        torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+    assert actual["last_lr"] == actual["optimizer_state_dict"]["param_groups"][0]["lr"] == 1e-5
+    assert actual["config"]["training"]["lr"] == 1e-4
+    training.lr_decay_start_epoch, training.lr_decay_end_epoch = 60, 100
+    assert [cosine_lr(training, e) for e in (60, 80, 100)] == pytest.approx([1e-4, 5.5e-5, 1e-5])
+    with pytest.raises(ValueError, match="Cannot change"):
+        train_loop(config, resume_from=split)
