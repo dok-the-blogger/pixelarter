@@ -1,3 +1,4 @@
+import math
 import random
 from dataclasses import asdict
 from pathlib import Path
@@ -8,12 +9,23 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from ..config import Config, ModelConfig
+from ..config import Config, TrainingConfig
 from ..data.dataset import PixelartDataset
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
 
 LATEST_CHECKPOINT = "latest_model.pth"
+
+
+def cosine_lr(training: TrainingConfig, epoch: int) -> float:
+    """Rate used for updates in this one-based epoch, independent of the stop epoch."""
+    start, end = training.lr_decay_start_epoch, training.lr_decay_end_epoch
+    if epoch <= start:
+        return training.lr
+    if epoch >= end:
+        return training.min_lr
+    fraction = (epoch - start) / (end - start)
+    return training.min_lr + 0.5 * (training.lr - training.min_lr) * (1 + math.cos(math.pi * fraction))
 
 
 def _seed_rng(seed: int, device: torch.device) -> None:
@@ -40,6 +52,7 @@ def _save_checkpoint(
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "loss": avg_loss,
+        "last_lr": optimizer.param_groups[0]["lr"],
         "config": run_config,
         "rng_state": rng_state,
     }
@@ -53,7 +66,7 @@ def _save_checkpoint(
 def _restore_training_state(
     path: str | Path,
     model: nn.Module,
-    model_config: ModelConfig,
+    config: Config,
     optimizer: torch.optim.Adam,
     device: torch.device,
 ) -> int:
@@ -66,11 +79,14 @@ def _restore_training_state(
     if type(epoch) is not int or epoch < 0:
         raise ValueError(f"Cannot resume {path}: invalid completed epoch {epoch!r}")
 
+    model_config = config.model
     saved_config = checkpoint.get("config", {})
     if isinstance(saved_config, Config):
         saved_head = saved_config.model.head_type
         saved_name = saved_config.model.name
+        saved_training = vars(saved_config.training)
     else:
+        saved_training = saved_config.get("training", {})
         saved_model = saved_config.get("model", {})
         saved_head = saved_model.get("head_type", model_config.head_type)
         saved_name = saved_model.get("name", model_config.name)
@@ -78,6 +94,13 @@ def _restore_training_state(
         raise ValueError(f"Cannot resume {path}: model head_type differs from the checkpoint")
     if canonical_model_name(saved_name) != canonical_model_name(model_config.name):
         raise ValueError(f"Cannot resume {path}: model name differs from the checkpoint")
+    training = config.training
+    if saved_training.get("lr_schedule", "constant") == "cosine":
+        keys = ("lr_schedule", "lr", "min_lr", "lr_decay_start_epoch", "lr_decay_end_epoch")
+        if any(saved_training.get(key) != getattr(training, key) for key in keys):
+            raise ValueError("Cannot change a running cosine schedule on resume")
+    elif training.lr_schedule == "cosine" and epoch + 1 > training.lr_decay_start_epoch:
+        raise ValueError("Cannot start cosine decay retroactively from a constant-rate checkpoint")
     model.load_state_dict(checkpoint["model_state_dict"])
     optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
 
@@ -122,7 +145,7 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
     checkpoint_path = Path(config.training.save_dir) / LATEST_CHECKPOINT
     start_epoch = 0
     if resume_from is not None:
-        start_epoch = _restore_training_state(resume_from, model, config.model, optimizer, device)
+        start_epoch = _restore_training_state(resume_from, model, config, optimizer, device)
         if start_epoch >= config.training.epochs:
             print(
                 f"Checkpoint has completed {start_epoch} epoch(s), "
@@ -138,9 +161,14 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
 
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     run_config = asdict(config)
-    run_config["training"]["lr"] = optimizer.param_groups[0]["lr"]
+    if config.training.lr_schedule == "constant":
+        run_config["training"]["lr"] = optimizer.param_groups[0]["lr"]
     print(f"Starting training on {device}...")
     for epoch in range(start_epoch, config.training.epochs):
+        if config.training.lr_schedule == "cosine":
+            for group in optimizer.param_groups:
+                group["lr"] = cosine_lr(config.training, epoch + 1)
+        print(f"Epoch [{epoch+1}/{config.training.epochs}] lr={optimizer.param_groups[0]['lr']:.12g}")
         model.train()
         total_loss = 0.0
 

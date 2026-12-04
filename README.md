@@ -97,6 +97,12 @@ Subsequent restarts use `--resume` alone. The saved weights and Adam state, incl
 learning rate, carry over. `training.epochs` is the total target. For example, resuming
 after epoch 7 with a target of 10 runs epochs 8 through 10. Repeating the command
 after reaching the target leaves the checkpoint intact. Without `--resume`, training starts fresh.
+A cosine fork keeps the Adam moments and patch stream. Set `training.lr_schedule: cosine`,
+`lr: 0.0001`, `min_lr: 0.00001`, `lr_decay_start_epoch: 60`, and
+`lr_decay_end_epoch: 100` in the training section. The starting checkpoint has 60
+completed epochs. Keep these settings when saving at 80 and continuing to 100.
+The checkpoint records the schedule, the base rate and `last_lr` used for its final epoch.
+
 
 New checkpoints also preserve random state for sampling and degradation. Checkpoints from
 older runs resume with fresh randomness, and those containing a `Config` object require
