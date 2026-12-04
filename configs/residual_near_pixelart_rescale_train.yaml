@@ -1,0 +1,33 @@
+dataset:
+  data_dir: "data/raw"
+  input_size: 32
+  target_size: 16
+  epoch_length: 2000
+  source_format: "pixelart"
+  pixelart_cache_mib: 32
+
+dataloader:
+  batch_size: 16
+  num_workers: 0
+  shuffle: true
+
+model:
+  name: "residual_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 32
+  num_blocks: 6
+
+training:
+  epochs: 40
+  lr: 0.0001
+  device: "cuda"
+  save_dir: "runs/residual_near_pixelart_rescale"
+  log_every_n_steps: 10
+  loss: "mse"
+  seed: 42
+
+degradation:
+  profile: "near_pixelart_rescale_v1"
+  enabled: true

@@ -20,6 +20,11 @@ def _rescale(img: Image.Image, scale: float, down_method, up_method) -> Image.Im
     return img.resize((new_w, new_h), resample=down_method).resize((w, h), resample=up_method)
 
 
+def bilinear_round_trip(img: Image.Image, reduced_size: tuple[int, int]) -> Image.Image:
+    reduced = img.resize(reduced_size, Image.Resampling.BILINEAR)
+    return reduced.resize(img.size, Image.Resampling.BILINEAR)
+
+
 class DegradationPipeline:
     """
     Baseline degradation pipeline to synthesize 'nearly-pixel-art' from clean pixel art.
@@ -32,17 +37,41 @@ class DegradationPipeline:
             Image.Resampling.BICUBIC
         ]
 
+    def sample_rescale_size(self, size: tuple[int, int]) -> tuple[int, int] | None:
+        """Choose the intermediate size on the original grid; None selects a local effect."""
+        if not self.cfg.enabled or getattr(self.cfg, "profile", None) != "near_pixelart_rescale_v1":
+            return None
+        width, height = size
+        # Below 20 cells even a one-cell reduction exceeds 5%.
+        if max(size) < 20 or random.random() >= 0.30:
+            return None
+        if min(size) >= 20:
+            axes = random.choice(("x", "y", "xy"))
+        else:
+            axes = "x" if width >= 20 else "y"
+
+        def shrink(length: int) -> int:
+            # Integer losses from ceil(2% of length) through floor(5% of length).
+            return length - random.randint((length + 49) // 50, length // 20)
+
+        return (shrink(width) if "x" in axes else width, shrink(height) if "y" in axes else height)
+
     def apply(self, img: Image.Image) -> Image.Image:
-        """
-        Applies synthetic degradations to a clean PIL image.
-        """
+        """Apply the profile when the supplied image is the entire work."""
+        size = self.sample_rescale_size(img.size)
+        if size is not None:
+            return bilinear_round_trip(img, size)
+        return self.apply_local(img)
+
+    def apply_local(self, img: Image.Image) -> Image.Image:
+        """Apply the patch-local part after sample_rescale_size selected no whole-work resize."""
         if not self.cfg.enabled:
             return img
 
         profile = getattr(self.cfg, "profile", "baseline")
         if profile == "near_pixelart_v1":
             return self._near_pixelart_v1(img)
-        if profile == "near_pixelart_hard_v1":
+        if profile in ("near_pixelart_hard_v1", "near_pixelart_rescale_v1"):
             return self._near_pixelart_hard_v1(img)
         if profile == "clean_weak_mix":
             draw = random.random()

@@ -18,7 +18,7 @@ from pixelarter.formats.pixelart import load_pixelart
 from pixelarter.formats.png import hex_to_rgb
 from pixelarter.palette.registry import get_builtin_palette
 
-from .degradations import DegradationPipeline
+from .degradations import DegradationPipeline, bilinear_round_trip
 
 
 def pixelart_files(directory: Path) -> Iterator[Path]:
@@ -41,6 +41,12 @@ class _DecodedWork:
     indices: np.ndarray
     palette: np.ndarray
     transparent_index: int | None
+
+    def rgb(self, indices: np.ndarray) -> np.ndarray:
+        rgb = self.palette[indices]
+        if self.transparent_index is not None:
+            rgb[indices == self.transparent_index] = 0  # Canonical render on black.
+        return rgb
 
     @property
     def cache_bytes(self) -> int:
@@ -153,16 +159,24 @@ class IndexedPixelartDataset(Dataset):
         valid = y_valid[:, None] & x_valid
         if transparent is not None:
             indices[~valid] = transparent
-        rgb = palette[indices]
-        if transparent is not None:
-            rgb[indices == transparent] = 0  # Match the canonical render on a black background.
+        rgb = work.rgb(indices)
+        reduced_size = self.pipeline.sample_rescale_size((width, height))
+        if reduced_size is None:
+            degraded = self.pipeline.apply_local(Image.fromarray(rgb))
+        else:
+            original = Image.fromarray(work.rgb(work.indices))
+            resampled = bilinear_round_trip(original, reduced_size)
+            context = np.asarray(resampled)[np.ix_(ys, xs)]
+            if transparent is not None:
+                context[~valid] = 0
+            degraded = Image.fromarray(context)
 
         start = (self.input_size - self.target_size) // 2
         center = slice(start, start + self.target_size)
         labels = torch.from_numpy(indices[center, center].astype(np.int64))
         transparent_index = -1 if transparent is None else transparent
         return {
-            "input_rgb": F.to_tensor(self.pipeline.apply(Image.fromarray(rgb))).float(),
+            "input_rgb": F.to_tensor(degraded).float(),
             "target_rgb": F.to_tensor(rgb[center, center]).float(),
             "target_indices": labels,
             "palette": torch.from_numpy(palette).float().div_(255),

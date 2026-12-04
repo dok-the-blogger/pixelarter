@@ -5,7 +5,7 @@ import torchvision.transforms.functional as F
 from PIL import Image
 from torch.utils.data import Dataset
 
-from .degradations import DegradationPipeline
+from .degradations import DegradationPipeline, bilinear_round_trip
 from .indexed import IndexedPixelartDataset, collate_indexed_patches, pixelart_files
 
 __all__ = ["IndexedPixelartDataset", "PixelartDataset", "collate_indexed_patches"]
@@ -52,20 +52,21 @@ class PixelartDataset(Dataset):
         with Image.open(path) as source:
             img = source.convert("RGB")
 
-        w, h = img.size
-        # Ensure image is large enough for the patch
-        if w < self.input_size or h < self.input_size:
-            img = img.resize((max(w, self.input_size), max(h, self.input_size)), Image.Resampling.NEAREST)
-            w, h = img.size
-
-        # Random crop for the clean target
+        w, h = max(img.width, self.input_size), max(img.height, self.input_size)
         top = random.randint(0, h - self.input_size)
         left = random.randint(0, w - self.input_size)
 
-        clean_patch = F.crop(img, top, left, self.input_size, self.input_size)
+        def crop(work):
+            if work.size != (w, h):
+                work = work.resize((w, h), Image.Resampling.NEAREST)
+            return F.crop(work, top, left, self.input_size, self.input_size)
 
-        # Apply synthetic degradation to the same patch to create the input
-        degraded_patch = self.pipeline.apply(clean_patch.copy())
+        clean_patch = crop(img)
+        reduced_size = self.pipeline.sample_rescale_size(img.size)
+        if reduced_size is None:
+            degraded_patch = self.pipeline.apply_local(clean_patch.copy())
+        else:
+            degraded_patch = crop(bilinear_round_trip(img, reduced_size))
 
         # Convert to tensors
         input_tensor = F.to_tensor(degraded_patch)
