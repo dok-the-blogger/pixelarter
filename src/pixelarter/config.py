@@ -71,6 +71,7 @@ class DegradationConfig:
         "restoration_v1",
         "near_pixelart_v1",
         "near_pixelart_hard_v1",
+        "near_pixelart_rescale_v1",
     ] = "baseline"
 
     def __post_init__(self):
@@ -80,6 +81,7 @@ class DegradationConfig:
             "restoration_v1",
             "near_pixelart_v1",
             "near_pixelart_hard_v1",
+            "near_pixelart_rescale_v1",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 

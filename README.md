@@ -76,6 +76,15 @@ probability 20%, a stronger Gaussian blur with probability 30% (radius 0.45 to
 20% (blur radius 0.35 to 0.75 followed by JPEG quality 55 to 85, 80% 4:2:0 /
 20% 4:4:4 chroma).
 
+`near_pixelart_rescale_v1` applies a mild resize to 30% of samples from eligible works.
+It reduces the width, height, or both (equally likely when both are eligible), then
+returns the work to its original dimensions using bilinear filtering in both passes.
+Each selected axis independently loses a whole number of cells between 2% and 5%
+of its length. Axes shorter than 20 cells keep their original length. The loader
+crops the input after the round trip and takes the clean target at the same position.
+The remaining samples, including all works smaller than 20 cells on both axes,
+use the `near_pixelart_hard_v1` mix. See `configs/residual_near_pixelart_rescale_train.yaml`.
+
 Use `--resume` to continue from the last completed epoch in `training.save_dir`.
 
 ```bash
