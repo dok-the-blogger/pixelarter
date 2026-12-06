@@ -2,6 +2,8 @@ import torch
 import torchvision.transforms.functional as F
 from PIL import Image
 
+from pixelarter.inference.grid import DEFAULT_CELL_METHOD, sample_grid
+
 
 @torch.inference_mode()
 def restore_tiled(
@@ -45,8 +47,12 @@ def run_tiled_inference(
     input_size: int = 32,
     target_size: int = 16,
     device="cpu",
+    *,
+    cell_size: int | None = None,
+    cell_method: str = DEFAULT_CELL_METHOD,
 ):
     with Image.open(input_image_path) as img:
-        out_img = restore_tiled(model, img, input_size, target_size, device)
+        source = img if cell_size is None else sample_grid(img, cell_size, cell_method)[0]
+        out_img = restore_tiled(model, source, input_size, target_size, device)
     out_img.save(output_image_path)
     print(f"Saved restored image to {output_image_path}")

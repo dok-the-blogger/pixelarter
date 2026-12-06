@@ -1,0 +1,9 @@
+dataset:
+  data_dir: data/raw
+  input_size: 64
+  target_size: 16
+
+model:
+  name: residual_cnn
+  base_channels: 128
+  num_blocks: 16

@@ -5,6 +5,8 @@ from pathlib import Path
 
 from pixelarter.formats.pixelart import load_pixelart, save_pixelart
 from pixelarter.formats.png import export_to_png, import_from_png
+from pixelarter.inference.grid import CELL_METHODS, DEFAULT_CELL_METHOD
+from pixelarter.inference.restoration import DEFAULT_COLORS, restore_image, save_restoration
 from pixelarter.ingest.pipeline import inspect_image, load_image_rgba, process_ingest
 from pixelarter.view.render import get_sidecar_path, render_preview
 
@@ -267,6 +269,29 @@ def _print_evaluation_summary(report):
                   f"{score['correct_edge_cells']}/{score['edge_cells']} contour cells{changed}")
 
 
+def cmd_restore(args):
+    from PIL import Image, ImageOps
+
+    from pixelarter.evaluation import load_rgb_predictor
+
+    try:
+        if args.output.suffix.lower() not in {".pixelart", ".png"}:
+            raise ValueError("Choose an output ending in .png or .pixelart.")
+        if args.output.resolve() in {p.resolve() for p in (args.input, args.config, args.checkpoint)}:
+            raise ValueError("Choose an output path distinct from the inputs.")
+        predict, model_info = load_rgb_predictor(args.config, args.checkpoint, args.device)
+        with Image.open(args.input) as image:
+            art = restore_image(
+                ImageOps.exif_transpose(image), predict, cell_size=args.cell_size,
+                cell_method=args.cell_method, colors=args.colors,
+            )
+        art.metadata["checkpoint_sha256"] = model_info["checkpoint_sha256"]
+        save_restoration(art, args.output)
+        print(f"Saved {art.width}x{art.height} ({args.cell_method}) to {args.output}")
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
+        sys.exit(f"Restoration failed: {error}")
+
+
 def cmd_evaluate(args):
     from pixelarter.evaluation import evaluate, load_rgb_predictor, select_works, write_report
 
@@ -307,6 +332,18 @@ def cmd_evaluate(args):
 def main():
     parser = argparse.ArgumentParser(description="pixelarter CLI tool")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    restore = subparsers.add_parser("restore", help="Restore near-pixel-art to an indexed PNG or .pixelart")
+    restore.add_argument("input", type=Path, help="Source raster, e.g. PNG or JPEG")
+    restore.add_argument("-o", "--output", type=Path, required=True, help="Output .png or .pixelart")
+    restore.add_argument("--checkpoint", type=Path, required=True, help="Trained RGB checkpoint")
+    restore.add_argument("--config", type=Path, required=True, help="Matching inference or training YAML")
+    restore.add_argument("--device", choices=("cpu", "cuda"), help="Model device (default: auto)")
+    restore.add_argument("--cell-size", type=int, default=1, help="Source pixels per logical cell side (default: 1)")
+    restore.add_argument("--cell-method", choices=CELL_METHODS, default=DEFAULT_CELL_METHOD,
+                         help="How to sample each input cell (default: %(default)s)")
+    restore.add_argument("--colors", type=int, default=DEFAULT_COLORS, help="Maximum palette size (default: %(default)s)")
+    restore.set_defaults(func=cmd_restore)
 
     # import-png command
     parser_import = subparsers.add_parser("import-png", help="Convert PNG to .pixelart format")

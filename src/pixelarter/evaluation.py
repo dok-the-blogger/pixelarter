@@ -14,6 +14,7 @@ from PIL import Image, ImageFilter
 
 from pixelarter.formats.pixelart import load_pixelart
 from pixelarter.formats.png import hex_to_rgb
+from pixelarter.palette.projection import nearest_indices
 from pixelarter.palette.registry import get_builtin_palette
 from pixelarter.view.render import render_preview
 
@@ -112,7 +113,7 @@ def load_rgb_predictor(config_path: Path, checkpoint_path: Path, device: str | N
         3,
         3,
     ):
-        raise ValueError("Evaluation requires a three-channel RGB restoration model.")
+        raise ValueError("Expected a three-channel RGB restoration model.")
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     checkpoint_hash = file_sha256(checkpoint_path)
     model = load_baseline_model(checkpoint_path, config.model, device)
@@ -225,21 +226,14 @@ class Reference:
         ]
         # Lexicographic tie-breaking keeps the result independent of palette slot numbers.
         self.palette = np.array(sorted(set(opaque_colors)), dtype=np.int32).reshape(-1, 3)
-        self.norms = np.sum(self.palette**2, axis=1, dtype=np.int32)
 
     def score(self, prediction: Image.Image) -> CellCounts:
         if prediction.size != self.image.size or prediction.mode != "RGB":
             raise ValueError("Prediction must be an RGB image on the reference logical grid.")
         pixels = np.asarray(prediction)[self.visible]
         counts = CellCounts(cells=len(pixels), edges=int(self.edges.sum()))
-        # Bound the distance matrix even for large canvases. The query norm is constant
-        # across candidates and can be dropped from the squared Euclidean distance.
-        chunk = max(1, 1_048_576 // max(1, len(self.palette)))
-        for start in range(0, len(pixels), chunk):
-            region = slice(start, start + chunk)
-            rgb = pixels[region].astype(np.int32)
-            distances = self.norms - 2 * (rgb @ self.palette.T)
-            restored = self.palette[np.argmin(distances, axis=1)]
+        for region, indices in nearest_indices(pixels, self.palette):
+            restored = self.palette[indices]
             matched = np.all(restored == self.target[region], axis=1)
             counts.correct += int(np.count_nonzero(matched))
             counts.correct_edges += int(np.count_nonzero(matched & self.edges[region]))
