@@ -6,6 +6,7 @@ import torch
 
 from pixelarter.config import load_config
 from pixelarter.inference.checkpoint import load_baseline_model
+from pixelarter.inference.grid import CELL_METHODS, DEFAULT_CELL_METHOD
 from pixelarter.inference.pipeline import run_tiled_inference
 
 
@@ -15,6 +16,9 @@ def main():
     parser.add_argument("--input", type=str, required=True, help="Path to input degraded image.")
     parser.add_argument("--output", type=str, required=True, help="Path to output restored image.")
     parser.add_argument("--checkpoint", type=str, required=True, help="Path to model checkpoint.")
+    parser.add_argument("--cell-size", type=int, help="Optional source pixels per logical cell side.")
+    parser.add_argument("--cell-method", choices=CELL_METHODS, default=DEFAULT_CELL_METHOD,
+                        help="Sampling for --cell-size (default: %(default)s)")
 
     args = parser.parse_args()
 
@@ -35,7 +39,9 @@ def main():
         output_image_path=args.output,
         input_size=config.dataset.input_size,
         target_size=config.dataset.target_size,
-        device=device
+        device=device,
+        cell_size=args.cell_size,
+        cell_method=args.cell_method,
     )
 
 if __name__ == "__main__":

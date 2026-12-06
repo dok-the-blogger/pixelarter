@@ -151,7 +151,33 @@ repeats edge indices for opaque works. To select visible artwork cells, use
 `batch["valid_mask"] & ~batch["transparent_mask"]`. Batching pads palettes to the longest in
 the batch. `palette_mask[b, k]` is true for each real palette entry of work `b`.
 
-### Inference
+### Restore near-pixel-art to finished pixel art
+
+`pixelarter restore` samples the source on a logical grid, runs an RGB checkpoint,
+and writes either an indexed PNG or a native `.pixelart` file. With a step of
+5 source pixels, this command turns a 720×1280 portrait into a 144×256 image.
+
+```bash
+pixelarter restore portrait.jpg -o portrait.pixelart --cell-size 5 --config configs/residual_128x16_infer.yaml --checkpoint runs/my-run/weights.pth
+```
+
+The default **medoid** is an actual source pixel whose RGB color has the smallest
+sum of Euclidean distances to the other samples in the cell. Ties favor the
+sample closest to the cell center, then the first in raster order. Add
+`--cell-method mean` for the arithmetic-average version using the same palette.
+Change the output extension to `.png` for the indexed image.
+
+- Choose `--cell-size` for the artwork. Its default of 1 uses the native grid.
+  Cells start at the top left and include partial cells at the right and bottom.
+- The palette holds up to `--colors 48` entries by default. Existing visible
+  colors are retained if they fit. Larger palettes are estimated from the visible
+  cell averages before model inference, identically for both sampling methods.
+- RGB samples are weighted by alpha. Cells with at least half opacity coverage
+  are visible, and transparent cells share a reserved palette index.
+- Use the YAML that matches the weights. The example config uses 128 channels,
+  16 residual blocks, 64×64 input tiles and 16×16 output centers.
+
+### Raw RGB inference
 
 To run inference on a single degraded image:
 1. Training saves the last completed epoch to `latest_model.pth` in `training.save_dir`
@@ -164,6 +190,9 @@ To run inference on a single degraded image:
        --output data/test_image_restored.png \
        --checkpoint runs/baseline/latest_model.pth
    ```
+
+For raw model RGB on a smaller logical grid, pass `--cell-size N` to the script.
+It uses the same medoid default and accepts `--cell-method mean`.
 
 ## The `.pixelart` Format
 
