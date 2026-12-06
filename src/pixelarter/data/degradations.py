@@ -37,9 +37,18 @@ class DegradationPipeline:
             Image.Resampling.BICUBIC
         ]
 
+    def uses_sparse_replacements(self) -> bool:
+        """Whether this profile synthesizes whole-work sparse single-pixel color replacements."""
+        return bool(self.cfg.enabled and getattr(self.cfg, "profile", None) == "near_pixelart_v2")
+
+    def uses_detail_oversampling(self) -> bool:
+        """Whether this profile oversamples patches containing authorial 1px isolated details."""
+        return bool(self.cfg.enabled and getattr(self.cfg, "profile", None) == "near_pixelart_v2")
+
     def sample_rescale_size(self, size: tuple[int, int]) -> tuple[int, int] | None:
         """Choose the intermediate size on the original grid; None selects a local effect."""
-        if not self.cfg.enabled or getattr(self.cfg, "profile", None) != "near_pixelart_rescale_v1":
+        profile = getattr(self.cfg, "profile", None)
+        if not self.cfg.enabled or profile not in ("near_pixelart_rescale_v1", "near_pixelart_v2"):
             return None
         width, height = size
         # Below 20 cells even a one-cell reduction exceeds 5%.
@@ -71,7 +80,7 @@ class DegradationPipeline:
         profile = getattr(self.cfg, "profile", "baseline")
         if profile == "near_pixelart_v1":
             return self._near_pixelart_v1(img)
-        if profile in ("near_pixelart_hard_v1", "near_pixelart_rescale_v1"):
+        if profile in ("near_pixelart_hard_v1", "near_pixelart_rescale_v1", "near_pixelart_v2"):
             return self._near_pixelart_hard_v1(img)
         if profile == "clean_weak_mix":
             draw = random.random()

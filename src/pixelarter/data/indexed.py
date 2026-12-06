@@ -3,7 +3,7 @@ from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from random import choice, randint
+from random import choice, randint, random
 from threading import Lock
 
 import numpy as np
@@ -19,19 +19,33 @@ from pixelarter.formats.png import hex_to_rgb
 from pixelarter.palette.registry import get_builtin_palette
 
 from .degradations import DegradationPipeline, bilinear_round_trip
+from .single_pixel import apply_sparse_pixel_replacements, isolated_single_pixel_mask
+
+SPARSE_REPLACEMENT_PROB = 0.15
+SPARSE_REPLACEMENT_ANCHOR_PROB = 0.75
+DETAIL_OVERSAMPLE_PROB = 0.35
 
 
 def pixelart_files(directory: Path) -> Iterator[Path]:
     return (p for p in directory.rglob("*") if p.suffix.lower() == ".pixelart" and p.is_file())
 
 
-def _context_axis(length: int, input_size: int, target_size: int) -> tuple[np.ndarray, np.ndarray]:
+def _context_axis(
+    length: int,
+    input_size: int,
+    target_size: int,
+    *,
+    anchor: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     # Sample all possible target origins, including the edges. Center a smaller work in the target.
-    origin = (
-        randint(0, length - target_size)
-        if length >= target_size
-        else -((target_size - length) // 2)
-    )
+    if length < target_size:
+        origin = -((target_size - length) // 2)
+    elif anchor is not None:
+        lo = max(0, anchor - target_size + 1)
+        hi = min(length - target_size, anchor)
+        origin = randint(lo, hi) if lo <= hi else randint(0, length - target_size)
+    else:
+        origin = randint(0, length - target_size)
     coords = np.arange(input_size) + origin - (input_size - target_size) // 2
     return coords.clip(0, length - 1), (coords >= 0) & (coords < length)
 
@@ -41,6 +55,7 @@ class _DecodedWork:
     indices: np.ndarray
     palette: np.ndarray
     transparent_index: int | None
+    isolated_coords: np.ndarray
 
     def rgb(self, indices: np.ndarray) -> np.ndarray:
         rgb = self.palette[indices]
@@ -48,10 +63,21 @@ class _DecodedWork:
             rgb[indices == self.transparent_index] = 0  # Canonical render on black.
         return rgb
 
+    def visible_mask(self) -> np.ndarray:
+        if self.transparent_index is None:
+            return np.ones(self.indices.shape, dtype=bool)
+        return self.indices != self.transparent_index
+
+    def visible_palette(self) -> np.ndarray:
+        if self.transparent_index is None:
+            return self.palette
+        keep = np.arange(len(self.palette)) != self.transparent_index
+        return self.palette[keep]
+
     @property
     def cache_bytes(self) -> int:
         # Allow 1 KiB per entry for array headers, the file signature and LRU bookkeeping.
-        return self.indices.nbytes + self.palette.nbytes + 1024
+        return self.indices.nbytes + self.palette.nbytes + self.isolated_coords.nbytes + 1024
 
 
 def _decode_work(path: Path) -> _DecodedWork:
@@ -70,7 +96,14 @@ def _decode_work(path: Path) -> _DecodedWork:
             raise ValueError("transparent_index is outside the work palette or is not an integer")
     except ValueError as exc:
         raise ValueError(f"{path}: {exc}") from exc
-    return _DecodedWork(work.indices, palette, transparent)
+    work_rgb = palette[work.indices]
+    if transparent is not None:
+        vis = work.indices != transparent
+        work_rgb[work.indices == transparent] = 0
+    else:
+        vis = np.ones(work.indices.shape, dtype=bool)
+    isolated_coords = np.argwhere(isolated_single_pixel_mask(work_rgb, vis)).astype(np.int32)
+    return _DecodedWork(work.indices, palette, transparent, isolated_coords)
 
 
 def _file_signature(path: Path) -> tuple[int, ...]:
@@ -147,29 +180,63 @@ class IndexedPixelartDataset(Dataset):
     def __len__(self) -> int:
         return self.epoch_length
 
+    def _select_patch_anchor(
+        self, work: _DecodedWork
+    ) -> tuple[np.ndarray | None, int | None, int | None]:
+        if self.pipeline.uses_sparse_replacements() and random() < SPARSE_REPLACEMENT_PROB:
+            corrupted, replacements = apply_sparse_pixel_replacements(
+                work.rgb(work.indices),
+                work.visible_mask(),
+                mode="mixed",
+                palette=work.visible_palette(),
+            )
+            if replacements:
+                if random() < SPARSE_REPLACEMENT_ANCHOR_PROB:
+                    picked = choice(replacements)
+                    return corrupted, picked.y, picked.x
+                return corrupted, None, None
+        elif (
+            self.pipeline.uses_detail_oversampling()
+            and len(work.isolated_coords) > 0
+            and random() < DETAIL_OVERSAMPLE_PROB
+        ):
+            chosen_idx = randint(0, len(work.isolated_coords) - 1)
+            return None, int(work.isolated_coords[chosen_idx, 0]), int(work.isolated_coords[chosen_idx, 1])
+        return None, None, None
+
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         if not -len(self) <= idx < len(self):
             raise IndexError(idx)
         work = self._cache.load(choice(self.image_paths))
         height, width = work.indices.shape
         palette, transparent = work.palette, work.transparent_index
-        ys, y_valid = _context_axis(height, self.input_size, self.target_size)
-        xs, x_valid = _context_axis(width, self.input_size, self.target_size)
+
+        sparse_corrupted_full, anchor_y, anchor_x = self._select_patch_anchor(work)
+
+        ys, y_valid = _context_axis(height, self.input_size, self.target_size, anchor=anchor_y)
+        xs, x_valid = _context_axis(width, self.input_size, self.target_size, anchor=anchor_x)
         indices = work.indices[np.ix_(ys, xs)]
         valid = y_valid[:, None] & x_valid
         if transparent is not None:
             indices[~valid] = transparent
         rgb = work.rgb(indices)
-        reduced_size = self.pipeline.sample_rescale_size((width, height))
-        if reduced_size is None:
-            degraded = self.pipeline.apply_local(Image.fromarray(rgb))
-        else:
-            original = Image.fromarray(work.rgb(work.indices))
-            resampled = bilinear_round_trip(original, reduced_size)
-            context = np.asarray(resampled)[np.ix_(ys, xs)]
+
+        if sparse_corrupted_full is not None:
+            context = sparse_corrupted_full[np.ix_(ys, xs)].copy()
             if transparent is not None:
                 context[~valid] = 0
             degraded = Image.fromarray(context)
+        else:
+            reduced_size = self.pipeline.sample_rescale_size((width, height))
+            if reduced_size is None:
+                degraded = self.pipeline.apply_local(Image.fromarray(rgb))
+            else:
+                original = Image.fromarray(work.rgb(work.indices))
+                resampled = bilinear_round_trip(original, reduced_size)
+                context = np.asarray(resampled)[np.ix_(ys, xs)].copy()
+                if transparent is not None:
+                    context[~valid] = 0
+                degraded = Image.fromarray(context)
 
         start = (self.input_size - self.target_size) // 2
         center = slice(start, start + self.target_size)

@@ -1,12 +1,20 @@
 import random
 from pathlib import Path
 
+import numpy as np
 import torchvision.transforms.functional as F
 from PIL import Image
 from torch.utils.data import Dataset
 
 from .degradations import DegradationPipeline, bilinear_round_trip
-from .indexed import IndexedPixelartDataset, collate_indexed_patches, pixelart_files
+from .indexed import (
+    SPARSE_REPLACEMENT_ANCHOR_PROB,
+    SPARSE_REPLACEMENT_PROB,
+    IndexedPixelartDataset,
+    collate_indexed_patches,
+    pixelart_files,
+)
+from .single_pixel import apply_sparse_pixel_replacements
 
 __all__ = ["IndexedPixelartDataset", "PixelartDataset", "collate_indexed_patches"]
 
@@ -43,6 +51,32 @@ class PixelartDataset(Dataset):
     def __len__(self):
         return self.epoch_length
 
+    def _sample_sparse_crop(
+        self, img: Image.Image, w: int, h: int
+    ) -> tuple[Image.Image | None, int, int]:
+        top = random.randint(0, h - self.input_size)
+        left = random.randint(0, w - self.input_size)
+        if not (self.pipeline.uses_sparse_replacements() and random.random() < SPARSE_REPLACEMENT_PROB):
+            return None, top, left
+
+        base = img if img.size == (w, h) else img.resize((w, h), Image.Resampling.NEAREST)
+        corrupted_arr, replacements = apply_sparse_pixel_replacements(np.asarray(base), mode="mixed")
+        if not replacements:
+            return None, top, left
+
+        if random.random() < SPARSE_REPLACEMENT_ANCHOR_PROB:
+            picked = random.choice(replacements)
+            margin = (self.input_size - self.target_size) // 2
+            t_lo = max(0, picked.y - (margin + self.target_size - 1))
+            t_hi = min(h - self.input_size, picked.y - margin)
+            l_lo = max(0, picked.x - (margin + self.target_size - 1))
+            l_hi = min(w - self.input_size, picked.x - margin)
+            if t_lo <= t_hi:
+                top = random.randint(t_lo, t_hi)
+            if l_lo <= l_hi:
+                left = random.randint(l_lo, l_hi)
+        return Image.fromarray(corrupted_arr), top, left
+
     def __getitem__(self, idx):
         if self.indexed_dataset is not None:
             sample = self.indexed_dataset[idx]
@@ -53,8 +87,7 @@ class PixelartDataset(Dataset):
             img = source.convert("RGB")
 
         w, h = max(img.width, self.input_size), max(img.height, self.input_size)
-        top = random.randint(0, h - self.input_size)
-        left = random.randint(0, w - self.input_size)
+        sparse_img, top, left = self._sample_sparse_crop(img, w, h)
 
         def crop(work):
             if work.size != (w, h):
@@ -62,20 +95,16 @@ class PixelartDataset(Dataset):
             return F.crop(work, top, left, self.input_size, self.input_size)
 
         clean_patch = crop(img)
-        reduced_size = self.pipeline.sample_rescale_size(img.size)
-        if reduced_size is None:
-            degraded_patch = self.pipeline.apply_local(clean_patch.copy())
+        if sparse_img is not None:
+            degraded_patch = crop(sparse_img)
         else:
-            degraded_patch = crop(bilinear_round_trip(img, reduced_size))
+            reduced_size = self.pipeline.sample_rescale_size(img.size)
+            if reduced_size is None:
+                degraded_patch = self.pipeline.apply_local(clean_patch.copy())
+            else:
+                degraded_patch = crop(bilinear_round_trip(img, reduced_size))
 
-        # Convert to tensors
         input_tensor = F.to_tensor(degraded_patch)
         target_tensor = F.to_tensor(clean_patch)
-
-        # For baseline: output the full patch and calculate loss on the center region.
-        # Alternatively, physically crop the target tensor to target_size:
-        # F.center_crop(target_tensor, [self.target_size, self.target_size])
-
         center_crop = F.center_crop(target_tensor, [self.target_size, self.target_size])
-
         return input_tensor, center_crop

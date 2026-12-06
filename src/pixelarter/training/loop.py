@@ -15,7 +15,7 @@ from ..config import Config, TrainingConfig
 from ..data.dataset import PixelartDataset
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
-from .structural_loss import StructuralPixelartLoss
+from .structural_loss import HybridStructuralPixelartLoss, StructuralPixelartLoss
 
 LATEST_CHECKPOINT = "latest_model.pth"
 TRAINING_METRICS_FILE = "training_metrics.json"
@@ -177,6 +177,9 @@ def _build_criterion(config: Config, device: torch.device) -> tuple[nn.Module, S
         return nn.CrossEntropyLoss(), None
     if config.training.loss == "structural_v1":
         structural = StructuralPixelartLoss().to(device)
+        return structural, structural
+    if config.training.loss == "structural_v2":
+        structural = HybridStructuralPixelartLoss().to(device)
         return structural, structural
     if config.training.loss == "l1":
         return nn.L1Loss(), None
