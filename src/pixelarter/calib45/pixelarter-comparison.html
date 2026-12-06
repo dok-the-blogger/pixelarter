@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pixelarter · сравнение на calib45</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#15181a;color:#f4f2e9;font:16px system-ui,sans-serif}
+main{max-width:1560px;margin:auto;padding:1.4rem}h1{font-size:1.6rem;margin:.4rem 0 1rem}
+nav{display:flex;gap:1rem;flex-wrap:wrap;align-items:end}label{display:grid;gap:.3rem}
+select{font:inherit;background:#263032;color:inherit;border:1px solid #596565;border-radius:.3rem;padding:.35rem}
+#credit{color:#cad0c5}.scores{overflow:auto}table{border-collapse:collapse;font-size:.9rem}
+td,th{text-align:right;white-space:nowrap;padding:.4rem .65rem;border-bottom:1px solid #475251}
+td:first-child,th:first-child{text-align:left}section{display:grid;gap:.75rem;margin-top:1.4rem;
+grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))}
+figure{margin:0;padding:.65rem;border:1px solid #475251;border-radius:.4rem;min-width:0}
+figcaption{margin-bottom:.5rem;overflow-wrap:anywhere}.frame{overflow:auto;background:#202426;min-height:6rem;padding:.5rem}
+img{image-rendering:pixelated;vertical-align:middle}
+</style>
+<main><h1>Сравнение восстановления · calib45</h1>
+<nav><label>Работа<select id="work"></select></label><label>Вход<select id="condition"></select></label>
+<label>Масштаб<select id="zoom"><option>1</option><option selected>2</option><option>4</option>
+<option>6</option><option>8</option></select></label></nav><p id="credit"></p>
+<div class="scores"><table><thead><tr><th>Модель</th><th>Обучение, ч:мм:сс</th><th>Итог, %</th><th>Чистый</th><th>Сжатие</th><th>Обе оси</th>
+<th>JPEG</th><th>Размытие</th><th>Размытие + JPEG</th></tr></thead><tbody id="rows"></tbody></table></div>
+<section id="images" aria-live="polite"></section></main>
+<script type="application/json" id="data">__PIXELARTER_DATA__</script>
+<script>
+const data = JSON.parse(document.getElementById("data").textContent);
+const workSelect = document.getElementById("work");
+const conditionSelect = document.getElementById("condition");
+const zoomSelect = document.getElementById("zoom");
+const labels = {
+  clean: "Чистый", x: "Сжатие по горизонтали", y: "Сжатие по вертикали",
+  xy: "Сжатие по обеим осям", jpeg70_420: "JPEG 70 · 4:2:0", jpeg80_444: "JPEG 80 · 4:4:4",
+  blur05: "Размытие 0,5", blur08: "Размытие 0,8", blur05_jpeg70_420: "Размытие 0,5 + JPEG 70"
+};
+
+for (const [index, work] of data.works.entries()) {
+  workSelect.add(new Option(work.title + " · " + work.id, index));
+}
+for (const key of Object.keys(data.works[0].cases)) {
+  conditionSelect.add(new Option(labels[key], key));
+}
+conditionSelect.value = "xy";
+
+function modelLabel(model) {
+  if (model.model === "64-const-80" || model.model === "64-cos-100") return model.model;
+  return model.architecture + " " + model.base_channels + "×" + model.num_blocks
+    + " · окно " + model.input_size + " · " + model.epochs + " эп. · " + model.lr_schedule
+    + " · " + model.loss_function;
+}
+
+const table = document.getElementById("rows");
+for (const model of data.models) {
+  const row = table.insertRow();
+  const name = row.insertCell();
+  name.textContent = modelLabel(model);
+  name.title = model.model;
+  const clock = row.insertCell();
+  const seconds = model.cumulative_train_seconds;
+  clock.textContent = "—";
+  if (Number.isFinite(seconds)) {
+    const n = Math.round(seconds);
+    const time = [Math.floor(n / 3600), String(Math.floor(n / 60) % 60).padStart(2, "0"),
+      String(n % 60).padStart(2, "0")].join(":");
+    clock.textContent = (model.training_time_source === "checkpoint_timing" ? "" : "≈ ") + time;
+  }
+  clock.title = {checkpoint_timing: "Измерено тренером", queue_wall: "Сумма интервалов работы по квитанциям",
+    checkpoint_and_queue_wall: "Измерения тренера и прежние квитанции",
+    unavailable: "Недостаточно данных"}[model.training_time_source];
+  for (const key of ["balanced", "clean", "resize", "xy", "jpeg", "blur", "blur_jpeg"]) {
+    row.insertCell().textContent = model[key].toFixed(4);
+  }
+}
+
+function render() {
+  const work = data.works[Number(workSelect.value)];
+  const test = work.cases[conditionSelect.value];
+  const zoom = Number(zoomSelect.value);
+  document.getElementById("credit").textContent = work.title + " · " + work.artist;
+  const images = [["Эталон", work.truth], ["Вход", test.input]];
+  test.models.forEach(([src, score], index) => {
+    const model = data.models[index];
+    images.push([modelLabel(model) + " · " + score.toFixed(2) + "%", src, model.model]);
+  });
+  const gallery = document.getElementById("images");
+  gallery.replaceChildren();
+  for (const [name, src, id] of images) {
+    const card = document.createElement("figure");
+    const title = document.createElement("figcaption");
+    title.textContent = name;
+    if (id) title.title = id;
+    const frame = document.createElement("div");
+    frame.className = "frame";
+    const image = new Image();
+    image.alt = name;
+    image.onload = () => { image.width = image.naturalWidth * zoom; };
+    image.src = src;
+    frame.append(image);
+    card.append(title, frame);
+    gallery.append(card);
+  }
+}
+
+for (const control of [workSelect, conditionSelect, zoomSelect]) {
+  control.addEventListener("change", render);
+}
+render();
+</script></html>
