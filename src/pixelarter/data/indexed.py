@@ -18,6 +18,7 @@ from pixelarter.formats.pixelart import load_pixelart
 from pixelarter.formats.png import hex_to_rgb
 from pixelarter.palette.registry import get_builtin_palette
 
+from .corpus import resolve_pixelart_sources
 from .degradations import DegradationPipeline, bilinear_round_trip
 from .single_pixel import apply_sparse_pixel_replacements, isolated_single_pixel_mask
 
@@ -173,9 +174,11 @@ class IndexedPixelartDataset(Dataset):
         if type(cache_mib) is not int or cache_mib < 0:
             raise ValueError("pixelart_cache_mib must be a nonnegative integer")
         self._cache = _WorkCache(cache_mib * 1024**2)
-        self.image_paths = sorted(pixelart_files(Path(config.data_dir)))
+        manifest_path = getattr(config, "manifest_path", None)
+        self.image_paths = resolve_pixelart_sources(config.data_dir, manifest_path=manifest_path)
         if not self.image_paths:
-            raise ValueError(f"No .pixelart works found in {config.data_dir}")
+            source_desc = manifest_path or config.data_dir
+            raise ValueError(f"No .pixelart works found in {source_desc}")
 
     def __len__(self) -> int:
         return self.epoch_length

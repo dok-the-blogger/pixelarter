@@ -13,6 +13,7 @@ class DatasetConfig:
     epoch_length: int = 1000
     source_format: Literal["auto", "pixelart", "raster"] = "auto"
     pixelart_cache_mib: int = 32
+    manifest_path: str | None = None
 
 
 @dataclass

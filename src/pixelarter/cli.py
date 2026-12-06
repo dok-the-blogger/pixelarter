@@ -3,6 +3,7 @@ import json
 import sys
 from pathlib import Path
 
+from pixelarter.data.corpus import DEFAULT_DHASH_THRESHOLD, merge_corpora
 from pixelarter.formats.pixelart import load_pixelart, save_pixelart
 from pixelarter.formats.png import export_to_png, import_from_png
 from pixelarter.inference.grid import CELL_METHODS, DEFAULT_CELL_METHOD
@@ -329,6 +330,32 @@ def cmd_evaluate(args):
         sys.exit(f"Evaluation failed: {error}")
 
 
+
+
+def cmd_corpus_merge(args):
+    try:
+        report = merge_corpora(
+            include_paths=args.include,
+            exclude_paths=args.exclude or (),
+            output_manifest=args.output,
+            summary_path=args.summary,
+            dhash_threshold=args.dhash_threshold,
+            relative_paths=not args.absolute_paths,
+        )
+        if args.json:
+            print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Merged {report.included_works} works into {report.output_manifest} "
+                f"(dataset_sha256={report.dataset_sha256[:16]}..., "
+                f"dropped_excluded={report.dropped_excluded_exact + report.dropped_excluded_near}, "
+                f"dropped_duplicates={report.dropped_duplicate_exact + report.dropped_duplicate_near})"
+            )
+    except Exception as e:
+        print(f"Error merging corpora: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description="pixelarter CLI tool")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -546,6 +573,54 @@ def main():
         "--bg-color", help="Background hex color for solid mode (e.g., '#FFFFFF')"
     )
     parser_preview_sidecar.set_defaults(func=cmd_preview_sidecar)
+
+    corpus_parser = subparsers.add_parser("corpus", help="Build and manage deduplicated .pixelart corpora")
+    corpus_sub = corpus_parser.add_subparsers(dest="corpus_command", required=True)
+    corpus_merge = corpus_sub.add_parser(
+        "merge",
+        help="Merge directories/manifests into a deduplicated, holdout-clean JSONL manifest",
+    )
+    corpus_merge.add_argument(
+        "--include",
+        nargs="+",
+        required=True,
+        help="One or more directories, .jsonl manifests, or .pixelart files to include",
+    )
+    corpus_merge.add_argument(
+        "--exclude",
+        nargs="*",
+        default=[],
+        help="Holdout/calibration directories or manifests to strictly exclude",
+    )
+    corpus_merge.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        type=Path,
+        help="Output JSONL manifest path",
+    )
+    corpus_merge.add_argument(
+        "--summary",
+        type=Path,
+        help="Optional path to write JSON merge summary report",
+    )
+    corpus_merge.add_argument(
+        "--dhash-threshold",
+        type=int,
+        default=DEFAULT_DHASH_THRESHOLD,
+        help=f"Maximum 64-bit dhash Hamming distance treated as near-duplicate (default: {DEFAULT_DHASH_THRESHOLD})",
+    )
+    corpus_merge.add_argument(
+        "--absolute-paths",
+        action="store_true",
+        help="Store absolute work paths in the manifest instead of paths relative to the manifest directory",
+    )
+    corpus_merge.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the merge report as JSON to stdout",
+    )
+    corpus_merge.set_defaults(func=cmd_corpus_merge)
 
     assessment = subparsers.add_parser("evaluate", help="Score restoration on a fixed holdout benchmark")
     assessment.add_argument("input", type=Path, help="Corpus manifest/root, selected directory or .pixelart file")
