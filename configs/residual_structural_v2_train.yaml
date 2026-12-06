@@ -1,0 +1,36 @@
+dataset:
+  data_dir: "data/corpus-v4/train/pixelart"
+  input_size: 64
+  target_size: 16
+  epoch_length: 4000
+  source_format: "pixelart"
+
+dataloader:
+  batch_size: 16
+  num_workers: 4
+  shuffle: true
+
+model:
+  name: "residual_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 128
+  num_blocks: 16
+
+training:
+  epochs: 100
+  lr: 0.0001
+  lr_schedule: "cosine"
+  min_lr: 0.00001
+  lr_decay_start_epoch: 60
+  lr_decay_end_epoch: 100
+  device: "cuda"
+  save_dir: "runs/residual_128x16_structural_v2"
+  log_every_n_steps: 50
+  loss: "structural_v2"
+  seed: 42
+
+degradation:
+  enabled: true
+  profile: "near_pixelart_v2"

@@ -91,22 +91,15 @@ class StructuralPixelartLoss(nn.Module):
         ok_err = charbonnier_vec(pred_ok_diff - tgt_ok_diff, self.eps).mean()
         return 0.5 * (rgb_err + ok_err)
 
-    def forward_with_components(
-        self, pred: torch.Tensor, target: torch.Tensor
-    ) -> tuple[torch.Tensor, dict[str, float]]:
-        p_bhwc = pred.permute(0, 2, 3, 1)
-        t_bhwc = target.detach().permute(0, 2, 3, 1)
-        p_ok = srgb_to_oklab(p_bhwc)
-        t_ok = srgb_to_oklab(t_bhwc).detach()
-
-        iso = target_isolation_map(t_ok)
-        salience = 1.0 + self.detail_salience_boost * iso
-
-        pix_rgb = charbonnier_vec(p_bhwc - t_bhwc, self.eps)
-        pix_ok = charbonnier_vec(p_ok - t_ok, self.eps)
-        l_pixel = (salience * (0.5 * pix_rgb + 0.5 * pix_ok)).mean()
-
-        _, h, w, _ = p_bhwc.shape
+    def _compute_pair_and_palette(
+        self,
+        p_bhwc: torch.Tensor,
+        t_bhwc: torch.Tensor,
+        p_ok: torch.Tensor,
+        t_ok: torch.Tensor,
+        iso: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        b, h, w, _ = p_bhwc.shape
         p1_terms: list[torch.Tensor] = []
         if w >= 2:
             p1_terms.append(
@@ -143,7 +136,7 @@ class StructuralPixelartLoss(nn.Module):
                     t_ok[:, 1:, :-1] - t_ok[:, :-1, 1:],
                 )
             )
-        l_pair1 = torch.stack(p1_terms).mean() if p1_terms else pred.new_zeros(())
+        l_pair1 = torch.stack(p1_terms).mean() if p1_terms else p_bhwc.new_zeros(())
 
         p2_terms: list[torch.Tensor] = []
         if w >= 3:
@@ -164,16 +157,42 @@ class StructuralPixelartLoss(nn.Module):
                     t_ok[:, 2:, :] - t_ok[:, :-2, :],
                 )
             )
-        l_pair2 = torch.stack(p2_terms).mean() if p2_terms else pred.new_zeros(())
+        l_pair2 = torch.stack(p2_terms).mean() if p2_terms else p_bhwc.new_zeros(())
         l_pair = 0.7 * l_pair1 + 0.3 * l_pair2 if p2_terms else l_pair1
 
-        b = p_ok.shape[0]
         p_flat = p_ok.reshape(b, h * w, 3)
         t_flat = t_ok.reshape(b, h * w, 3)
         dist_sq = (p_flat.unsqueeze(2) - t_flat.unsqueeze(1)).square().sum(dim=-1)
         min_dist = (dist_sq.amin(dim=-1) + self.eps * self.eps).sqrt() - self.eps
         pal_gate = (1.0 - iso).reshape(b, h * w)
         l_pal = (pal_gate * min_dist).mean()
+        return l_pair, l_pal
+
+    def _pixel_term(
+        self,
+        p_bhwc: torch.Tensor,
+        t_bhwc: torch.Tensor,
+        p_ok: torch.Tensor,
+        t_ok: torch.Tensor,
+        salience: torch.Tensor,
+    ) -> torch.Tensor:
+        pix_rgb = charbonnier_vec(p_bhwc - t_bhwc, self.eps)
+        pix_ok = charbonnier_vec(p_ok - t_ok, self.eps)
+        return (salience * (0.5 * pix_rgb + 0.5 * pix_ok)).mean()
+
+    def forward_with_components(
+        self, pred: torch.Tensor, target: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        p_bhwc = pred.permute(0, 2, 3, 1)
+        t_bhwc = target.detach().permute(0, 2, 3, 1)
+        p_ok = srgb_to_oklab(p_bhwc)
+        t_ok = srgb_to_oklab(t_bhwc).detach()
+
+        iso = target_isolation_map(t_ok)
+        salience = 1.0 + self.detail_salience_boost * iso
+
+        l_pixel = self._pixel_term(p_bhwc, t_bhwc, p_ok, t_ok, salience)
+        l_pair, l_pal = self._compute_pair_and_palette(p_bhwc, t_bhwc, p_ok, t_ok, iso)
 
         total = l_pixel + self.pair_weight * l_pair + self.palette_weight * l_pal
         raw_mse = F.mse_loss(pred.detach(), target.detach()).item()
@@ -188,3 +207,40 @@ class StructuralPixelartLoss(nn.Module):
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         total, _ = self.forward_with_components(pred, target)
         return total
+
+
+class HybridStructuralPixelartLoss(StructuralPixelartLoss):
+    """Hybrid MSE + mild structural regularizer (`structural_v2`).
+
+    Uses salience-weighted RGB MSE as the primary color core so palette projection stays
+    Bayes-optimal under heavy JPEG/blur uncertainty, while adding a gentle structural
+    regularizer (0.06 * L_pair + 0.02 * L_pal) that preserves L(T, T) == 0 and sharpens
+    1px details and clean flat regions.
+    """
+
+    def __init__(
+        self,
+        *,
+        pair_weight: float = 0.06,
+        palette_weight: float = 0.02,
+        detail_salience_boost: float = 1.5,
+        eps: float = 1e-3,
+    ) -> None:
+        super().__init__(
+            pair_weight=pair_weight,
+            palette_weight=palette_weight,
+            detail_salience_boost=detail_salience_boost,
+            eps=eps,
+        )
+
+    def _pixel_term(
+        self,
+        p_bhwc: torch.Tensor,
+        t_bhwc: torch.Tensor,
+        p_ok: torch.Tensor,
+        t_ok: torch.Tensor,
+        salience: torch.Tensor,
+    ) -> torch.Tensor:
+        del p_ok, t_ok
+        rgb_mse = (p_bhwc - t_bhwc).square().mean(dim=-1)
+        return (salience * rgb_mse).mean()

@@ -47,7 +47,7 @@ class TrainingConfig:
     device: str = "cuda"
     save_dir: str = "runs/baseline"
     log_every_n_steps: int = 50
-    loss: Literal["mse", "l1", "structural_v1"] = "mse"
+    loss: Literal["mse", "l1", "structural_v1", "structural_v2"] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
     min_lr: float = 1e-5
@@ -66,7 +66,7 @@ class TrainingConfig:
                 raise ValueError("Cosine decay requires 0 <= start epoch < end epoch")
             if not (math.isfinite(self.lr) and 0 < self.min_lr <= self.lr):
                 raise ValueError("Cosine decay requires a finite 0 < min_lr <= lr")
-        if self.loss not in ("mse", "l1", "structural_v1"):
+        if self.loss not in ("mse", "l1", "structural_v1", "structural_v2"):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
             raise ValueError(f"training.seed must be a non-negative integer or None, got {self.seed!r}")
@@ -88,6 +88,7 @@ class DegradationConfig:
         "near_pixelart_v1",
         "near_pixelart_hard_v1",
         "near_pixelart_rescale_v1",
+        "near_pixelart_v2",
     ] = "baseline"
 
     def __post_init__(self):
@@ -98,6 +99,7 @@ class DegradationConfig:
             "near_pixelart_v1",
             "near_pixelart_hard_v1",
             "near_pixelart_rescale_v1",
+            "near_pixelart_v2",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 
