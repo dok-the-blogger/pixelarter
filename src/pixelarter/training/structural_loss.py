@@ -1,0 +1,190 @@
+"""Differentiable structural and perceptual palette-aware RGB loss for pixel-art restoration."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+def srgb_to_oklab(rgb: torch.Tensor, delta: float = 1e-7) -> torch.Tensor:
+    """Convert sRGB tensor (..., 3) in [0, 1] to Oklab smoothly across all real inputs.
+
+    Uses a C^infinity odd cube-root approximation u * (u^2 + delta)^(-1/3) so gradients
+    remain finite and strictly non-vanishing at pure black (0, 0, 0) and on unconstrained
+    residual training outputs slightly outside [0, 1].
+    """
+    safe_hi = rgb.clamp(min=0.04045)
+    lin = torch.where(
+        rgb <= 0.04045,
+        rgb / 12.92,
+        ((safe_hi + 0.055) / 1.055).pow(2.4),
+    )
+    r, g, b = lin.unbind(dim=-1)
+    l_lms = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m_lms = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s_lms = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    lms = torch.stack((l_lms, m_lms, s_lms), dim=-1)
+    lms_c = lms * (lms.square() + delta).pow(-1.0 / 3.0)
+    l_, m_, s_ = lms_c.unbind(dim=-1)
+    lightness = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    a_chan = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    b_chan = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    return torch.stack((lightness, a_chan, b_chan), dim=-1)
+
+
+def charbonnier_vec(diff: torch.Tensor, eps: float = 1e-3) -> torch.Tensor:
+    """Zero-anchored smooth L1 Euclidean norm over the trailing channel axis."""
+    return (diff.square().sum(dim=-1) + eps * eps).sqrt() - eps
+
+
+def target_isolation_map(tgt_ok_bhwc: torch.Tensor, contrast_ref: float = 0.20) -> torch.Tensor:
+    """Compute 8-neighbor Oklab isolation score in [0, 1] from detached clean target patches."""
+    b, h, w, _ = tgt_ok_bhwc.shape
+    if h <= 1 and w <= 1:
+        return torch.zeros((b, h, w), device=tgt_ok_bhwc.device, dtype=tgt_ok_bhwc.dtype)
+    x = tgt_ok_bhwc.detach().permute(0, 3, 1, 2)
+    padded = F.pad(x, (1, 1, 1, 1), mode="replicate")
+    acc = torch.zeros((b, h, w), device=x.device, dtype=x.dtype)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            neighbor = padded[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            acc = acc + (neighbor - x).square().sum(dim=1).clamp(min=0.0).sqrt()
+    mean_contrast = acc / 8.0
+    return (mean_contrast / contrast_ref).clamp(0.0, 1.0).square()
+
+
+class StructuralPixelartLoss(nn.Module):
+    """Structural loss preserving discrete colors, sharp 1px details, and dithering patterns.
+
+    Satisfies L(T, T) == 0 and grad L(T, T) == 0 for every clean target T, including
+    authorial single-pixel details (pupils, specular highlights, punctuation) whose color
+    appears only once in the artwork.
+    """
+
+    def __init__(
+        self,
+        *,
+        pair_weight: float = 0.75,
+        palette_weight: float = 0.20,
+        detail_salience_boost: float = 3.0,
+        eps: float = 1e-3,
+    ) -> None:
+        super().__init__()
+        self.pair_weight = pair_weight
+        self.palette_weight = palette_weight
+        self.detail_salience_boost = detail_salience_boost
+        self.eps = eps
+
+    def _pair_term(
+        self,
+        pred_rgb_diff: torch.Tensor,
+        tgt_rgb_diff: torch.Tensor,
+        pred_ok_diff: torch.Tensor,
+        tgt_ok_diff: torch.Tensor,
+    ) -> torch.Tensor:
+        if pred_rgb_diff.numel() == 0:
+            return pred_rgb_diff.new_zeros(())
+        rgb_err = charbonnier_vec(pred_rgb_diff - tgt_rgb_diff, self.eps).mean()
+        ok_err = charbonnier_vec(pred_ok_diff - tgt_ok_diff, self.eps).mean()
+        return 0.5 * (rgb_err + ok_err)
+
+    def forward_with_components(
+        self, pred: torch.Tensor, target: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        p_bhwc = pred.permute(0, 2, 3, 1)
+        t_bhwc = target.detach().permute(0, 2, 3, 1)
+        p_ok = srgb_to_oklab(p_bhwc)
+        t_ok = srgb_to_oklab(t_bhwc).detach()
+
+        iso = target_isolation_map(t_ok)
+        salience = 1.0 + self.detail_salience_boost * iso
+
+        pix_rgb = charbonnier_vec(p_bhwc - t_bhwc, self.eps)
+        pix_ok = charbonnier_vec(p_ok - t_ok, self.eps)
+        l_pixel = (salience * (0.5 * pix_rgb + 0.5 * pix_ok)).mean()
+
+        _, h, w, _ = p_bhwc.shape
+        p1_terms: list[torch.Tensor] = []
+        if w >= 2:
+            p1_terms.append(
+                self._pair_term(
+                    p_bhwc[:, :, 1:] - p_bhwc[:, :, :-1],
+                    t_bhwc[:, :, 1:] - t_bhwc[:, :, :-1],
+                    p_ok[:, :, 1:] - p_ok[:, :, :-1],
+                    t_ok[:, :, 1:] - t_ok[:, :, :-1],
+                )
+            )
+        if h >= 2:
+            p1_terms.append(
+                self._pair_term(
+                    p_bhwc[:, 1:, :] - p_bhwc[:, :-1, :],
+                    t_bhwc[:, 1:, :] - t_bhwc[:, :-1, :],
+                    p_ok[:, 1:, :] - p_ok[:, :-1, :],
+                    t_ok[:, 1:, :] - t_ok[:, :-1, :],
+                )
+            )
+        if h >= 2 and w >= 2:
+            p1_terms.append(
+                self._pair_term(
+                    p_bhwc[:, 1:, 1:] - p_bhwc[:, :-1, :-1],
+                    t_bhwc[:, 1:, 1:] - t_bhwc[:, :-1, :-1],
+                    p_ok[:, 1:, 1:] - p_ok[:, :-1, :-1],
+                    t_ok[:, 1:, 1:] - t_ok[:, :-1, :-1],
+                )
+            )
+            p1_terms.append(
+                self._pair_term(
+                    p_bhwc[:, 1:, :-1] - p_bhwc[:, :-1, 1:],
+                    t_bhwc[:, 1:, :-1] - t_bhwc[:, :-1, 1:],
+                    p_ok[:, 1:, :-1] - p_ok[:, :-1, 1:],
+                    t_ok[:, 1:, :-1] - t_ok[:, :-1, 1:],
+                )
+            )
+        l_pair1 = torch.stack(p1_terms).mean() if p1_terms else pred.new_zeros(())
+
+        p2_terms: list[torch.Tensor] = []
+        if w >= 3:
+            p2_terms.append(
+                self._pair_term(
+                    p_bhwc[:, :, 2:] - p_bhwc[:, :, :-2],
+                    t_bhwc[:, :, 2:] - t_bhwc[:, :, :-2],
+                    p_ok[:, :, 2:] - p_ok[:, :, :-2],
+                    t_ok[:, :, 2:] - t_ok[:, :, :-2],
+                )
+            )
+        if h >= 3:
+            p2_terms.append(
+                self._pair_term(
+                    p_bhwc[:, 2:, :] - p_bhwc[:, :-2, :],
+                    t_bhwc[:, 2:, :] - t_bhwc[:, :-2, :],
+                    p_ok[:, 2:, :] - p_ok[:, :-2, :],
+                    t_ok[:, 2:, :] - t_ok[:, :-2, :],
+                )
+            )
+        l_pair2 = torch.stack(p2_terms).mean() if p2_terms else pred.new_zeros(())
+        l_pair = 0.7 * l_pair1 + 0.3 * l_pair2 if p2_terms else l_pair1
+
+        b = p_ok.shape[0]
+        p_flat = p_ok.reshape(b, h * w, 3)
+        t_flat = t_ok.reshape(b, h * w, 3)
+        dist_sq = (p_flat.unsqueeze(2) - t_flat.unsqueeze(1)).square().sum(dim=-1)
+        min_dist = (dist_sq.amin(dim=-1) + self.eps * self.eps).sqrt() - self.eps
+        pal_gate = (1.0 - iso).reshape(b, h * w)
+        l_pal = (pal_gate * min_dist).mean()
+
+        total = l_pixel + self.pair_weight * l_pair + self.palette_weight * l_pal
+        raw_mse = F.mse_loss(pred.detach(), target.detach()).item()
+        components = {
+            "pixel": float(l_pixel.detach().item()),
+            "pair": float(l_pair.detach().item()),
+            "pal": float(l_pal.detach().item()),
+            "mse": float(raw_mse),
+        }
+        return total, components
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        total, _ = self.forward_with_components(pred, target)
+        return total

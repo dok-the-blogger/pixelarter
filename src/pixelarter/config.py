@@ -47,7 +47,7 @@ class TrainingConfig:
     device: str = "cuda"
     save_dir: str = "runs/baseline"
     log_every_n_steps: int = 50
-    loss: Literal["mse", "l1"] = "mse"
+    loss: Literal["mse", "l1", "structural_v1"] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
     min_lr: float = 1e-5
@@ -58,12 +58,15 @@ class TrainingConfig:
         if self.lr_schedule not in ("constant", "cosine"):
             raise ValueError(f"Unknown learning-rate schedule: {self.lr_schedule!r}")
         if self.lr_schedule == "cosine":
-            if (type(self.lr_decay_start_epoch) is not int or type(self.lr_decay_end_epoch) is not int
-                    or not 0 <= self.lr_decay_start_epoch < self.lr_decay_end_epoch):
+            if (
+                type(self.lr_decay_start_epoch) is not int
+                or type(self.lr_decay_end_epoch) is not int
+                or not 0 <= self.lr_decay_start_epoch < self.lr_decay_end_epoch
+            ):
                 raise ValueError("Cosine decay requires 0 <= start epoch < end epoch")
             if not (math.isfinite(self.lr) and 0 < self.min_lr <= self.lr):
                 raise ValueError("Cosine decay requires a finite 0 < min_lr <= lr")
-        if self.loss not in ("mse", "l1"):
+        if self.loss not in ("mse", "l1", "structural_v1"):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
             raise ValueError(f"training.seed must be a non-negative integer or None, got {self.seed!r}")

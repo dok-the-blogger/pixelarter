@@ -103,6 +103,14 @@ A cosine fork keeps the Adam moments and patch stream. Set `training.lr_schedule
 completed epochs. Keep these settings when saving at 80 and continuing to 100.
 The checkpoint records the schedule, the base rate and `last_lr` used for its final epoch.
 
+Set `training.loss: structural_v1` to train RGB models with perceptual Oklab + multi-step
+neighbor-difference (`1 px` 8-connected and `2 px` axial) + isolation-safe local-palette
+penalties (`L(T, T) = 0`, preserving authorial single-pixel details while suppressing blurry
+intermediate colors and stray speckles; see `configs/residual_structural_v1_train.yaml`).
+Every completed epoch also records wall-clock timing, throughput (`samples_per_second`),
+resumable `cumulative_train_seconds`, peak CUDA memory, and per-epoch history in both
+`latest_model.pth["timing"]` and `training_metrics.json`.
+
 
 New checkpoints also preserve random state for sampling and degradation. Checkpoints from
 older runs resume with fresh randomness, and those containing a `Config` object require
