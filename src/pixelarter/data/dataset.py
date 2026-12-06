@@ -31,8 +31,12 @@ class PixelartDataset(Dataset):
         if source_format not in {"auto", "pixelart", "raster"}:
             raise ValueError(f"Unknown dataset source_format: {source_format!r}")
         self.indexed_dataset = None
+        has_manifest = bool(getattr(config, "manifest_path", None)) or (
+            self.data_dir.is_file() and self.data_dir.suffix.lower() == ".jsonl"
+        )
         if source_format == "pixelart" or (
-            source_format == "auto" and next(pixelart_files(self.data_dir), None) is not None
+            source_format == "auto"
+            and (has_manifest or (self.data_dir.is_dir() and next(pixelart_files(self.data_dir), None) is not None))
         ):
             self.indexed_dataset = IndexedPixelartDataset(config, degradation_config)
             self.image_paths = self.indexed_dataset.image_paths
