@@ -66,10 +66,13 @@ class ResidualCNN(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         shallow = self.stem(x)
         features = shallow + self.body_conv(self.blocks(shallow))
-        delta = self.head(features)
         if self.head_type == "rgb":
-            out = x[:, : self.out_channels] + delta
+            # Run the heavy conv trunk under AMP Tensor Cores when enabled, while keeping
+            # the 3-channel residual head and skip sum in full float32 for sub-1/255 precision.
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                delta = self.head(features.float())
+                out = x[:, : self.out_channels].float() + delta
             if not self.training:
                 out = out.clamp(0.0, 1.0)
             return out
-        return delta
+        return self.head(features)

@@ -11,7 +11,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from ..config import Config, TrainingConfig
+from ..config import Config, DataLoaderConfig, TrainingConfig
 from ..data.dataset import PixelartDataset
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
@@ -42,6 +42,52 @@ def _seed_rng(seed: int, device: torch.device) -> None:
 def _synchronize_if_cuda(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+
+
+def _configure_cuda_backends(device: torch.device) -> None:
+    if device.type == "cuda" and not torch.are_deterministic_algorithms_enabled():
+        torch.backends.cudnn.benchmark = True
+
+
+def _resolve_amp_dtype(
+    training: TrainingConfig,
+    device: torch.device,
+    *,
+    legacy_resume_without_amp: bool = False,
+) -> torch.dtype | None:
+    amp_mode = getattr(training, "amp", "auto")
+    if device.type != "cuda" or amp_mode == "off":
+        return None
+    if amp_mode == "auto":
+        if legacy_resume_without_amp:
+            return None
+        return torch.bfloat16 if torch.cuda.is_bf16_supported() else None
+    if amp_mode == "bf16":
+        return torch.bfloat16
+    if amp_mode == "fp16":
+        return torch.float16
+    raise ValueError(f"Unknown training.amp mode: {amp_mode!r}")
+
+
+def _build_dataloader(
+    dataset: PixelartDataset,
+    dataloader_cfg: DataLoaderConfig,
+    device: torch.device,
+) -> tuple[DataLoader, bool]:
+    use_workers = dataloader_cfg.num_workers > 0
+    pin_memory = bool(getattr(dataloader_cfg, "pin_memory", True) and device.type == "cuda")
+    persistent = bool(getattr(dataloader_cfg, "persistent_workers", True) and use_workers)
+    prefetch = getattr(dataloader_cfg, "prefetch_factor", 4) if use_workers else None
+    loader = DataLoader(
+        dataset,
+        batch_size=dataloader_cfg.batch_size,
+        shuffle=dataloader_cfg.shuffle,
+        num_workers=dataloader_cfg.num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=persistent,
+        prefetch_factor=prefetch,
+    )
+    return loader, pin_memory
 
 
 def _is_transient_lock_error(exc: OSError) -> bool:
@@ -83,6 +129,7 @@ def _save_checkpoint(
     run_config: dict,
     device: torch.device,
     timing: dict | None = None,
+    scaler: torch.amp.GradScaler | None = None,
 ) -> None:
     rng_state = {"python": random.getstate(), "torch": torch.get_rng_state()}
     if device.type == "cuda":
@@ -96,6 +143,8 @@ def _save_checkpoint(
         "config": run_config,
         "rng_state": rng_state,
     }
+    if scaler is not None and scaler.is_enabled():
+        checkpoint["scaler_state_dict"] = scaler.state_dict()
     if timing is not None:
         checkpoint["timing"] = timing
     with TemporaryDirectory(dir=checkpoint_path.parent, ignore_cleanup_errors=True) as staging_dir:
@@ -147,6 +196,8 @@ def _restore_training_state(
     device: torch.device,
     *,
     prior_timing_out: dict | None = None,
+    saved_training_out: dict | None = None,
+    scaler_state_out: dict | None = None,
 ) -> int:
     """Restore the last completed epoch and return the next zero-based epoch."""
     checkpoint = load_checkpoint(path)
@@ -168,6 +219,10 @@ def _restore_training_state(
     optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
     if prior_timing_out is not None and isinstance(checkpoint.get("timing"), dict):
         prior_timing_out.update(checkpoint["timing"])
+    if saved_training_out is not None and isinstance(saved_training, dict):
+        saved_training_out.update(saved_training)
+    if scaler_state_out is not None and isinstance(checkpoint.get("scaler_state_dict"), dict):
+        scaler_state_out.update(checkpoint["scaler_state_dict"])
     _restore_rng_state(checkpoint, device)
     return epoch + 1
 
@@ -186,6 +241,20 @@ def _build_criterion(config: Config, device: torch.device) -> tuple[nn.Module, S
     return nn.MSELoss(), None
 
 
+def _backward_and_step(
+    loss: torch.Tensor,
+    optimizer: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler | None,
+) -> None:
+    if scaler is not None and scaler.is_enabled():
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        return
+    loss.backward()
+    optimizer.step()
+
+
 def _run_epoch(
     model: nn.Module,
     dataloader: DataLoader,
@@ -195,21 +264,28 @@ def _run_epoch(
     device: torch.device,
     epoch_desc: str,
     log_every_n_steps: int,
+    *,
+    amp_dtype: torch.dtype | None = None,
+    scaler: torch.amp.GradScaler | None = None,
+    non_blocking: bool = False,
 ) -> tuple[float, dict[str, float] | None]:
     model.train()
     total_loss = 0.0
     comp_sums: dict[str, float] = {}
+    use_amp = amp_dtype is not None
     progress_bar = tqdm(dataloader, desc=epoch_desc)
     for i, (inputs, targets) in enumerate(progress_bar):
-        inputs, targets = inputs.to(device), targets.to(device)
-        optimizer.zero_grad()
-        outputs = model(inputs)
+        inputs = inputs.to(device, non_blocking=non_blocking)
+        targets = targets.to(device, non_blocking=non_blocking)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            outputs = model(inputs)
 
         _, _, h, w = outputs.shape
         th, tw = targets.shape[-2:]
         h_start = (h - th) // 2
         w_start = (w - tw) // 2
-        cropped = outputs[:, :, h_start : h_start + th, w_start : w_start + tw]
+        cropped = outputs[:, :, h_start : h_start + th, w_start : w_start + tw].float()
 
         if structural_criterion is not None:
             loss, batch_comps = structural_criterion.forward_with_components(cropped, targets)
@@ -217,8 +293,7 @@ def _run_epoch(
                 comp_sums[k] = comp_sums.get(k, 0.0) + v
         else:
             loss = criterion(cropped, targets)
-        loss.backward()
-        optimizer.step()
+        _backward_and_step(loss, optimizer, scaler)
 
         total_loss += loss.item()
         if (i + 1) % log_every_n_steps == 0:
@@ -242,6 +317,7 @@ def _build_timing_summary(
     config: Config,
     device: torch.device,
     gpu_name: str | None,
+    amp_dtype: torch.dtype | None,
     start_epoch: int,
     epochs_completed: int,
     samples_per_epoch: int,
@@ -291,6 +367,7 @@ def _build_timing_summary(
         "peak_cuda_memory_mib": peak_cuda_mib,
         "device": str(device),
         "gpu_name": gpu_name,
+        "amp_dtype": str(amp_dtype).removeprefix("torch.") if amp_dtype is not None else "float32",
         "loss_function": str(config.training.loss),
         "last_loss": avg_loss,
         "last_loss_components": avg_components,
@@ -305,41 +382,69 @@ def _prepare_resume(
     config: Config,
     optimizer: torch.optim.Adam,
     device: torch.device,
-) -> tuple[int | None, dict]:
+) -> tuple[int | None, dict, dict, dict]:
     prior_timing: dict = {}
+    saved_training: dict = {}
+    scaler_state: dict = {}
     if resume_from is None:
-        return 0, prior_timing
+        return 0, prior_timing, saved_training, scaler_state
     start_epoch = _restore_training_state(
-        resume_from, model, config, optimizer, device, prior_timing_out=prior_timing
+        resume_from,
+        model,
+        config,
+        optimizer,
+        device,
+        prior_timing_out=prior_timing,
+        saved_training_out=saved_training,
+        scaler_state_out=scaler_state,
     )
     if start_epoch >= config.training.epochs:
         print(
             f"Checkpoint has completed {start_epoch} epoch(s), "
             f"target is {config.training.epochs}. Nothing to train."
         )
-        return None, prior_timing
+        return None, prior_timing, saved_training, scaler_state
     if checkpoint_path.exists() and not checkpoint_path.samefile(resume_from):
         raise ValueError(
             f"{checkpoint_path} already contains a different checkpoint. "
             "Use --resume without a path to continue that run, or choose another training.save_dir."
         )
     print(f"Resuming from {resume_from} at epoch {start_epoch + 1}/{config.training.epochs}")
-    return start_epoch, prior_timing
+    return start_epoch, prior_timing, saved_training, scaler_state
+
+
+def _init_amp(
+    config: Config,
+    device: torch.device,
+    resume_from: str | Path | None,
+    saved_training: dict,
+    scaler_state: dict,
+) -> tuple[torch.dtype | None, torch.amp.GradScaler | None]:
+    legacy_without_amp = resume_from is not None and (
+        "amp" not in saved_training or saved_training.get("amp") == "off"
+    )
+    amp_dtype = _resolve_amp_dtype(
+        config.training,
+        device,
+        legacy_resume_without_amp=legacy_without_amp,
+    )
+    scaler: torch.amp.GradScaler | None = None
+    if amp_dtype == torch.float16:
+        scaler = torch.amp.GradScaler("cuda", enabled=True)
+        if scaler_state:
+            scaler.load_state_dict(scaler_state)
+    return amp_dtype, scaler
 
 
 def train_loop(config: Config, *, resume_from: str | Path | None = None):
     device = torch.device(config.training.device if torch.cuda.is_available() else "cpu")
+    _configure_cuda_backends(device)
     seed = config.training.seed if resume_from is None else None
     if seed is not None:
         _seed_rng(seed, device)
 
     dataset = PixelartDataset(config.dataset, config.degradation)
-    dataloader = DataLoader(
-        dataset,
-        batch_size=config.dataloader.batch_size,
-        shuffle=config.dataloader.shuffle,
-        num_workers=config.dataloader.num_workers,
-    )
+    dataloader, pin_memory = _build_dataloader(dataset, config.dataloader, device)
     model = build_model(config.model).to(device)
     if seed is not None:
         _seed_rng(seed, device)
@@ -347,23 +452,29 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
     optimizer = torch.optim.Adam(model.parameters(), lr=config.training.lr)
     criterion, structural_criterion = _build_criterion(config, device)
     checkpoint_path = Path(config.training.save_dir) / LATEST_CHECKPOINT
-    start_epoch, prior_timing = _prepare_resume(resume_from, checkpoint_path, model, config, optimizer, device)
+    start_epoch, prior_timing, saved_training, scaler_state = _prepare_resume(
+        resume_from, checkpoint_path, model, config, optimizer, device
+    )
     if start_epoch is None:
         return
 
+    amp_dtype, scaler = _init_amp(config, device, resume_from, saved_training, scaler_state)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     run_config = asdict(config)
     if config.training.lr_schedule == "constant":
         run_config["training"]["lr"] = optimizer.param_groups[0]["lr"]
+    if amp_dtype is None and config.training.amp == "auto" and resume_from is not None:
+        run_config["training"]["amp"] = "off"
 
     base_cumulative = float(prior_timing.get("cumulative_train_seconds", 0.0) or 0.0)
     epoch_history = _extract_prior_history(prior_timing, start_epoch)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else None
+    non_blocking = device.type == "cuda" and pin_memory
     session_seconds = 0.0
 
-    print(f"Starting training on {device}...")
+    print(f"Starting training on {device} (amp={amp_dtype or 'float32'})...")
     for epoch in range(start_epoch, config.training.epochs):
         _synchronize_if_cuda(device)
         epoch_t0 = time.perf_counter()
@@ -382,6 +493,9 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
             device,
             f"Epoch {epoch+1}/{config.training.epochs}",
             config.training.log_every_n_steps,
+            amp_dtype=amp_dtype,
+            scaler=scaler,
+            non_blocking=non_blocking,
         )
         _synchronize_if_cuda(device)
         epoch_sec = max(0.0, time.perf_counter() - epoch_t0)
@@ -392,6 +506,7 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
             config=config,
             device=device,
             gpu_name=gpu_name,
+            amp_dtype=amp_dtype,
             start_epoch=start_epoch,
             epochs_completed=epoch + 1,
             samples_per_epoch=len(dataset),
@@ -410,5 +525,15 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
             f"{epoch_sec:.2f}s ({timing['samples_per_second']:.1f} samples/s, "
             f"cumulative={cumulative_seconds:.2f}s)"
         )
-        _save_checkpoint(checkpoint_path, epoch, model, optimizer, avg_loss, run_config, device, timing=timing)
+        _save_checkpoint(
+            checkpoint_path,
+            epoch,
+            model,
+            optimizer,
+            avg_loss,
+            run_config,
+            device,
+            timing=timing,
+            scaler=scaler,
+        )
     print(f"Training complete. Session: {session_seconds:.2f}s, Cumulative: {base_cumulative + session_seconds:.2f}s.")

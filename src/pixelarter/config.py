@@ -12,7 +12,7 @@ class DatasetConfig:
     target_size: int = 16
     epoch_length: int = 1000
     source_format: Literal["auto", "pixelart", "raster"] = "auto"
-    pixelart_cache_mib: int = 32
+    pixelart_cache_mib: int = 512
     manifest_path: str | None = None
 
 
@@ -21,6 +21,17 @@ class DataLoaderConfig:
     batch_size: int = 32
     num_workers: int = 4
     shuffle: bool = True
+    persistent_workers: bool = True
+    pin_memory: bool = True
+    prefetch_factor: int | None = 4
+
+    def __post_init__(self):
+        if self.prefetch_factor is not None and (
+            type(self.prefetch_factor) is not int or self.prefetch_factor < 1
+        ):
+            raise ValueError(
+                f"dataloader.prefetch_factor must be an int >= 1 or None, got {self.prefetch_factor!r}"
+            )
 
 
 @dataclass
@@ -41,6 +52,17 @@ class ModelConfig:
             raise ValueError(f"num_blocks must be >= 1, got {self.num_blocks!r}")
 
 
+def _validate_cosine_schedule(training: "TrainingConfig") -> None:
+    if (
+        type(training.lr_decay_start_epoch) is not int
+        or type(training.lr_decay_end_epoch) is not int
+        or not 0 <= training.lr_decay_start_epoch < training.lr_decay_end_epoch
+    ):
+        raise ValueError("Cosine decay requires 0 <= start epoch < end epoch")
+    if not (math.isfinite(training.lr) and 0 < training.min_lr <= training.lr):
+        raise ValueError("Cosine decay requires a finite 0 < min_lr <= lr")
+
+
 @dataclass
 class TrainingConfig:
     epochs: int = 100
@@ -54,23 +76,21 @@ class TrainingConfig:
     min_lr: float = 1e-5
     lr_decay_start_epoch: int = 0
     lr_decay_end_epoch: int = 100
+    amp: Literal["auto", "bf16", "fp16", "off"] = "auto"
 
     def __post_init__(self):
         if self.lr_schedule not in ("constant", "cosine"):
             raise ValueError(f"Unknown learning-rate schedule: {self.lr_schedule!r}")
         if self.lr_schedule == "cosine":
-            if (
-                type(self.lr_decay_start_epoch) is not int
-                or type(self.lr_decay_end_epoch) is not int
-                or not 0 <= self.lr_decay_start_epoch < self.lr_decay_end_epoch
-            ):
-                raise ValueError("Cosine decay requires 0 <= start epoch < end epoch")
-            if not (math.isfinite(self.lr) and 0 < self.min_lr <= self.lr):
-                raise ValueError("Cosine decay requires a finite 0 < min_lr <= lr")
+            _validate_cosine_schedule(self)
         if self.loss not in ("mse", "l1", "structural_v1", "structural_v2"):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
-            raise ValueError(f"training.seed must be a non-negative integer or None, got {self.seed!r}")
+            raise ValueError(
+                f"training.seed must be a non-negative integer or None, got {self.seed!r}"
+            )
+        if self.amp not in ("auto", "bf16", "fp16", "off"):
+            raise ValueError(f"Unknown training.amp mode: {self.amp!r}")
 
 
 @dataclass

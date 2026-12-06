@@ -6,6 +6,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+_NEIGHBOR_SHIFTS: tuple[tuple[int, int], ...] = (
+    (-1, -1),
+    (-1, 0),
+    (-1, 1),
+    (0, -1),
+    (0, 1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+)
+
 
 def srgb_to_oklab(rgb: torch.Tensor, delta: float = 1e-7) -> torch.Tensor:
     """Convert sRGB tensor (..., 3) in [0, 1] to Oklab smoothly across all real inputs.
@@ -45,14 +56,13 @@ def target_isolation_map(tgt_ok_bhwc: torch.Tensor, contrast_ref: float = 0.20) 
         return torch.zeros((b, h, w), device=tgt_ok_bhwc.device, dtype=tgt_ok_bhwc.dtype)
     x = tgt_ok_bhwc.detach().permute(0, 3, 1, 2)
     padded = F.pad(x, (1, 1, 1, 1), mode="replicate")
-    acc = torch.zeros((b, h, w), device=x.device, dtype=x.dtype)
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            if dy == 0 and dx == 0:
-                continue
-            neighbor = padded[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
-            acc = acc + (neighbor - x).square().sum(dim=1).clamp(min=0.0).sqrt()
-    mean_contrast = acc / 8.0
+    neighbors = torch.stack(
+        [padded[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w] for dy, dx in _NEIGHBOR_SHIFTS],
+        dim=1,
+    )
+    mean_contrast = (
+        (neighbors - x.unsqueeze(1)).square().sum(dim=2).clamp(min=0.0).sqrt().mean(dim=1)
+    )
     return (mean_contrast / contrast_ref).clamp(0.0, 1.0).square()
 
 
@@ -183,26 +193,29 @@ class StructuralPixelartLoss(nn.Module):
     def forward_with_components(
         self, pred: torch.Tensor, target: torch.Tensor
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        p_bhwc = pred.permute(0, 2, 3, 1)
-        t_bhwc = target.detach().permute(0, 2, 3, 1)
-        p_ok = srgb_to_oklab(p_bhwc)
-        t_ok = srgb_to_oklab(t_bhwc).detach()
+        with torch.amp.autocast(device_type=pred.device.type, enabled=False):
+            pred_f = pred.float()
+            target_f = target.detach().float()
+            p_bhwc = pred_f.permute(0, 2, 3, 1)
+            t_bhwc = target_f.permute(0, 2, 3, 1)
+            p_ok = srgb_to_oklab(p_bhwc)
+            t_ok = srgb_to_oklab(t_bhwc).detach()
 
-        iso = target_isolation_map(t_ok)
-        salience = 1.0 + self.detail_salience_boost * iso
+            iso = target_isolation_map(t_ok)
+            salience = 1.0 + self.detail_salience_boost * iso
 
-        l_pixel = self._pixel_term(p_bhwc, t_bhwc, p_ok, t_ok, salience)
-        l_pair, l_pal = self._compute_pair_and_palette(p_bhwc, t_bhwc, p_ok, t_ok, iso)
+            l_pixel = self._pixel_term(p_bhwc, t_bhwc, p_ok, t_ok, salience)
+            l_pair, l_pal = self._compute_pair_and_palette(p_bhwc, t_bhwc, p_ok, t_ok, iso)
 
-        total = l_pixel + self.pair_weight * l_pair + self.palette_weight * l_pal
-        raw_mse = F.mse_loss(pred.detach(), target.detach()).item()
-        components = {
-            "pixel": float(l_pixel.detach().item()),
-            "pair": float(l_pair.detach().item()),
-            "pal": float(l_pal.detach().item()),
-            "mse": float(raw_mse),
-        }
-        return total, components
+            total = l_pixel + self.pair_weight * l_pair + self.palette_weight * l_pal
+            raw_mse = F.mse_loss(pred_f.detach(), target_f).item()
+            components = {
+                "pixel": float(l_pixel.detach().item()),
+                "pair": float(l_pair.detach().item()),
+                "pal": float(l_pal.detach().item()),
+                "mse": float(raw_mse),
+            }
+            return total, components
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         total, _ = self.forward_with_components(pred, target)

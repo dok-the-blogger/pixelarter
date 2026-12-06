@@ -191,11 +191,11 @@ def test_cache_reuses_work_and_keeps_draws_independent(tmp_path, monkeypatch, ca
 
 
 def test_cache_evicts_by_bytes_and_recency_and_skips_oversized_works(tmp_path, monkeypatch):
-    for name, side in [("a", 300), ("b", 300), ("c", 300), ("large", 512)]:
+    for name, side in [("a", 600), ("b", 600), ("c", 600), ("large", 1024)]:
         write_work(tmp_path, np.zeros((side, side), dtype=np.int32), ["#123456"])
         (tmp_path / "work.pixelart").rename(tmp_path / f"{name}.pixelart")
     data = dataset(tmp_path, pixelart_cache_mib=1)
-    # Two 300x300 int32 grids fit together. The larger grid alone exceeds the budget.
+    # Two 600x600 uint8 grids fit together (720 KB < 1 MiB). The 1024x1024 grid exceeds 1 MiB.
     names = ["a", "b", "a", "large", "large", "c", "a", "b", "a"]
     paths = iter(tmp_path / f"{name}.pixelart" for name in names)
     monkeypatch.setattr("pixelarter.data.indexed.choice", lambda choices: next(paths))

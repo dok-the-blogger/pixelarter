@@ -84,18 +84,42 @@ def sample_replacement_count(visible_area: int, rng: random.Random | None = None
 
 
 def _unique_visible_colors(
-    rgb: np.ndarray, visible_mask: np.ndarray, palette: np.ndarray | None
+    rgb: np.ndarray, visible_mask: np.ndarray | None, palette: np.ndarray | None
 ) -> list[tuple[int, int, int]]:
     if palette is not None:
         pal_arr = np.asarray(palette, dtype=np.uint8)
         if pal_arr.ndim == 2 and pal_arr.shape[1] == 3 and len(pal_arr) > 0:
             unique = np.unique(pal_arr, axis=0)
             return [(int(c[0]), int(c[1]), int(c[2])) for c in unique]
-    visible_pixels = rgb[visible_mask]
+    visible_pixels = rgb.reshape(-1, 3) if visible_mask is None else rgb[visible_mask]
     if visible_pixels.size == 0:
         return []
     unique = np.unique(visible_pixels, axis=0)
     return [(int(c[0]), int(c[1]), int(c[2])) for c in unique]
+
+
+def choose_replacement_color(
+    orig: tuple[int, int, int],
+    palette_colors: Sequence[tuple[int, int, int]],
+    mode: Literal["mixed", "palette", "random_rgb"] = "mixed",
+    rng: random.Random | None = None,
+) -> tuple[tuple[int, int, int], ReplacementMode]:
+    """Select one distinct replacement RGB color from the work palette or full 24-bit RGB."""
+    gen = rng if rng is not None else random
+    other_palette = [c for c in palette_colors if c != orig]
+    if mode == "palette":
+        chosen_mode: ReplacementMode = "palette" if other_palette else "random_rgb"
+    elif mode == "random_rgb":
+        chosen_mode = "random_rgb"
+    else:
+        chosen_mode = "palette" if (other_palette and gen.random() < 0.5) else "random_rgb"
+
+    if chosen_mode == "palette":
+        return gen.choice(other_palette), chosen_mode
+    while True:
+        candidate = (gen.randint(0, 255), gen.randint(0, 255), gen.randint(0, 255))
+        if candidate != orig:
+            return candidate, chosen_mode
 
 
 def apply_sparse_pixel_replacements(
@@ -111,9 +135,14 @@ def apply_sparse_pixel_replacements(
     if mode not in ("mixed", "palette", "random_rgb"):
         raise ValueError(f"Unknown replacement mode: {mode!r}")
     arr = _validate_rgb(rgb)
-    vis = _resolve_visible_mask(arr.shape[:2], visible_mask)
-    coords = np.argwhere(vis)
-    visible_area = int(len(coords))
+    h, w, _ = arr.shape
+    coords = None
+    if visible_mask is None:
+        visible_area = h * w
+    else:
+        vis = _resolve_visible_mask((h, w), visible_mask)
+        coords = np.argwhere(vis)
+        visible_area = int(len(coords))
     if visible_area == 0:
         return arr.copy(), []
 
@@ -124,33 +153,19 @@ def apply_sparse_pixel_replacements(
     target_count = min(target_count, visible_area)
 
     out = arr.copy()
-    palette_colors = _unique_visible_colors(arr, vis, palette)
+    palette_colors = _unique_visible_colors(
+        arr, None if coords is None else _resolve_visible_mask((h, w), visible_mask), palette
+    )
     selected_indices = gen.sample(range(visible_area), k=target_count)
     replacements: list[PixelReplacement] = []
 
     for flat_idx in selected_indices:
-        y, x = int(coords[flat_idx, 0]), int(coords[flat_idx, 1])
+        if coords is None:
+            y, x = divmod(flat_idx, w)
+        else:
+            y, x = int(coords[flat_idx, 0]), int(coords[flat_idx, 1])
         orig = (int(arr[y, x, 0]), int(arr[y, x, 1]), int(arr[y, x, 2]))
-
-        other_palette = [c for c in palette_colors if c != orig]
-        if mode == "palette":
-            chosen_mode: ReplacementMode = "palette" if other_palette else "random_rgb"
-        elif mode == "random_rgb":
-            chosen_mode = "random_rgb"
-        else:
-            chosen_mode = (
-                "palette" if (other_palette and gen.random() < 0.5) else "random_rgb"
-            )
-
-        if chosen_mode == "palette":
-            new_rgb = gen.choice(other_palette)
-        else:
-            while True:
-                candidate = (gen.randint(0, 255), gen.randint(0, 255), gen.randint(0, 255))
-                if candidate != orig:
-                    new_rgb = candidate
-                    break
-
+        new_rgb, chosen_mode = choose_replacement_color(orig, palette_colors, mode, gen)
         out[y, x] = new_rgb
         replacements.append(
             PixelReplacement(
@@ -163,6 +178,54 @@ def apply_sparse_pixel_replacements(
         )
 
     return out, replacements
+
+
+def _score_replacement_list(
+    pred: np.ndarray,
+    exact_match: np.ndarray,
+    vis: np.ndarray,
+    tgt_iso: np.ndarray,
+    replacements: Sequence[PixelReplacement],
+) -> dict[str, int | float | None]:
+    rep_mask = np.zeros(vis.shape, dtype=bool)
+    rep_restored = pal_total = pal_restored = rnd_total = rnd_restored = 0
+    for rep in replacements:
+        rep_mask[rep.y, rep.x] = True
+        restored = tuple(int(v) for v in pred[rep.y, rep.x]) == rep.original_rgb
+        rep_restored += int(restored)
+        if rep.mode == "palette":
+            pal_total += 1
+            pal_restored += int(restored)
+        else:
+            rnd_total += 1
+            rnd_restored += int(restored)
+
+    rep_total = len(replacements)
+    clean_vis_mask = vis & (~rep_mask)
+    clean_vis_total = int(clean_vis_mask.sum())
+    clean_damaged = int((clean_vis_mask & (~exact_match)).sum())
+    clean_auth_mask = tgt_iso & (~rep_mask)
+    clean_auth_total = int(clean_auth_mask.sum())
+    clean_auth_damaged = int((clean_auth_mask & (~exact_match)).sum())
+    return {
+        "replaced_total": rep_total,
+        "replaced_exact_restored": rep_restored,
+        "replaced_exact_recall": rep_restored / rep_total,
+        "replaced_palette_total": pal_total,
+        "replaced_palette_restored": pal_restored,
+        "replaced_palette_recall": (pal_restored / pal_total) if pal_total > 0 else None,
+        "replaced_random_total": rnd_total,
+        "replaced_random_restored": rnd_restored,
+        "replaced_random_recall": (rnd_restored / rnd_total) if rnd_total > 0 else None,
+        "clean_visible_total": clean_vis_total,
+        "clean_false_damage_count": clean_damaged,
+        "clean_false_damage_rate": (clean_damaged / clean_vis_total) if clean_vis_total > 0 else None,
+        "clean_authorial_1px_total": clean_auth_total,
+        "clean_authorial_1px_damaged": clean_auth_damaged,
+        "clean_authorial_1px_damage_rate": (
+            (clean_auth_damaged / clean_auth_total) if clean_auth_total > 0 else None
+        ),
+    }
 
 
 def evaluate_single_pixel_metrics(
@@ -202,58 +265,6 @@ def evaluate_single_pixel_metrics(
         "spurious_1px_count": spurious_count,
         "spurious_1px_rate": (spurious_count / visible_total) if visible_total > 0 else None,
     }
-
     if replacements:
-        rep_mask = np.zeros(tgt.shape[:2], dtype=bool)
-        rep_restored = 0
-        pal_total = 0
-        pal_restored = 0
-        rnd_total = 0
-        rnd_restored = 0
-        for rep in replacements:
-            rep_mask[rep.y, rep.x] = True
-            restored = tuple(int(v) for v in pred[rep.y, rep.x]) == rep.original_rgb
-            if restored:
-                rep_restored += 1
-            if rep.mode == "palette":
-                pal_total += 1
-                if restored:
-                    pal_restored += 1
-            else:
-                rnd_total += 1
-                if restored:
-                    rnd_restored += 1
-
-        rep_total = len(replacements)
-        clean_vis_mask = vis & (~rep_mask)
-        clean_vis_total = int(clean_vis_mask.sum())
-        clean_damaged = int((clean_vis_mask & (~exact_match)).sum())
-        clean_auth_mask = tgt_iso & (~rep_mask)
-        clean_auth_total = int(clean_auth_mask.sum())
-        clean_auth_damaged = int((clean_auth_mask & (~exact_match)).sum())
-
-        metrics.update(
-            {
-                "replaced_total": rep_total,
-                "replaced_exact_restored": rep_restored,
-                "replaced_exact_recall": rep_restored / rep_total,
-                "replaced_palette_total": pal_total,
-                "replaced_palette_restored": pal_restored,
-                "replaced_palette_recall": (pal_restored / pal_total) if pal_total > 0 else None,
-                "replaced_random_total": rnd_total,
-                "replaced_random_restored": rnd_restored,
-                "replaced_random_recall": (rnd_restored / rnd_total) if rnd_total > 0 else None,
-                "clean_visible_total": clean_vis_total,
-                "clean_false_damage_count": clean_damaged,
-                "clean_false_damage_rate": (
-                    (clean_damaged / clean_vis_total) if clean_vis_total > 0 else None
-                ),
-                "clean_authorial_1px_total": clean_auth_total,
-                "clean_authorial_1px_damaged": clean_auth_damaged,
-                "clean_authorial_1px_damage_rate": (
-                    (clean_auth_damaged / clean_auth_total) if clean_auth_total > 0 else None
-                ),
-            }
-        )
-
+        metrics.update(_score_replacement_list(pred, exact_match, vis, tgt_iso, replacements))
     return metrics

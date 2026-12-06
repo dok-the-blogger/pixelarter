@@ -14,13 +14,35 @@ from .indexed import (
     collate_indexed_patches,
     pixelart_files,
 )
-from .single_pixel import apply_sparse_pixel_replacements
+from .single_pixel import choose_replacement_color, sample_replacement_count
 
 __all__ = ["IndexedPixelartDataset", "PixelartDataset", "collate_indexed_patches"]
 
 
+def _sample_raster_replacements(
+    arr: np.ndarray,
+) -> list[tuple[int, int, tuple[int, int, int]]]:
+    h, w, _ = arr.shape
+    area = h * w
+    target_count = sample_replacement_count(area)
+    if target_count <= 0:
+        return []
+    target_count = min(target_count, area)
+    unique = np.unique(arr.reshape(-1, 3), axis=0)
+    palette_colors = [(int(c[0]), int(c[1]), int(c[2])) for c in unique]
+    selected = random.sample(range(area), k=target_count)
+    replacements: list[tuple[int, int, tuple[int, int, int]]] = []
+    for flat_idx in selected:
+        ry, rx = divmod(flat_idx, w)
+        orig = (int(arr[ry, rx, 0]), int(arr[ry, rx, 1]), int(arr[ry, rx, 2]))
+        new_rgb, _ = choose_replacement_color(orig, palette_colors, "mixed")
+        replacements.append((ry, rx, new_rgb))
+    return replacements
+
+
 class PixelartDataset(Dataset):
     """RGB training pairs. Prefer canonical works when the directory also contains previews."""
+
     def __init__(self, config, degradation_config):
         self.cfg = config
         self.data_dir = Path(self.cfg.data_dir)
@@ -36,7 +58,10 @@ class PixelartDataset(Dataset):
         )
         if source_format == "pixelart" or (
             source_format == "auto"
-            and (has_manifest or (self.data_dir.is_dir() and next(pixelart_files(self.data_dir), None) is not None))
+            and (
+                has_manifest
+                or (self.data_dir.is_dir() and next(pixelart_files(self.data_dir), None) is not None)
+            )
         ):
             self.indexed_dataset = IndexedPixelartDataset(config, degradation_config)
             self.image_paths = self.indexed_dataset.image_paths
@@ -46,40 +71,43 @@ class PixelartDataset(Dataset):
         self.pipeline = DegradationPipeline(degradation_config)
 
         self.image_paths = sorted(
-            path for path in self.data_dir.rglob("*")
+            path
+            for path in self.data_dir.rglob("*")
             if path.suffix.lower() in {".png", ".jpg", ".jpeg"} and path.is_file()
         )
         if not self.image_paths:
-            raise ValueError(f"No training images found in {self.data_dir} (source_format={source_format})")
+            raise ValueError(
+                f"No training images found in {self.data_dir} (source_format={source_format})"
+            )
 
     def __len__(self):
         return self.epoch_length
 
     def _sample_sparse_crop(
         self, img: Image.Image, w: int, h: int
-    ) -> tuple[Image.Image | None, int, int]:
+    ) -> tuple[list[tuple[int, int, tuple[int, int, int]]] | None, int, int]:
         top = random.randint(0, h - self.input_size)
         left = random.randint(0, w - self.input_size)
         if not (self.pipeline.uses_sparse_replacements() and random.random() < SPARSE_REPLACEMENT_PROB):
             return None, top, left
 
         base = img if img.size == (w, h) else img.resize((w, h), Image.Resampling.NEAREST)
-        corrupted_arr, replacements = apply_sparse_pixel_replacements(np.asarray(base), mode="mixed")
+        replacements = _sample_raster_replacements(np.asarray(base))
         if not replacements:
             return None, top, left
 
         if random.random() < SPARSE_REPLACEMENT_ANCHOR_PROB:
-            picked = random.choice(replacements)
+            ry, rx, _ = random.choice(replacements)
             margin = (self.input_size - self.target_size) // 2
-            t_lo = max(0, picked.y - (margin + self.target_size - 1))
-            t_hi = min(h - self.input_size, picked.y - margin)
-            l_lo = max(0, picked.x - (margin + self.target_size - 1))
-            l_hi = min(w - self.input_size, picked.x - margin)
+            t_lo = max(0, ry - (margin + self.target_size - 1))
+            t_hi = min(h - self.input_size, ry - margin)
+            l_lo = max(0, rx - (margin + self.target_size - 1))
+            l_hi = min(w - self.input_size, rx - margin)
             if t_lo <= t_hi:
                 top = random.randint(t_lo, t_hi)
             if l_lo <= l_hi:
                 left = random.randint(l_lo, l_hi)
-        return Image.fromarray(corrupted_arr), top, left
+        return replacements, top, left
 
     def __getitem__(self, idx):
         if self.indexed_dataset is not None:
@@ -91,7 +119,7 @@ class PixelartDataset(Dataset):
             img = source.convert("RGB")
 
         w, h = max(img.width, self.input_size), max(img.height, self.input_size)
-        sparse_img, top, left = self._sample_sparse_crop(img, w, h)
+        replacements, top, left = self._sample_sparse_crop(img, w, h)
 
         def crop(work):
             if work.size != (w, h):
@@ -99,8 +127,12 @@ class PixelartDataset(Dataset):
             return F.crop(work, top, left, self.input_size, self.input_size)
 
         clean_patch = crop(img)
-        if sparse_img is not None:
-            degraded_patch = crop(sparse_img)
+        if replacements is not None:
+            patch_arr = np.asarray(clean_patch).copy()
+            for ry, rx, new_rgb in replacements:
+                if top <= ry < top + self.input_size and left <= rx < left + self.input_size:
+                    patch_arr[ry - top, rx - left] = new_rgb
+            degraded_patch = Image.fromarray(patch_arr)
         else:
             reduced_size = self.pipeline.sample_rescale_size(img.size)
             if reduced_size is None:
