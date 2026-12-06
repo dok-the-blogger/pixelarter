@@ -3,7 +3,7 @@ from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from random import choice, randint, random
+from random import choice, randint, random, sample
 from threading import Lock
 
 import numpy as np
@@ -20,15 +20,82 @@ from pixelarter.palette.registry import get_builtin_palette
 
 from .corpus import resolve_pixelart_sources
 from .degradations import DegradationPipeline, bilinear_round_trip
-from .single_pixel import apply_sparse_pixel_replacements, isolated_single_pixel_mask
+from .single_pixel import choose_replacement_color, sample_replacement_count
 
 SPARSE_REPLACEMENT_PROB = 0.15
 SPARSE_REPLACEMENT_ANCHOR_PROB = 0.75
 DETAIL_OVERSAMPLE_PROB = 0.35
 
+_PatchReplacement = tuple[int, int, tuple[int, int, int]]
+
 
 def pixelart_files(directory: Path) -> Iterator[Path]:
     return (p for p in directory.rglob("*") if p.suffix.lower() == ".pixelart" and p.is_file())
+
+
+def _hwc_uint8_to_tensor(arr: np.ndarray) -> torch.Tensor:
+    """Convert an (H, W, 3) uint8 RGB array directly to a (3, H, W) float32 tensor in [0, 1]."""
+    return torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1).to(torch.float32).div_(255.0)
+
+
+def _compact_index_dtype(palette_len: int) -> np.dtype:
+    if palette_len <= 256:
+        return np.dtype(np.uint8)
+    if palette_len <= 65535:
+        return np.dtype(np.uint16)
+    return np.dtype(np.int32)
+
+
+def _isolated_coords_from_indices(
+    indices: np.ndarray,
+    palette: np.ndarray,
+    transparent: int | None,
+) -> np.ndarray:
+    """Compute authorial 1px isolated coordinates directly in compact palette-slot space."""
+    h, w = indices.shape
+    if h == 0 or w == 0:
+        return np.zeros((0, 2), dtype=np.int32)
+
+    pal_packed = (
+        palette[:, 0].astype(np.int32)
+        | (palette[:, 1].astype(np.int32) << 8)
+        | (palette[:, 2].astype(np.int32) << 16)
+    )
+    _, slot_map = np.unique(pal_packed, return_inverse=True)
+    slot_map = slot_map.astype(np.int32, copy=True)
+    if transparent is not None:
+        slot_map[transparent] = -1
+
+    color_grid = slot_map[indices]
+    vis = color_grid >= 0
+    padded = np.pad(color_grid, 1, mode="constant", constant_values=-1)
+
+    has_visible_neighbor = np.zeros((h, w), dtype=bool)
+    matches_any_neighbor = np.zeros((h, w), dtype=bool)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            n_col = padded[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            n_vis = n_col >= 0
+            has_visible_neighbor |= n_vis
+            matches_any_neighbor |= n_vis & (n_col == color_grid)
+
+    return np.argwhere(vis & has_visible_neighbor & (~matches_any_neighbor)).astype(np.int32)
+
+
+def _unique_visible_palette_tuples(
+    palette: np.ndarray, transparent: int | None
+) -> tuple[tuple[int, int, int], ...]:
+    vis_pal = (
+        palette
+        if transparent is None
+        else palette[np.arange(len(palette)) != transparent]
+    )
+    if len(vis_pal) == 0:
+        return ()
+    unique = np.unique(vis_pal, axis=0)
+    return tuple((int(c[0]), int(c[1]), int(c[2])) for c in unique)
 
 
 def _context_axis(
@@ -55,8 +122,12 @@ def _context_axis(
 class _DecodedWork:
     indices: np.ndarray
     palette: np.ndarray
+    palette_f32: torch.Tensor
     transparent_index: int | None
     isolated_coords: np.ndarray
+    visible_count: int
+    visible_coords: np.ndarray | None
+    unique_visible_colors: tuple[tuple[int, int, int], ...]
 
     def rgb(self, indices: np.ndarray) -> np.ndarray:
         rgb = self.palette[indices]
@@ -64,21 +135,18 @@ class _DecodedWork:
             rgb[indices == self.transparent_index] = 0  # Canonical render on black.
         return rgb
 
-    def visible_mask(self) -> np.ndarray:
-        if self.transparent_index is None:
-            return np.ones(self.indices.shape, dtype=bool)
-        return self.indices != self.transparent_index
-
-    def visible_palette(self) -> np.ndarray:
-        if self.transparent_index is None:
-            return self.palette
-        keep = np.arange(len(self.palette)) != self.transparent_index
-        return self.palette[keep]
-
     @property
     def cache_bytes(self) -> int:
         # Allow 1 KiB per entry for array headers, the file signature and LRU bookkeeping.
-        return self.indices.nbytes + self.palette.nbytes + self.isolated_coords.nbytes + 1024
+        vis_bytes = 0 if self.visible_coords is None else self.visible_coords.nbytes
+        return (
+            self.indices.nbytes
+            + self.palette.nbytes
+            + self.palette_f32.nbytes
+            + self.isolated_coords.nbytes
+            + vis_bytes
+            + 1024
+        )
 
 
 def _decode_work(path: Path) -> _DecodedWork:
@@ -97,14 +165,27 @@ def _decode_work(path: Path) -> _DecodedWork:
             raise ValueError("transparent_index is outside the work palette or is not an integer")
     except ValueError as exc:
         raise ValueError(f"{path}: {exc}") from exc
-    work_rgb = palette[work.indices]
-    if transparent is not None:
-        vis = work.indices != transparent
-        work_rgb[work.indices == transparent] = 0
+
+    indices = np.ascontiguousarray(work.indices, dtype=_compact_index_dtype(len(palette)))
+    isolated_coords = _isolated_coords_from_indices(indices, palette, transparent)
+    if transparent is None:
+        visible_coords = None
+        visible_count = int(indices.size)
     else:
-        vis = np.ones(work.indices.shape, dtype=bool)
-    isolated_coords = np.argwhere(isolated_single_pixel_mask(work_rgb, vis)).astype(np.int32)
-    return _DecodedWork(work.indices, palette, transparent, isolated_coords)
+        visible_coords = np.argwhere(indices != transparent).astype(np.int32)
+        visible_count = int(len(visible_coords))
+    unique_visible_colors = _unique_visible_palette_tuples(palette, transparent)
+    palette_f32 = torch.from_numpy(palette).to(torch.float32).div_(255.0)
+    return _DecodedWork(
+        indices=indices,
+        palette=palette,
+        palette_f32=palette_f32,
+        transparent_index=transparent,
+        isolated_coords=isolated_coords,
+        visible_count=visible_count,
+        visible_coords=visible_coords,
+        unique_visible_colors=unique_visible_colors,
+    )
 
 
 def _file_signature(path: Path) -> tuple[int, ...]:
@@ -160,6 +241,55 @@ class _WorkCache:
         return work
 
 
+def _sample_work_replacements(work: _DecodedWork) -> list[_PatchReplacement]:
+    """Sample O(k) whole-work sparse pixel replacements without materializing full RGB."""
+    target_count = sample_replacement_count(work.visible_count)
+    if target_count <= 0:
+        return []
+    target_count = min(target_count, work.visible_count)
+    _, width = work.indices.shape
+    selected = sample(range(work.visible_count), k=target_count)
+    replacements: list[_PatchReplacement] = []
+    for flat_idx in selected:
+        if work.visible_coords is None:
+            ry, rx = divmod(flat_idx, width)
+        else:
+            ry = int(work.visible_coords[flat_idx, 0])
+            rx = int(work.visible_coords[flat_idx, 1])
+        slot = int(work.indices[ry, rx])
+        orig = (
+            int(work.palette[slot, 0]),
+            int(work.palette[slot, 1]),
+            int(work.palette[slot, 2]),
+        )
+        new_rgb, _ = choose_replacement_color(orig, work.unique_visible_colors, "mixed")
+        replacements.append((ry, rx, new_rgb))
+    return replacements
+
+
+def _apply_patch_replacements(
+    rgb: np.ndarray,
+    ys: np.ndarray,
+    xs: np.ndarray,
+    valid: np.ndarray,
+    transparent: int | None,
+    replacements: Sequence[_PatchReplacement],
+) -> np.ndarray:
+    """Apply whole-work replacement coordinates solely to the cropped patch window."""
+    context = rgb.copy()
+    y_min, y_max = int(ys[0]), int(ys[-1])
+    x_min, x_max = int(xs[0]), int(xs[-1])
+    for ry, rx, new_rgb in replacements:
+        if y_min <= ry <= y_max and x_min <= rx <= x_max:
+            y_hits = np.flatnonzero(ys == ry)
+            x_hits = np.flatnonzero(xs == rx)
+            if y_hits.size and x_hits.size:
+                context[np.ix_(y_hits, x_hits)] = new_rgb
+    if transparent is not None:
+        context[~valid] = 0
+    return context
+
+
 class IndexedPixelartDataset(Dataset):
     """Sample one work, then one clean logical target and its surrounding degraded RGB context."""
 
@@ -185,71 +315,81 @@ class IndexedPixelartDataset(Dataset):
 
     def _select_patch_anchor(
         self, work: _DecodedWork
-    ) -> tuple[np.ndarray | None, int | None, int | None]:
+    ) -> tuple[list[_PatchReplacement] | None, int | None, int | None]:
         if self.pipeline.uses_sparse_replacements() and random() < SPARSE_REPLACEMENT_PROB:
-            corrupted, replacements = apply_sparse_pixel_replacements(
-                work.rgb(work.indices),
-                work.visible_mask(),
-                mode="mixed",
-                palette=work.visible_palette(),
-            )
+            replacements = _sample_work_replacements(work)
             if replacements:
                 if random() < SPARSE_REPLACEMENT_ANCHOR_PROB:
-                    picked = choice(replacements)
-                    return corrupted, picked.y, picked.x
-                return corrupted, None, None
+                    ry, rx, _ = choice(replacements)
+                    return replacements, ry, rx
+                return replacements, None, None
         elif (
             self.pipeline.uses_detail_oversampling()
             and len(work.isolated_coords) > 0
             and random() < DETAIL_OVERSAMPLE_PROB
         ):
             chosen_idx = randint(0, len(work.isolated_coords) - 1)
-            return None, int(work.isolated_coords[chosen_idx, 0]), int(work.isolated_coords[chosen_idx, 1])
+            return (
+                None,
+                int(work.isolated_coords[chosen_idx, 0]),
+                int(work.isolated_coords[chosen_idx, 1]),
+            )
         return None, None, None
+
+    def _render_input_tensor(
+        self,
+        work: _DecodedWork,
+        rgb: np.ndarray,
+        ys: np.ndarray,
+        xs: np.ndarray,
+        valid: np.ndarray,
+        replacements: list[_PatchReplacement] | None,
+    ) -> torch.Tensor:
+        transparent = work.transparent_index
+        if replacements is not None:
+            context = _apply_patch_replacements(rgb, ys, xs, valid, transparent, replacements)
+            return _hwc_uint8_to_tensor(context)
+        if not self.pipeline.cfg.enabled:
+            return _hwc_uint8_to_tensor(rgb)
+        height, width = work.indices.shape
+        reduced_size = self.pipeline.sample_rescale_size((width, height))
+        if reduced_size is None:
+            degraded = self.pipeline.apply_local(Image.fromarray(rgb))
+            return F.to_tensor(degraded).float()
+        original = Image.fromarray(work.rgb(work.indices))
+        resampled = bilinear_round_trip(original, reduced_size)
+        context = np.asarray(resampled)[np.ix_(ys, xs)].copy()
+        if transparent is not None:
+            context[~valid] = 0
+        return _hwc_uint8_to_tensor(context)
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         if not -len(self) <= idx < len(self):
             raise IndexError(idx)
         work = self._cache.load(choice(self.image_paths))
         height, width = work.indices.shape
-        palette, transparent = work.palette, work.transparent_index
+        transparent = work.transparent_index
 
-        sparse_corrupted_full, anchor_y, anchor_x = self._select_patch_anchor(work)
+        replacements, anchor_y, anchor_x = self._select_patch_anchor(work)
 
         ys, y_valid = _context_axis(height, self.input_size, self.target_size, anchor=anchor_y)
         xs, x_valid = _context_axis(width, self.input_size, self.target_size, anchor=anchor_x)
-        indices = work.indices[np.ix_(ys, xs)]
+        indices = work.indices[np.ix_(ys, xs)].copy()
         valid = y_valid[:, None] & x_valid
         if transparent is not None:
             indices[~valid] = transparent
         rgb = work.rgb(indices)
-
-        if sparse_corrupted_full is not None:
-            context = sparse_corrupted_full[np.ix_(ys, xs)].copy()
-            if transparent is not None:
-                context[~valid] = 0
-            degraded = Image.fromarray(context)
-        else:
-            reduced_size = self.pipeline.sample_rescale_size((width, height))
-            if reduced_size is None:
-                degraded = self.pipeline.apply_local(Image.fromarray(rgb))
-            else:
-                original = Image.fromarray(work.rgb(work.indices))
-                resampled = bilinear_round_trip(original, reduced_size)
-                context = np.asarray(resampled)[np.ix_(ys, xs)].copy()
-                if transparent is not None:
-                    context[~valid] = 0
-                degraded = Image.fromarray(context)
+        input_rgb = self._render_input_tensor(work, rgb, ys, xs, valid, replacements)
 
         start = (self.input_size - self.target_size) // 2
         center = slice(start, start + self.target_size)
         labels = torch.from_numpy(indices[center, center].astype(np.int64))
         transparent_index = -1 if transparent is None else transparent
         return {
-            "input_rgb": F.to_tensor(degraded).float(),
-            "target_rgb": F.to_tensor(rgb[center, center]).float(),
+            "input_rgb": input_rgb,
+            "target_rgb": _hwc_uint8_to_tensor(rgb[center, center]),
             "target_indices": labels,
-            "palette": torch.from_numpy(palette).float().div_(255),
+            "palette": work.palette_f32.clone(),
             "transparent_mask": labels == transparent_index,
             "transparent_index": torch.tensor(transparent_index, dtype=torch.long),
             "valid_mask": torch.from_numpy(valid[center, center].copy()),
