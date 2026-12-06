@@ -1,0 +1,35 @@
+name: Calib45 evaluator
+
+on:
+  push:
+    branches: [main]
+    paths: &calib45
+      - 'src/pixelarter/calib45/**'
+      - 'configs/calib45-evaluator-v1.tree'
+      - 'tests/test_calib45.py'
+      - 'pyproject.toml'
+      - '.github/workflows/calib45.yml'
+  pull_request:
+    paths: *calib45
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  evaluator:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check release pointer
+        run: test "$(git rev-parse HEAD:src/pixelarter/calib45)" = "$(cat configs/calib45-evaluator-v1.tree)"
+      - name: Install the wheel and CPU test dependencies
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-deps .
+          python -m pip install numpy Pillow PyYAML pytest ruff
+      - run: ruff check src/pixelarter/calib45 tests/test_calib45.py
+      - run: pytest -q tests/test_calib45.py
