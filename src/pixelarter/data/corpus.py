@@ -6,12 +6,13 @@ import hashlib
 import json
 import os
 from collections.abc import Iterable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
+from pixelarter.data.grid_audit import audit_native_1x_grid
 from pixelarter.formats.pixelart import load_pixelart
 from pixelarter.formats.png import hex_to_rgb
 from pixelarter.palette.registry import get_builtin_palette
@@ -35,6 +36,9 @@ class CorpusMergeReport:
     dhash_threshold: int
     include_sources: list[str]
     exclude_sources: list[str]
+    dropped_non_1x: int = 0
+    filter_non_1x: bool = False
+    dropped_non_1x_works: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -103,7 +107,7 @@ def resolve_pixelart_sources(
     )
 
 
-def _decode_rgb_and_visibility(path: Path) -> tuple[np.ndarray, np.ndarray, int]:
+def _decode_work_bundle(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int | None]:
     work = load_pixelart(str(path))
     colors = get_builtin_palette(work.palette_id) if work.palette_mode == "builtin" else work.palette
     palette = np.array([hex_to_rgb(color) for color in colors], dtype=np.uint8)
@@ -112,7 +116,7 @@ def _decode_rgb_and_visibility(path: Path) -> tuple[np.ndarray, np.ndarray, int]
         visible = np.ones(work.indices.shape, dtype=bool)
     else:
         visible = work.indices != work.transparent_index
-    return rgb, visible, len(palette)
+    return work.indices, rgb, visible, len(palette), work.transparent_index
 
 
 def pixel_content_sha256(rgb: np.ndarray, visible_mask: np.ndarray) -> str:
@@ -146,7 +150,7 @@ def _index_exclusions(exclude_paths: Iterable[str | Path]) -> tuple[set[str], li
     dhashes: list[int] = []
     for raw in exclude_paths:
         for fp in _iter_pixelart_files(Path(raw)):
-            rgb, vis, _ = _decode_rgb_and_visibility(fp)
+            _, rgb, vis, _, _ = _decode_work_bundle(fp)
             exact_hashes.add(pixel_content_sha256(rgb, vis))
             dhashes.append(dhash64(rgb))
     return exact_hashes, dhashes
@@ -182,6 +186,37 @@ def _format_manifest_path(work_path: Path, manifest_dir: Path, relative_paths: b
         return resolved.as_posix()
 
 
+def _non_1x_audit_record(
+    fp: Path,
+    indices: np.ndarray,
+    pal_size: int,
+    transparent_idx: int | None,
+    filter_non_1x: bool,
+) -> dict | None:
+    if not filter_non_1x:
+        return None
+    audit = audit_native_1x_grid(
+        indices,
+        pal_size,
+        transparent_index=transparent_idx,
+        path=fp.as_posix(),
+        work_id=fp.stem,
+    )
+    return None if audit.is_native_1x else audit.to_dict()
+
+
+def _write_manifest_and_digest(manifest_out: Path, rows: list[dict]) -> str:
+    if not rows:
+        raise ValueError("Corpus merge produced 0 works after filtering and deduplication")
+    with manifest_out.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    ds_hasher = hashlib.sha256()
+    for p_sha, rel_path in sorted((r["pixel_sha256"], r["path"]) for r in rows):
+        ds_hasher.update(f"{p_sha}:{rel_path}\n".encode())
+    return ds_hasher.hexdigest()
+
+
 def merge_corpora(
     include_paths: Sequence[str | Path],
     *,
@@ -190,6 +225,7 @@ def merge_corpora(
     summary_path: str | Path | None = None,
     dhash_threshold: int = DEFAULT_DHASH_THRESHOLD,
     relative_paths: bool = True,
+    filter_non_1x: bool = False,
 ) -> CorpusMergeReport:
     """Merge .pixelart corpora into a deduplicated, holdout-clean JSONL manifest."""
     if not include_paths:
@@ -206,13 +242,26 @@ def merge_corpora(
 
     rows: list[dict] = []
     scanned = 0
-    drops = {'excluded_exact': 0, 'excluded_near': 0, 'duplicate_exact': 0, 'duplicate_near': 0}
+    drops = {
+        "excluded_exact": 0,
+        "excluded_near": 0,
+        "duplicate_exact": 0,
+        "duplicate_near": 0,
+        "non_1x": 0,
+    }
+    dropped_non_1x_works: list[dict] = []
 
     for src_raw in include_paths:
         src_path = Path(src_raw)
         for fp in _iter_pixelart_files(src_path):
             scanned += 1
-            rgb, vis, pal_size = _decode_rgb_and_visibility(fp)
+            indices, rgb, vis, pal_size, transparent_idx = _decode_work_bundle(fp)
+            non_1x_record = _non_1x_audit_record(fp, indices, pal_size, transparent_idx, filter_non_1x)
+            if non_1x_record is not None:
+                drops["non_1x"] += 1
+                dropped_non_1x_works.append(non_1x_record)
+                continue
+
             p_sha = pixel_content_sha256(rgb, vis)
             dh = dhash64(rgb)
 
@@ -241,17 +290,7 @@ def merge_corpora(
                 }
             )
 
-    if not rows:
-        raise ValueError("Corpus merge produced 0 works after filtering and deduplication")
-
-    with manifest_out.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-    ds_hasher = hashlib.sha256()
-    for p_sha, rel_path in sorted((r["pixel_sha256"], r["path"]) for r in rows):
-        ds_hasher.update(f"{p_sha}:{rel_path}\n".encode())
-    dataset_sha256 = ds_hasher.hexdigest()
+    dataset_sha256 = _write_manifest_and_digest(manifest_out, rows)
 
     report = CorpusMergeReport(
         output_manifest=manifest_out.as_posix(),
@@ -259,13 +298,16 @@ def merge_corpora(
         included_works=len(rows),
         scanned_candidates=scanned,
         excluded_works_indexed=len(excl_dhashes),
-        dropped_excluded_exact=drops['excluded_exact'],
-        dropped_excluded_near=drops['excluded_near'],
-        dropped_duplicate_exact=drops['duplicate_exact'],
-        dropped_duplicate_near=drops['duplicate_near'],
+        dropped_excluded_exact=drops["excluded_exact"],
+        dropped_excluded_near=drops["excluded_near"],
+        dropped_duplicate_exact=drops["duplicate_exact"],
+        dropped_duplicate_near=drops["duplicate_near"],
         dhash_threshold=dhash_threshold,
         include_sources=[Path(p).as_posix() for p in include_paths],
         exclude_sources=[Path(p).as_posix() for p in exclude_paths],
+        dropped_non_1x=drops["non_1x"],
+        filter_non_1x=filter_non_1x,
+        dropped_non_1x_works=dropped_non_1x_works,
     )
 
     if summary_path is not None:
