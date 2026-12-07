@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 from pixelarter.data.corpus import DEFAULT_DHASH_THRESHOLD, merge_corpora
+from pixelarter.data.grid_audit import audit_corpus_paths
 from pixelarter.formats.pixelart import load_pixelart, save_pixelart
 from pixelarter.formats.png import export_to_png, import_from_png
 from pixelarter.inference.grid import CELL_METHODS, DEFAULT_CELL_METHOD
@@ -341,6 +342,7 @@ def cmd_corpus_merge(args):
             summary_path=args.summary,
             dhash_threshold=args.dhash_threshold,
             relative_paths=not args.absolute_paths,
+            filter_non_1x=args.filter_non_1x,
         )
         if args.json:
             print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
@@ -349,10 +351,38 @@ def cmd_corpus_merge(args):
                 f"Merged {report.included_works} works into {report.output_manifest} "
                 f"(dataset_sha256={report.dataset_sha256[:16]}..., "
                 f"dropped_excluded={report.dropped_excluded_exact + report.dropped_excluded_near}, "
-                f"dropped_duplicates={report.dropped_duplicate_exact + report.dropped_duplicate_near})"
+                f"dropped_duplicates={report.dropped_duplicate_exact + report.dropped_duplicate_near}, "
+                f"dropped_non_1x={report.dropped_non_1x})"
             )
     except Exception as e:
         print(f"Error merging corpora: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_corpus_audit(args):
+    try:
+        report = audit_corpus_paths(args.paths)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Audited {report['scanned']} works: "
+                f"{report['passed']} native 1x, {report['flagged_count']} flagged"
+            )
+            for item in report["flagged"]:
+                reasons = ", ".join(item["reasons"])
+                print(
+                    f"  [NON-1X] {item['work_id']} ({item['width']}x{item['height']}): "
+                    f"{reasons} | edge_2x2={item['edge_2x2_ratio']:.3f}, "
+                    f"r1=({item['run1_ratio_x']:.3f}, {item['run1_ratio_y']:.3f}), "
+                    f"phase=({item['row_phase_ratio']:.3f}, {item['col_phase_ratio']:.3f})"
+                )
+        if args.strict and report["flagged_count"] > 0:
+            sys.exit(1)
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"Error auditing corpora: {e}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -616,11 +646,37 @@ def main():
         help="Store absolute work paths in the manifest instead of paths relative to the manifest directory",
     )
     corpus_merge.add_argument(
+        "--filter-non-1x",
+        action="store_true",
+        help="Drop works that fail the native-1x grid audit (fractional upscales, 2x blocks, 1x2 scanline doubling)",
+    )
+    corpus_merge.add_argument(
         "--json",
         action="store_true",
         help="Print the merge report as JSON to stdout",
     )
     corpus_merge.set_defaults(func=cmd_corpus_merge)
+
+    corpus_audit = corpus_sub.add_parser(
+        "audit",
+        help="Audit .pixelart files, directories, or manifests for non-1x scaling defects",
+    )
+    corpus_audit.add_argument(
+        "paths",
+        nargs="+",
+        help="One or more .pixelart files, directories, or .jsonl manifests to audit",
+    )
+    corpus_audit.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with status 1 if any non-1x work is detected",
+    )
+    corpus_audit.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the audit report as JSON to stdout",
+    )
+    corpus_audit.set_defaults(func=cmd_corpus_audit)
 
     assessment = subparsers.add_parser("evaluate", help="Score restoration on a fixed holdout benchmark")
     assessment.add_argument("input", type=Path, help="Corpus manifest/root, selected directory or .pixelart file")
