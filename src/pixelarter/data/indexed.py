@@ -19,7 +19,7 @@ from pixelarter.formats.png import hex_to_rgb
 from pixelarter.palette.registry import get_builtin_palette
 
 from .corpus import resolve_pixelart_sources
-from .degradations import DegradationPipeline, bilinear_round_trip
+from .degradations import DegradationPipeline, bilinear_round_trip, reflect_coords
 from .single_pixel import choose_replacement_color, sample_replacement_count
 
 SPARSE_REPLACEMENT_PROB = 0.15
@@ -116,6 +116,33 @@ def _context_axis(
         origin = randint(0, length - target_size)
     coords = np.arange(input_size) + origin - (input_size - target_size) // 2
     return coords.clip(0, length - 1), (coords >= 0) & (coords < length)
+
+
+def _reflect_context_axis(
+    length: int,
+    input_size: int,
+    target_size: int,
+    *,
+    anchor: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample target origin matching tiled inference and reflect out-of-bounds context."""
+    if length <= target_size:
+        origin = 0
+    elif anchor is not None:
+        lo = max(0, anchor - target_size + 1)
+        hi = min(length - target_size, anchor)
+        origin = randint(lo, hi) if lo <= hi else randint(0, length - target_size)
+    else:
+        origin = randint(0, length - target_size)
+    coords = np.arange(input_size) + origin - (input_size - target_size) // 2
+    return reflect_coords(coords, length), (coords >= 0) & (coords < length)
+
+
+def mcu_subwindow_bounds(coords: np.ndarray, limit: int) -> tuple[int, int]:
+    """Compute a 16x16-MCU-aligned subwindow covering coords with >=20px blur+MCU halo."""
+    c0 = max(0, ((int(coords.min()) - 20) // 16) * 16)
+    c1 = min(limit, ((int(coords.max()) + 36) // 16) * 16)
+    return c0, max(c0 + 1, c1)
 
 
 @dataclass(slots=True)
@@ -277,8 +304,8 @@ def _apply_patch_replacements(
 ) -> np.ndarray:
     """Apply whole-work replacement coordinates solely to the cropped patch window."""
     context = rgb.copy()
-    y_min, y_max = int(ys[0]), int(ys[-1])
-    x_min, x_max = int(xs[0]), int(xs[-1])
+    y_min, y_max = int(ys.min()), int(ys.max())
+    x_min, x_max = int(xs.min()), int(xs.max())
     for ry, rx, new_rgb in replacements:
         if y_min <= ry <= y_max and x_min <= rx <= x_max:
             y_hits = np.flatnonzero(ys == ry)
@@ -316,7 +343,8 @@ class IndexedPixelartDataset(Dataset):
     def _select_patch_anchor(
         self, work: _DecodedWork
     ) -> tuple[list[_PatchReplacement] | None, int | None, int | None]:
-        if self.pipeline.uses_sparse_replacements() and random() < SPARSE_REPLACEMENT_PROB:
+        sparse_prob = self.pipeline.sparse_replacement_prob()
+        if sparse_prob > 0.0 and random() < sparse_prob:
             replacements = _sample_work_replacements(work)
             if replacements:
                 if random() < SPARSE_REPLACEMENT_ANCHOR_PROB:
@@ -336,6 +364,36 @@ class IndexedPixelartDataset(Dataset):
             )
         return None, None, None
 
+    def _render_reflect_mcu_tensor(
+        self,
+        work: _DecodedWork,
+        rgb: np.ndarray,
+        ys: np.ndarray,
+        xs: np.ndarray,
+        replacements: list[_PatchReplacement] | None,
+    ) -> torch.Tensor:
+        if replacements is not None:
+            all_valid = np.ones((len(ys), len(xs)), dtype=bool)
+            context = _apply_patch_replacements(rgb, ys, xs, all_valid, None, replacements)
+            return _hwc_uint8_to_tensor(context)
+        if not self.pipeline.cfg.enabled:
+            return _hwc_uint8_to_tensor(rgb)
+        height, width = work.indices.shape
+        reduced_size = self.pipeline.sample_rescale_size((width, height))
+        if reduced_size is not None:
+            original = Image.fromarray(work.rgb(work.indices))
+            resampled = self.pipeline.degrade_rescaled_work(
+                bilinear_round_trip(original, reduced_size)
+            )
+            context = np.asarray(resampled)[np.ix_(ys, xs)].copy()
+            return _hwc_uint8_to_tensor(context)
+        cy0, cy1 = mcu_subwindow_bounds(ys, height)
+        cx0, cx1 = mcu_subwindow_bounds(xs, width)
+        sub_rgb = work.rgb(work.indices[cy0:cy1, cx0:cx1].copy())
+        degraded_sub = np.asarray(self.pipeline.apply_local(Image.fromarray(sub_rgb)))
+        context = degraded_sub[np.ix_(ys - cy0, xs - cx0)].copy()
+        return _hwc_uint8_to_tensor(context)
+
     def _render_input_tensor(
         self,
         work: _DecodedWork,
@@ -345,6 +403,8 @@ class IndexedPixelartDataset(Dataset):
         valid: np.ndarray,
         replacements: list[_PatchReplacement] | None,
     ) -> torch.Tensor:
+        if self.pipeline.uses_reflect_mcu_context():
+            return self._render_reflect_mcu_tensor(work, rgb, ys, xs, replacements)
         transparent = work.transparent_index
         if replacements is not None:
             context = _apply_patch_replacements(rgb, ys, xs, valid, transparent, replacements)
@@ -371,12 +431,13 @@ class IndexedPixelartDataset(Dataset):
         transparent = work.transparent_index
 
         replacements, anchor_y, anchor_x = self._select_patch_anchor(work)
-
-        ys, y_valid = _context_axis(height, self.input_size, self.target_size, anchor=anchor_y)
-        xs, x_valid = _context_axis(width, self.input_size, self.target_size, anchor=anchor_x)
+        use_reflect = self.pipeline.uses_reflect_mcu_context()
+        axis_fn = _reflect_context_axis if use_reflect else _context_axis
+        ys, y_valid = axis_fn(height, self.input_size, self.target_size, anchor=anchor_y)
+        xs, x_valid = axis_fn(width, self.input_size, self.target_size, anchor=anchor_x)
         indices = work.indices[np.ix_(ys, xs)].copy()
         valid = y_valid[:, None] & x_valid
-        if transparent is not None:
+        if transparent is not None and not use_reflect:
             indices[~valid] = transparent
         rgb = work.rgb(indices)
         input_rgb = self._render_input_tensor(work, rgb, ys, xs, valid, replacements)
