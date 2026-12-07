@@ -243,15 +243,26 @@ def _build_criterion(config: Config, device: torch.device) -> tuple[nn.Module, S
 
 def _backward_and_step(
     loss: torch.Tensor,
+    model: nn.Module,
     optimizer: torch.optim.Optimizer,
     scaler: torch.amp.GradScaler | None,
+    *,
+    max_grad_norm: float | None = 1.0,
 ) -> None:
     if scaler is not None and scaler.is_enabled():
         scaler.scale(loss).backward()
+        if max_grad_norm is not None:
+            scaler.unscale_(optimizer)
+            nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
         scaler.step(optimizer)
         scaler.update()
         return
     loss.backward()
+    if max_grad_norm is not None:
+        grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        if not torch.isfinite(grad_norm):
+            optimizer.zero_grad(set_to_none=True)
+            return
     optimizer.step()
 
 
@@ -268,6 +279,7 @@ def _run_epoch(
     amp_dtype: torch.dtype | None = None,
     scaler: torch.amp.GradScaler | None = None,
     non_blocking: bool = False,
+    max_grad_norm: float | None = 1.0,
 ) -> tuple[float, dict[str, float] | None]:
     model.train()
     total_loss = 0.0
@@ -293,7 +305,7 @@ def _run_epoch(
                 comp_sums[k] = comp_sums.get(k, 0.0) + v
         else:
             loss = criterion(cropped, targets)
-        _backward_and_step(loss, optimizer, scaler)
+        _backward_and_step(loss, model, optimizer, scaler, max_grad_norm=max_grad_norm)
 
         total_loss += loss.item()
         if (i + 1) % log_every_n_steps == 0:
@@ -472,6 +484,7 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
         torch.cuda.reset_peak_memory_stats(device)
     gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else None
     non_blocking = device.type == "cuda" and pin_memory
+    max_grad_norm = getattr(config.training, "max_grad_norm", 1.0)
     session_seconds = 0.0
 
     print(f"Starting training on {device} (amp={amp_dtype or 'float32'})...")
@@ -496,6 +509,7 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
             amp_dtype=amp_dtype,
             scaler=scaler,
             non_blocking=non_blocking,
+            max_grad_norm=max_grad_norm,
         )
         _synchronize_if_cuda(device)
         epoch_sec = max(0.0, time.perf_counter() - epoch_t0)

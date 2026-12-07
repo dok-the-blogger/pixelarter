@@ -9,8 +9,8 @@ class ContextResidualBlock(nn.Module):
 
     Combines 1px-sharp (3x3), 8x8-DCT-block (7x7), and cross-MCU (dilated 5x5, 13x13 span)
     depthwise context with translation-equivariant 17x17 local channel calibration and a
-    multiplicative SiLU spatial gate to suppress JPEG ringing/chroma bleed while preserving
-    exact discrete palette levels on flat and 1px-detailed regions.
+    bounded multiplicative sigmoid (GLU) spatial gate to suppress JPEG ringing/chroma bleed
+    without quadratic depth blow-up while preserving exact discrete palette levels.
     """
 
     def __init__(self, channels: int, layer_scale_init: float = 0.2):
@@ -41,7 +41,7 @@ class ContextResidualBlock(nn.Module):
         h = x + self.gamma_ctx * self.pw_ctx(ms * ca)
 
         val, gate = self.conv_gate(h).chunk(2, dim=1)
-        y = self.pw_ffn(val * F.silu(gate))
+        y = self.pw_ffn(val * torch.sigmoid(gate))
         return h + self.gamma_ffn * y
 
 

@@ -27,6 +27,7 @@ training:
   lr_decay_end_epoch: 100
   device: "cuda"
   amp: "auto"
+  max_grad_norm: 1.0
   save_dir: "runs/context_residual_128x16_stage4"
   log_every_n_steps: 50
   loss: "structural_v2"

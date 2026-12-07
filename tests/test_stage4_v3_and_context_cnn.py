@@ -30,7 +30,12 @@ from pixelarter.inference.checkpoint import load_model
 from pixelarter.inference.pipeline import restore_tiled
 from pixelarter.models import ContextResidualCNN, ResidualCNN, build_model, canonical_model_name
 from pixelarter.models.pixelart import PixelArtImage
-from pixelarter.training.loop import LATEST_CHECKPOINT, TRAINING_METRICS_FILE, train_loop
+from pixelarter.training.loop import (
+    LATEST_CHECKPOINT,
+    TRAINING_METRICS_FILE,
+    _backward_and_step,
+    train_loop,
+)
 from pixelarter.training.structural_loss import HybridStructuralPixelartLoss
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -111,6 +116,58 @@ def test_context_residual_cnn_outer_window_erf_dramatically_exceeds_plain_residu
     ratio_ctx = g_ctx[0, :, 0:16, :].mean().item() / g_ctx[0, :, 24:40, :].mean().item()
 
     assert ratio_ctx > ratio_res * 50.0
+
+
+def test_context_residual_cnn_bounded_glu_gate_stays_finite_under_amplified_weights() -> None:
+    """Regression test: 16 unnormalized blocks must stay finite when block weights grow >2x."""
+    torch.manual_seed(42)
+    net = ContextResidualCNN(base_channels=64, num_blocks=16)
+    with torch.no_grad():
+        for param in net.blocks.parameters():
+            if param.ndim >= 2:
+                param.mul_(2.25)
+        nn.init.normal_(net.head.weight, std=0.05)
+
+    x = torch.rand(2, 3, 64, 64)
+    target = x[:, :, 24:40, 24:40].clone()
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out = net(x)
+    assert torch.isfinite(out).all()
+    loss_fn = HybridStructuralPixelartLoss()
+    loss, _ = loss_fn.forward_with_components(out[:, :, 24:40, 24:40], target)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in net.parameters())
+
+
+def test_training_max_grad_norm_clips_outlier_and_skips_nonfinite_step() -> None:
+    assert TrainingConfig().max_grad_norm == 1.0
+    assert TrainingConfig(max_grad_norm=None).max_grad_norm is None
+    for invalid in (0, -0.5, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_grad_norm"):
+            TrainingConfig(max_grad_norm=invalid)  # type: ignore[arg-type]
+
+    # Positive (ALLOW) path: large finite gradient is clipped cleanly to max_grad_norm and steps.
+    layer = nn.Linear(4, 2, bias=False)
+    nn.init.constant_(layer.weight, 1.0)
+    optimizer = torch.optim.Adam(layer.parameters(), lr=1e-2)
+    x = torch.full((2, 4), 100.0)
+    optimizer.zero_grad(set_to_none=True)
+    loss = (layer(x) ** 2).sum()
+    _backward_and_step(loss, layer, optimizer, scaler=None, max_grad_norm=0.5)
+    assert layer.weight.grad is not None
+    clipped_norm = torch.linalg.vector_norm(layer.weight.grad).item()
+    assert clipped_norm == pytest.approx(0.5, rel=1e-4)
+    assert torch.isfinite(layer.weight).all()
+    assert not torch.allclose(layer.weight, torch.ones_like(layer.weight))
+
+    # Protective (DENY) path: non-finite gradient step is skipped without poisoning weights/Adam.
+    saved_weight = layer.weight.detach().clone()
+    optimizer.zero_grad(set_to_none=True)
+    bad_loss = (layer(torch.full((2, 4), float("inf"))) ** 2).sum()
+    _backward_and_step(bad_loss, layer, optimizer, scaler=None, max_grad_norm=0.5)
+    torch.testing.assert_close(layer.weight, saved_weight, atol=0.0, rtol=0.0)
+    assert layer.weight.grad is None
 
 
 @pytest.mark.parametrize(
@@ -260,6 +317,7 @@ def test_stage4_config_train_resume_restore_and_eval_loader_roundtrip(tmp_path: 
     assert cfg.model.name == "context_residual_cnn"
     assert cfg.degradation.profile == "near_pixelart_v3"
     assert cfg.training.loss == "structural_v2"
+    assert cfg.training.max_grad_norm == 1.0
 
     work_dir = tmp_path / "corpus"
     work_dir.mkdir()

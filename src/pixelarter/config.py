@@ -82,6 +82,7 @@ class TrainingConfig:
     lr_decay_start_epoch: int = 0
     lr_decay_end_epoch: int = 100
     amp: Literal["auto", "bf16", "fp16", "off"] = "auto"
+    max_grad_norm: float | None = 1.0
 
     def __post_init__(self):
         if self.lr_schedule not in ("constant", "cosine"):
@@ -96,6 +97,16 @@ class TrainingConfig:
             )
         if self.amp not in ("auto", "bf16", "fp16", "off"):
             raise ValueError(f"Unknown training.amp mode: {self.amp!r}")
+        if self.max_grad_norm is not None and (
+            isinstance(self.max_grad_norm, bool)
+            or not isinstance(self.max_grad_norm, (int, float))
+            or not math.isfinite(self.max_grad_norm)
+            or self.max_grad_norm <= 0
+        ):
+            raise ValueError(
+                "training.max_grad_norm must be a finite positive number or None, "
+                f"got {self.max_grad_norm!r}"
+            )
 
 
 @dataclass
