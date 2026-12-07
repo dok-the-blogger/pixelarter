@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from math import gcd
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +23,7 @@ from pixelarter.palette.registry import get_builtin_palette
 MIN_AUDIT_DIM = 16
 MIN_NON_INTEGER_DIM = 32
 MIN_SCANLINE_DIM = 64
-MIN_MULTICOLOR_PALETTE = 4
+MIN_STATISTICAL_COLORS = 4
 MAX_TRACKED_RUN = 8
 
 
@@ -95,6 +96,23 @@ def _edge_2x2_ratio(indices: np.ndarray) -> float:
     return float((diff_any & in_2x2).sum()) / edge_pixels
 
 
+def _exact_grid_scale(indices: np.ndarray) -> int:
+    """Largest aligned square cell size dividing both dimensions and every color boundary."""
+    scale = gcd(*indices.shape)
+    if scale <= 1:
+        return 1
+    row_edges = np.flatnonzero(np.any(indices[1:] != indices[:-1], axis=1)) + 1
+    col_edges = np.flatnonzero(np.any(indices[:, 1:] != indices[:, :-1], axis=0)) + 1
+    if not (row_edges.size or col_edges.size):
+        return 1  # A solid fill gives no evidence of a scale.
+    return gcd(scale, *row_edges, *col_edges)
+
+
+def _used_color_count(indices: np.ndarray, transparent_index: int | None) -> int:
+    used = np.unique(indices)
+    return used.size if transparent_index is None else int(np.count_nonzero(used != transparent_index))
+
+
 def audit_native_1x_grid(
     indices: np.ndarray,
     palette_size: int,
@@ -109,7 +127,13 @@ def audit_native_1x_grid(
         raise ValueError(f"Expected 2D index array, got shape {arr.shape}")
     height, width = int(arr.shape[0]), int(arr.shape[1])
 
-    if height < MIN_AUDIT_DIM or width < MIN_AUDIT_DIM or palette_size < MIN_MULTICOLOR_PALETTE:
+    large_enough = min(height, width) >= MIN_AUDIT_DIM
+    exact_scale = _exact_grid_scale(arr) if large_enough else 1
+    # Thick strokes in low-color art are weak statistical evidence. An exact grid
+    # can still be established from its boundaries, regardless of the palette.
+    if not large_enough or (
+        exact_scale == 1 and _used_color_count(arr, transparent_index) < MIN_STATISTICAL_COLORS
+    ):
         return GridAuditResult(
             path=path,
             work_id=work_id,
@@ -143,22 +167,23 @@ def audit_native_1x_grid(
 
     reasons: list[str] = []
 
-    if (
+    if exact_scale > 1:
+        reasons.append(f"exact_{exact_scale}x_upscale")
+    elif (
         row_max >= 0.04
         and col_max >= 0.04
         and min(row_diff_even, row_diff_odd) == 0.0
         and min(col_diff_even, col_diff_odd) == 0.0
     ):
+        # Alternating identical rows and columns also reveal cropped or shifted 2x grids.
         reasons.append("exact_2x_upscale")
-
-    if (
+    elif (
         height >= MIN_NON_INTEGER_DIM
         and width >= MIN_NON_INTEGER_DIM
         and edge_2x2 >= 0.90
         and nx >= 15
         and ny >= 15
         and (run1_ratio_x < 0.05 or run1_ratio_y < 0.05)
-        and "exact_2x_upscale" not in reasons
     ):
         reasons.append("non_integer_upscale")
 
