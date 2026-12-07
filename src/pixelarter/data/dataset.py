@@ -6,12 +6,13 @@ import torchvision.transforms.functional as F
 from PIL import Image
 from torch.utils.data import Dataset
 
-from .degradations import DegradationPipeline, bilinear_round_trip
+from .degradations import DegradationPipeline, bilinear_round_trip, reflect_coords
 from .indexed import (
     SPARSE_REPLACEMENT_ANCHOR_PROB,
-    SPARSE_REPLACEMENT_PROB,
     IndexedPixelartDataset,
+    _hwc_uint8_to_tensor,
     collate_indexed_patches,
+    mcu_subwindow_bounds,
     pixelart_files,
 )
 from .single_pixel import choose_replacement_color, sample_replacement_count
@@ -38,6 +39,24 @@ def _sample_raster_replacements(
         new_rgb, _ = choose_replacement_color(orig, palette_colors, "mixed")
         replacements.append((ry, rx, new_rgb))
     return replacements
+
+
+def _raster_reflect_axis(
+    length: int,
+    input_size: int,
+    target_size: int,
+    anchor: int | None,
+) -> np.ndarray:
+    if length <= target_size:
+        origin = 0
+    elif anchor is not None:
+        lo = max(0, anchor - target_size + 1)
+        hi = min(length - target_size, anchor)
+        origin = random.randint(lo, hi) if lo <= hi else random.randint(0, length - target_size)
+    else:
+        origin = random.randint(0, length - target_size)
+    raw = np.arange(input_size) + origin - (input_size - target_size) // 2
+    return reflect_coords(raw, length)
 
 
 class PixelartDataset(Dataset):
@@ -88,7 +107,8 @@ class PixelartDataset(Dataset):
     ) -> tuple[list[tuple[int, int, tuple[int, int, int]]] | None, int, int]:
         top = random.randint(0, h - self.input_size)
         left = random.randint(0, w - self.input_size)
-        if not (self.pipeline.uses_sparse_replacements() and random.random() < SPARSE_REPLACEMENT_PROB):
+        sparse_prob = self.pipeline.sparse_replacement_prob()
+        if not (sparse_prob > 0.0 and random.random() < sparse_prob):
             return None, top, left
 
         base = img if img.size == (w, h) else img.resize((w, h), Image.Resampling.NEAREST)
@@ -109,6 +129,38 @@ class PixelartDataset(Dataset):
                 left = random.randint(l_lo, l_hi)
         return replacements, top, left
 
+    def _get_reflect_mcu_item(self, img: Image.Image) -> tuple:
+        arr = np.asarray(img)
+        h, w, _ = arr.shape
+        sparse_prob = self.pipeline.sparse_replacement_prob()
+        replacements = None
+        anchor_y = anchor_x = None
+        if sparse_prob > 0.0 and random.random() < sparse_prob:
+            replacements = _sample_raster_replacements(arr)
+            if replacements and random.random() < SPARSE_REPLACEMENT_ANCHOR_PROB:
+                anchor_y, anchor_x, _ = random.choice(replacements)
+        ys = _raster_reflect_axis(h, self.input_size, self.target_size, anchor_y)
+        xs = _raster_reflect_axis(w, self.input_size, self.target_size, anchor_x)
+        clean_rgb = arr[np.ix_(ys, xs)].copy()
+        if replacements:
+            deg_work = arr.copy()
+            for ry, rx, new_rgb in replacements:
+                deg_work[ry, rx] = new_rgb
+            input_rgb = deg_work[np.ix_(ys, xs)].copy()
+        else:
+            reduced_size = self.pipeline.sample_rescale_size((w, h))
+            if reduced_size is not None:
+                resampled = self.pipeline.degrade_rescaled_work(bilinear_round_trip(img, reduced_size))
+                input_rgb = np.asarray(resampled)[np.ix_(ys, xs)].copy()
+            else:
+                cy0, cy1 = mcu_subwindow_bounds(ys, h)
+                cx0, cx1 = mcu_subwindow_bounds(xs, w)
+                deg_sub = np.asarray(self.pipeline.apply_local(Image.fromarray(arr[cy0:cy1, cx0:cx1])))
+                input_rgb = deg_sub[np.ix_(ys - cy0, xs - cx0)].copy()
+        start = (self.input_size - self.target_size) // 2
+        center = slice(start, start + self.target_size)
+        return _hwc_uint8_to_tensor(input_rgb), _hwc_uint8_to_tensor(clean_rgb[center, center])
+
     def __getitem__(self, idx):
         if self.indexed_dataset is not None:
             sample = self.indexed_dataset[idx]
@@ -117,6 +169,9 @@ class PixelartDataset(Dataset):
         path = random.choice(self.image_paths)
         with Image.open(path) as source:
             img = source.convert("RGB")
+
+        if self.pipeline.uses_reflect_mcu_context():
+            return self._get_reflect_mcu_item(img)
 
         w, h = max(img.width, self.input_size), max(img.height, self.input_size)
         replacements, top, left = self._sample_sparse_crop(img, w, h)

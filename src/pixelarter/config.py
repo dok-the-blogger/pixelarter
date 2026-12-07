@@ -44,7 +44,12 @@ class ModelConfig:
     num_blocks: int = 6
 
     def __post_init__(self):
-        if self.name not in ("baseline_unet", "baseline_cnn", "residual_cnn"):
+        if self.name not in (
+            "baseline_unet",
+            "baseline_cnn",
+            "residual_cnn",
+            "context_residual_cnn",
+        ):
             raise ValueError(f"Unknown model name: {self.name!r}")
         if self.base_channels < 1:
             raise ValueError(f"base_channels must be >= 1, got {self.base_channels!r}")
@@ -110,6 +115,7 @@ class DegradationConfig:
         "near_pixelart_hard_v1",
         "near_pixelart_rescale_v1",
         "near_pixelart_v2",
+        "near_pixelart_v3",
     ] = "baseline"
 
     def __post_init__(self):
@@ -121,6 +127,7 @@ class DegradationConfig:
             "near_pixelart_hard_v1",
             "near_pixelart_rescale_v1",
             "near_pixelart_v2",
+            "near_pixelart_v3",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 
