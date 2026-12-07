@@ -288,3 +288,12 @@ Run `pixelarter evaluate path/to/corpus/manifest.json --report nearest.json` for
 ## Roadmap
 
 See [docs/roadmap.md](docs/roadmap.md) for the development stages and future plans.
+
+### Калибровка calib43
+
+`pixelarter.calib43` оценивает 43 исходные работы на тех же девяти вариантах
+искажений, что и calib45. Порядок работ и контрольные суммы заданы в
+`src/pixelarter/calib43/benchmark.json`. Исключены два дробно увеличенных
+фона Cave Story, `cavestory-nx__startup` и `cavestory-nx__bg`. В сравнении
+387 входов и 774 проверки двух опорных моделей. Исходный calib45 по-прежнему
+доступен для сравнения на 405 входах.

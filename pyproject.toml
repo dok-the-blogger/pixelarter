@@ -37,6 +37,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "pixelarter.calib45" = ["*.json", "*.html"]
+"pixelarter.calib43" = ["*.json"]
 
 [tool.ruff]
 line-length = 100

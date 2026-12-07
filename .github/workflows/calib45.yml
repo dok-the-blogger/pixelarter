@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     paths: &calib45
+      - 'src/pixelarter/calib43/**'
+      - 'configs/calib43-evaluator-v1.tree'
       - 'src/pixelarter/calib45/**'
       - 'configs/calib45-evaluator-v1.tree'
       - 'tests/test_calib45.py'
@@ -25,11 +27,14 @@ jobs:
         with:
           python-version: '3.11'
       - name: Check release pointer
-        run: test "$(git rev-parse HEAD:src/pixelarter/calib45)" = "$(cat configs/calib45-evaluator-v1.tree)"
+        run: |
+          for benchmark in calib45 calib43; do
+            test "$(git rev-parse HEAD:src/pixelarter/$benchmark)" = "$(cat configs/$benchmark-evaluator-v1.tree)" || exit 1
+          done
       - name: Install the wheel and CPU test dependencies
         run: |
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install --no-deps .
           python -m pip install numpy Pillow PyYAML pytest ruff
-      - run: ruff check src/pixelarter/calib45 tests/test_calib45.py
+      - run: ruff check src/pixelarter/calib43 src/pixelarter/calib45 tests/test_calib45.py
       - run: pytest -q tests/test_calib45.py
