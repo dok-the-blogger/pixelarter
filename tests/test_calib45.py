@@ -193,3 +193,24 @@ def test_load_model_uses_saved_weights_geometry_and_training_time(tmp_path):
     }
     with pytest.raises(ValueError, match="ai_eval_geometry_mismatch"):
         load_model({**spec, "num_blocks": 2}, tmp_path)
+
+
+def test_calib43_selects_original_goldens_in_frozen_order():
+    import hashlib
+    from importlib.resources import files
+
+    from pixelarter.calib43.evaluator import select_works
+
+    raw = files("pixelarter.calib43").joinpath("benchmark.json").read_bytes()
+    subset = json.loads(raw)
+    golden = json.loads(files("pixelarter.calib45").joinpath("calib45-controls.json").read_bytes())
+    excluded = {"cavestory-nx__startup", "cavestory-nx__bg"}
+    assert set(subset["works"]) == set(golden) - excluded
+    assert sum(len(golden[key]) * 2 for key in subset["works"]) == 774
+    assert (
+        hashlib.sha256(raw).hexdigest()
+        == "6c4a9e3888df2ae7fe9517d92eccd05bc4542630d99f1d1760060532ba43d742"
+    )
+    original = [({"id": key, "visible": 1},) for key in sorted(golden, reverse=True)]
+    selected = select_works(original, {**subset, "visible_pixels_per_case": 43})
+    assert [work[0]["id"] for work in selected] == subset["works"]
