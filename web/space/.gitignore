@@ -1,0 +1,5 @@
+/model.onnx
+/model.onnx.data
+/model.safetensors
+/config.json
+/.cache/
