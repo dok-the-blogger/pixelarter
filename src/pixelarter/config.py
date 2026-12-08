@@ -49,6 +49,7 @@ class ModelConfig:
             "baseline_cnn",
             "residual_cnn",
             "context_residual_cnn",
+            "gated_residual_cnn",
         ):
             raise ValueError(f"Unknown model name: {self.name!r}")
         if self.base_channels < 1:
@@ -127,6 +128,7 @@ class DegradationConfig:
         "near_pixelart_rescale_v1",
         "near_pixelart_v2",
         "near_pixelart_v3",
+        "near_pixelart_v4",
     ] = "baseline"
 
     def __post_init__(self):
@@ -139,6 +141,7 @@ class DegradationConfig:
             "near_pixelart_rescale_v1",
             "near_pixelart_v2",
             "near_pixelart_v3",
+            "near_pixelart_v4",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 

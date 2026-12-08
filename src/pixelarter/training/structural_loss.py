@@ -223,18 +223,18 @@ class StructuralPixelartLoss(nn.Module):
 
 
 class HybridStructuralPixelartLoss(StructuralPixelartLoss):
-    """Hybrid MSE + mild structural regularizer (`structural_v2`).
+    """Hybrid MSE + structural regularizer (`structural_v2`).
 
     Uses salience-weighted RGB MSE as the primary color core so palette projection stays
-    Bayes-optimal under heavy JPEG/blur uncertainty, while adding a gentle structural
-    regularizer (0.06 * L_pair + 0.02 * L_pal) that preserves L(T, T) == 0 and sharpens
-    1px details and clean flat regions.
+    Bayes-optimal under heavy JPEG/blur uncertainty, while adding a structural neighbor-pair
+    and palette regularizer (0.09 * L_pair + 0.02 * L_pal) that suppresses unstructured
+    single-cell Medoid chatter on flat fills and preserves L(T, T) == 0 on 1px details.
     """
 
     def __init__(
         self,
         *,
-        pair_weight: float = 0.06,
+        pair_weight: float = 0.09,
         palette_weight: float = 0.02,
         detail_salience_boost: float = 1.5,
         eps: float = 1e-3,
