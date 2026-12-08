@@ -25,4 +25,6 @@ The exporter now groups adjacent Concat inputs in fours before running its PyTor
 
 Select **Auto (verify GPU)** and run **Test backends** to inspect the WebGPU adapter, its per-stage buffer limit, and the raw RGB differences for probes A, B and A. Auto uses WebGPU after the two backends agree and the repeated input is stable. It selects WASM when WebGPU initialization or comparison fails.
 
+**WebGPU (verified only)** runs the same checks. If they fail, the backend report explains why and restoration stops before producing a neural image.
+
 The browser palette clustering is experimental and does not promise exact parity with scikit-learn.

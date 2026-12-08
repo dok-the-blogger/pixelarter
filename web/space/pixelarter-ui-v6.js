@@ -393,8 +393,10 @@ async function verifyBackends(force=false){
 }
 async function loadSession(){
  const choice=$("backend").value;
- const selected=choice==="auto"?await verifyBackends():choice;
- if(selected==="webgpu"&&!navigator.gpu)throw Error("WebGPU is unavailable; choose WASM CPU");
+ const selected=choice==="wasm"?"wasm":await verifyBackends();
+ if(choice==="webgpu"&&selected!=="webgpu"){
+  throw Error("WebGPU verification failed. See Backend verification, or choose Auto to restore on CPU.");
+ }
  session=await getBackend(selected);provider=selected==="webgpu"?"WebGPU · "+gpuAdapterName():"WASM CPU";
  return session;
 }
