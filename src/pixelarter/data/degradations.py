@@ -9,12 +9,89 @@ from PIL import Image, ImageFilter
 _SPARSE_REPLACEMENT_PROBS = {
     "near_pixelart_v2": 0.15,
     "near_pixelart_v3": 0.08,
+    "near_pixelart_v4": 0.08,
 }
 _RESCALE_PROBS = {
     "near_pixelart_rescale_v1": 0.30,
     "near_pixelart_v2": 0.30,
     "near_pixelart_v3": 0.24,
+    "near_pixelart_v4": 0.25,
 }
+_QUASI_GRID_SPECS: tuple[tuple[int, int], ...] = (
+    (2, 2),
+    (3, 3),
+    (4, 4),
+    (5, 5),
+    (8, 4),
+)
+_CELL_ORDERS: dict[int, np.ndarray] = {}
+
+
+def _center_first_order(side: int) -> np.ndarray:
+    order = _CELL_ORDERS.get(side)
+    if order is None:
+        y, x = np.indices((side, side))
+        distance = (2 * y - side + 1) ** 2 + (2 * x - side + 1) ** 2
+        order = np.argsort(distance.ravel(), kind="stable")
+        _CELL_ORDERS[side] = order
+    return order
+
+
+def fast_grid_downsample(
+    img: Image.Image,
+    cell_size: int,
+    *,
+    method: str = "medoid",
+    sample_side: int | None = None,
+) -> Image.Image:
+    """Vectorized block Medoid/Mean grid downsampler matching inference.grid.sample_grid."""
+    if cell_size < 1:
+        raise ValueError(f"cell_size must be >= 1, got {cell_size}")
+    side = cell_size if sample_side is None else sample_side
+    if not 1 <= side <= cell_size:
+        raise ValueError(f"sample_side must satisfy 1 <= sample_side <= cell_size ({cell_size})")
+    if method not in ("medoid", "mean"):
+        raise ValueError(f"Unknown grid downsample method: {method!r}")
+
+    arr = np.asarray(img.convert("RGB"))
+    h_hi, w_hi = arr.shape[:2]
+    if h_hi % cell_size != 0 or w_hi % cell_size != 0:
+        raise ValueError(
+            f"Raster shape {(w_hi, h_hi)} must be divisible by cell_size={cell_size}"
+        )
+    if cell_size == 1:
+        return img.convert("RGB")
+
+    h, w = h_hi // cell_size, w_hi // cell_size
+    margin = (cell_size - side) // 2
+    blocks = (
+        arr.reshape(h, cell_size, w, cell_size, 3)[
+            :, margin : margin + side, :, margin : margin + side, :
+        ]
+        .transpose(0, 2, 1, 3, 4)
+        .reshape(h, w, side * side, 3)
+    )
+    if method == "mean":
+        means = np.floor(blocks.mean(axis=2, dtype=np.float64) + 0.5).astype(np.uint8)
+        return Image.fromarray(means, mode="RGB")
+
+    pts = blocks[:, :, _center_first_order(side), :]
+    out = pts[:, :, 0, :].copy()
+    non_uniform = ~(pts == pts[:, :, :1, :]).all(axis=(2, 3))
+    if np.any(non_uniform):
+        active = pts[non_uniform]
+        chosen = np.empty((len(active), 3), dtype=np.uint8)
+        chunk_size = 1024
+        for start in range(0, len(active), chunk_size):
+            chunk = active[start : start + chunk_size]
+            pts_f = chunk.astype(np.float64)
+            diff = pts_f[:, :, None, :] - pts_f[:, None, :, :]
+            scores = np.sqrt(np.einsum("bijc,bijc->bij", diff, diff)).sum(axis=2)
+            best = scores.min(axis=1, keepdims=True)
+            idx = np.argmax(np.isclose(scores, best, rtol=1e-14, atol=0.0), axis=1)
+            chosen[start : start + len(chunk)] = chunk[np.arange(len(chunk)), idx]
+        out[non_uniform] = chosen
+    return Image.fromarray(out, mode="RGB")
 
 
 def reflect_coords(coords: np.ndarray, length: int) -> np.ndarray:
@@ -59,6 +136,51 @@ def _sample_v3_jpeg_phase() -> tuple[int, int]:
     return 0, 0
 
 
+def _apply_smooth_raster_drift(img: Image.Image, max_amp: float = 6.5) -> Image.Image:
+    """Add low-frequency smooth RGB drift simulating AI flat-fill tone wander before JPEG."""
+    w, h = img.size
+    coarse_w = max(2, w // 16 + 1)
+    coarse_h = max(2, h // 16 + 1)
+    amp = random.uniform(1.5, max_amp)
+    rng = np.array(
+        [random.uniform(-amp, amp) for _ in range(coarse_h * coarse_w * 3)],
+        dtype=np.float32,
+    ).reshape(coarse_h, coarse_w, 3)
+    # Bilinearly upsample shifted positive field via Pillow for fast smooth interpolation.
+    shifted = np.clip(np.rint(rng + 128.0), 0, 255).astype(np.uint8)
+    up = Image.fromarray(shifted, mode="RGB").resize((w, h), Image.Resampling.BILINEAR)
+    drift = np.asarray(up, dtype=np.int16) - 128
+    out = np.clip(np.asarray(img, dtype=np.int16) + drift, 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="RGB")
+
+
+def _quasi_medoid_v4(img: Image.Image) -> Image.Image:
+    """
+    Simulate real quasi-pixel-art pipeline: k× raster upscale -> edge softness / smooth drift
+    + high-res JPEG compression -> Medoid or Mean logical grid downsampling back to 1x.
+    """
+    w, h = img.size
+    cell_size, sample_side = random.choice(_QUASI_GRID_SPECS)
+    # Keep high-res temporary bounded when degrading large MCU subwindows.
+    if max(w, h) * cell_size > 768 and cell_size > 4:
+        cell_size, sample_side = 4, 4
+
+    hi = img.resize((w * cell_size, h * cell_size), Image.Resampling.NEAREST)
+    if random.random() < 0.85:
+        radius = random.uniform(0.28, 0.85) * (0.5 * cell_size)
+        hi = hi.filter(ImageFilter.GaussianBlur(radius=radius))
+    if random.random() < 0.65:
+        hi = _apply_smooth_raster_drift(hi, max_amp=6.5)
+    if random.random() < 0.92:
+        quality = random.randint(55, 90)
+        subsampling = 2 if random.random() < 0.80 else 0
+        phase = (random.randint(0, 15), random.randint(0, 15))
+        hi = _jpeg_with_phase(hi, quality, subsampling=subsampling, phase=phase)
+
+    method = "medoid" if random.random() < 0.75 else "mean"
+    return fast_grid_downsample(hi, cell_size, method=method, sample_side=sample_side)
+
+
 def _rescale(img: Image.Image, scale: float, down_method, up_method) -> Image.Image:
     w, h = img.size
     new_w, new_h = max(1, int(w / scale)), max(1, int(h / scale))
@@ -97,13 +219,15 @@ class DegradationPipeline:
         """Whether this profile oversamples patches containing authorial 1px isolated details."""
         return bool(
             self.cfg.enabled
-            and getattr(self.cfg, "profile", None) in ("near_pixelart_v2", "near_pixelart_v3")
+            and getattr(self.cfg, "profile", None)
+            in ("near_pixelart_v2", "near_pixelart_v3", "near_pixelart_v4")
         )
 
     def uses_reflect_mcu_context(self) -> bool:
         """Whether dataset crops degrade MCU-aligned work subwindows and reflect borders."""
         return bool(
-            self.cfg.enabled and getattr(self.cfg, "profile", None) == "near_pixelart_v3"
+            self.cfg.enabled
+            and getattr(self.cfg, "profile", None) in ("near_pixelart_v3", "near_pixelart_v4")
         )
 
     def sample_rescale_size(self, size: tuple[int, int]) -> tuple[int, int] | None:
@@ -128,13 +252,16 @@ class DegradationPipeline:
         return (shrink(width) if "x" in axes else width, shrink(height) if "y" in axes else height)
 
     def degrade_rescaled_work(self, resampled: Image.Image) -> Image.Image:
-        """Optionally chain post-resize JPEG compression on near_pixelart_v3 whole-work resizes."""
-        if (
-            self.cfg.enabled
-            and getattr(self.cfg, "profile", None) == "near_pixelart_v3"
-            and random.random() < 0.20
-        ):
+        """Optionally chain post-resize JPEG compression on v3/v4 whole-work resizes."""
+        if not self.cfg.enabled:
+            return resampled
+        profile = getattr(self.cfg, "profile", None)
+        if profile == "near_pixelart_v3" and random.random() < 0.20:
             quality = random.randint(65, 88)
+            subsampling = 2 if random.random() < 0.75 else 0
+            return _jpeg(resampled, quality, subsampling=subsampling)
+        if profile == "near_pixelart_v4" and random.random() < 0.10:
+            quality = random.randint(72, 92)
             subsampling = 2 if random.random() < 0.75 else 0
             return _jpeg(resampled, quality, subsampling=subsampling)
         return resampled
@@ -158,6 +285,8 @@ class DegradationPipeline:
             return self._near_pixelart_hard_v1(img)
         if profile == "near_pixelart_v3":
             return self._near_pixelart_v3(img)
+        if profile == "near_pixelart_v4":
+            return self._near_pixelart_v4(img)
         if profile == "clean_weak_mix":
             return self._clean_weak_mix(img)
         if profile == "restoration_v1":
@@ -232,6 +361,35 @@ class DegradationPipeline:
         subsampling = 2 if random.random() < 0.85 else 0
         phase = _sample_v3_jpeg_phase()
         return _jpeg_with_phase(blurred, quality, subsampling=subsampling, phase=phase)
+
+    def _near_pixelart_v4(self, img: Image.Image) -> Image.Image:
+        """
+        Stage 5 balanced 1x + k× quasi-pixel-art Medoid/Mean grid degradation mix.
+
+        18% clean (restoring strict flat-fill identity & f(f(x)) idempotency),
+        18% 1x Gaussian blur (0.38..0.95 px),
+        20% 1x harsh JPEG (quality 50..85, 75% 4:2:0 / 25% 4:4:4, MCU phase),
+        20% 1x compound blur + harsh JPEG (0.35..0.85 px + quality 52..84, MCU phase),
+        and 24% k× raster upscale + edge softness/drift + high-res JPEG -> Medoid/Mean 1x grid.
+        """
+        draw = random.random()
+        if draw < 0.18:
+            return img
+        if draw < 0.36:
+            radius = random.uniform(0.38, 0.95)
+            return img.filter(ImageFilter.GaussianBlur(radius=radius))
+        if draw < 0.56:
+            quality = random.randint(50, 85)
+            subsampling = 2 if random.random() < 0.75 else 0
+            phase = _sample_v3_jpeg_phase()
+            return _jpeg_with_phase(img, quality, subsampling=subsampling, phase=phase)
+        if draw < 0.76:
+            blurred = img.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.35, 0.85)))
+            quality = random.randint(52, 84)
+            subsampling = 2 if random.random() < 0.85 else 0
+            phase = _sample_v3_jpeg_phase()
+            return _jpeg_with_phase(blurred, quality, subsampling=subsampling, phase=phase)
+        return _quasi_medoid_v4(img)
 
     def _restoration_v1(self, img: Image.Image) -> Image.Image:
         """
