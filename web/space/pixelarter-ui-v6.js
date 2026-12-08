@@ -320,10 +320,22 @@ async function loadRuntime(){
  })().catch(e=>{runtimePromise=null;throw e;});
  await runtimePromise;
 }
+async function createBackendSession(kind){
+ const candidate=await ort.InferenceSession.create(modelBytes.slice(0),{executionProviders:[kind]});
+ if(kind==="webgpu"&&!ort.env.webgpu.device){
+  await candidate.release();
+  throw Error("ONNX Runtime did not initialize a WebGPU device");
+ }
+ return candidate;
+}
+function gpuAdapterName(){
+ const info=ort.env.webgpu.adapter?.info;
+ return info?.description||[info?.vendor,info?.architecture].filter(Boolean).join(" ")||"browser adapter";
+}
 async function getBackend(kind){
  await loadRuntime();
  if(!backendSessions.has(kind)){
-  const promise=ort.InferenceSession.create(modelBytes.slice(0),{executionProviders:kind==="webgpu"?["webgpu","wasm"]:["wasm"]});
+  const promise=createBackendSession(kind);
   backendSessions.set(kind,promise);
   try{await promise;}catch(e){backendSessions.delete(kind);throw e;}
  }
@@ -362,6 +374,7 @@ async function verifyBackends(force=false){
  if(!navigator.gpu){log("WebGPU unavailable. Selected WASM CPU.");verifiedBackend="wasm";return verifiedBackend;}
  try{
   const gpu=await getBackend("webgpu");let outputs=[],pass=true;
+  log("WebGPU adapter: "+gpuAdapterName()+" · storage buffers per shader stage: "+ort.env.webgpu.device.limits.maxStorageBuffersPerShaderStage);
   for(let k=0;k<sequence.length;k++){
    const i=sequence[k];status("Checking WebGPU · "+(k+1)+" / 3");
    const result=await runProbe(gpu,probes[i]);outputs.push(result);
@@ -382,7 +395,7 @@ async function loadSession(){
  const choice=$("backend").value;
  const selected=choice==="auto"?await verifyBackends():choice;
  if(selected==="webgpu"&&!navigator.gpu)throw Error("WebGPU is unavailable; choose WASM CPU");
- session=await getBackend(selected);provider=selected==="webgpu"?"WebGPU / WASM":"WASM CPU";
+ session=await getBackend(selected);provider=selected==="webgpu"?"WebGPU · "+gpuAdapterName():"WASM CPU";
  return session;
 }
 $("backend-test").onclick=async()=>{

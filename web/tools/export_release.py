@@ -12,6 +12,7 @@ from safetensors.torch import save_file
 from pixelarter.config import ModelConfig, load_config
 from pixelarter.inference.checkpoint import load_checkpoint
 from pixelarter.models.factory import build_model
+from webgpu_graph import bound_concat_inputs
 
 def main():
     p = argparse.ArgumentParser()
@@ -66,6 +67,7 @@ def main():
         path = tmp / "model.onnx"
         with torch.no_grad():
             torch.onnx.export(wrapper, x, str(path), input_names=["input"], output_names=["output"], opset_version=17, dynamo=False)
+            bound_concat_inputs(path)
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = 4
             s = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
