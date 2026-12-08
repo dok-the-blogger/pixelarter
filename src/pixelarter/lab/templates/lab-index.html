@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pixelarter Lab · Лабораторный стенд</title>
+<style>
+:root{--bg:#121518;--panel:#1a1f24;--border:#313942;--text:#eef1f4;--muted:#98a4b0;--accent:#4ea1ff;--good:#48d18a;--bad:#ff5d6c;--warn:#f5b942}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,sans-serif}
+header{position:sticky;top:0;z-index:20;background:#161a1f;border-bottom:1px solid var(--border);padding:.75rem 1.25rem;display:flex;gap:1rem;flex-wrap:wrap;align-items:center;justify-content:space-between}
+h1{font-size:1.15rem;margin:0;letter-spacing:.01em}
+.tabs{display:flex;gap:.4rem}
+.tab{background:transparent;color:var(--muted);border:1px solid var(--border);border-radius:.45rem;padding:.4rem .8rem;cursor:pointer;font:inherit}
+.tab.active{background:var(--accent);color:#08121f;border-color:var(--accent);font-weight:600}
+.controls{display:flex;gap:.65rem;flex-wrap:wrap;align-items:center}
+select,button{font:inherit;background:#232a31;color:var(--text);border:1px solid var(--border);border-radius:.4rem;padding:.35rem .6rem;cursor:pointer}
+button:hover{border-color:var(--accent)}
+main{max-width:1680px;margin:0 auto;padding:1rem 1.25rem 2.5rem}
+.view{display:none}.view.active{display:block}
+.bar{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;background:var(--panel);border:1px solid var(--border);border-radius:.55rem;padding:.65rem .85rem;margin-bottom:.9rem}
+.pill{display:inline-flex;align-items:center;gap:.35rem;font-size:.82rem;padding:.2rem .55rem;border-radius:999px;background:#232a31;border:1px solid var(--border);color:var(--muted)}
+.pill strong{color:var(--text)}
+.good{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+.trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.8rem;margin-bottom:1rem}
+@media(max-width:1100px){.trio{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:.55rem;padding:.65rem;min-width:0}
+.card-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem;margin-bottom:.45rem;font-size:.86rem}
+.frame{position:relative;overflow:auto;background:#0d1013;border:1px solid #262d35;border-radius:.35rem;min-height:180px;display:flex;align-items:center;justify-content:center}
+canvas{image-rendering:pixelated;display:block;cursor:crosshair}
+.loupe-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:.8rem;margin-bottom:1rem}
+.bookmarks{display:flex;gap:.45rem;flex-wrap:wrap;align-items:center}
+.bm-btn{font-size:.82rem;padding:.25rem .55rem;background:#202935;border-color:#354a66}
+.verdict-bar{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;background:#19212a;border:1px solid #2e4259;border-radius:.55rem;padding:.6rem .85rem;margin-bottom:1rem}
+.v-btn.chosen{background:var(--accent);color:#08121f;border-color:var(--accent);font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:.86rem;background:var(--panel);border:1px solid var(--border);border-radius:.55rem;overflow:hidden;margin-bottom:1rem}
+th,td{padding:.45rem .65rem;border-bottom:1px solid var(--border);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{background:#1f252c;color:var(--muted);font-weight:600}
+tr.clickable{cursor:pointer}tr.clickable:hover{background:#232b34}
+.flip-stage{display:grid;grid-template-columns:1fr 340px;gap:.9rem;align-items:start}
+@media(max-width:1100px){.flip-stage{grid-template-columns:1fr}}
+.legend{display:flex;gap:.75rem;flex-wrap:wrap;font-size:.8rem;color:var(--muted);margin-top:.4rem}
+.dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:.3rem;vertical-align:middle}
+.hint{font-size:.8rem;color:var(--muted)}
+svg.chart{width:100%;height:260px;background:#0f1317;border:1px solid var(--border);border-radius:.45rem}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Pixelarter Lab</h1>
+    <div class="hint" id="meta-line">Загрузка данных стенда…</div>
+  </div>
+  <div class="tabs">
+    <button class="tab active" data-tab="wild">Полевые (Wild)</button>
+    <button class="tab" data-tab="paired">Эталоны (Paired)</button>
+    <button class="tab" data-tab="curves">Кривые обучения</button>
+  </div>
+  <div class="controls">
+    <label>A: <select id="sel-a"></select></label>
+    <label>B: <select id="sel-b"></select></label>
+    <button id="btn-swap" title="Поменять A и B местами">A ↔ B</button>
+    <label><input type="checkbox" id="chk-blind"> Слепой режим</label>
+  </div>
+</header>
+
+<main>
+  <!-- WILD TAB -->
+  <section id="tab-wild" class="view active">
+    <div class="bar">
+      <label>Работа: <select id="wild-work"></select></label>
+      <label>Сетка: <select id="wild-mode"><option value="medoid">medoid</option><option value="mean">mean</option></select></label>
+      <label>Зум фрагмента: <select id="wild-zoom"><option>4</option><option selected>8</option><option>12</option><option>16</option></select></label>
+      <label><input type="checkbox" id="wild-grid" checked> Сетка 1×1</label>
+      <label><input type="checkbox" id="wild-show-input"> Показать вход на сетке</label>
+      <button id="wild-flip-btn">Flip (Пробел): <strong id="wild-flip-label">B</strong></button>
+      <span class="pill" id="wild-coord-pill">Фрагмент: <strong>0, 0</strong></span>
+      <span class="pill" id="wild-diff-pill">Расхождение A≠B: <strong>—</strong></span>
+    </div>
+    <div class="bar bookmarks" id="wild-bookmarks"></div>
+    <div class="verdict-bar">
+      <span>Выбор по фрагменту:</span>
+      <button class="v-btn" data-verdict="A">Лучше A</button>
+      <button class="v-btn" data-verdict="B">Лучше B</button>
+      <button class="v-btn" data-verdict="both">Оба годятся</button>
+      <span class="hint" id="verdict-status"></span>
+      <button id="btn-export-verdicts" style="margin-left:auto">Скачать verdicts.json</button>
+    </div>
+    <div class="trio" id="wild-trio">
+      <div class="card">
+        <div class="card-head"><strong>Исходный JPEG</strong><span class="hint">клик — выбор фрагмента</span></div>
+        <div class="frame"><canvas id="wild-src-canvas"></canvas></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><strong id="wild-head-a">Модель A</strong><span class="hint" id="wild-meta-a"></span></div>
+        <div class="frame"><canvas id="wild-a-canvas"></canvas></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><strong id="wild-head-b">Модель B</strong><span class="hint" id="wild-meta-b"></span></div>
+        <div class="frame"><canvas id="wild-b-canvas"></canvas></div>
+      </div>
+    </div>
+    <div class="loupe-row">
+      <div class="card">
+        <div class="card-head"><strong>Фрагмент · Flip (Пробел / 1-3)</strong><span class="hint" id="wild-loupe-tag"></span></div>
+        <div class="frame"><canvas id="wild-flip-canvas"></canvas></div>
+      </div>
+      <div class="card" id="wild-input-card" style="display:none">
+        <div class="card-head"><strong>Вход модели на сетке</strong><span class="hint">до нейросети</span></div>
+        <div class="frame"><canvas id="wild-in-canvas"></canvas></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><strong>Карта расхождений A ≠ B</strong><span class="hint">подсветка отличий</span></div>
+        <div class="frame"><canvas id="wild-diff-canvas"></canvas></div>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>Модель</th><th>Изм. от входа</th><th>1px было</th><th>1px стало</th><th>+1px появилось</th><th>−1px исчезло</th><th>Идемпотентность f(f(x))</th></tr></thead>
+      <tbody id="wild-metrics-body"></tbody>
+    </table>
+  </section>
+
+  <!-- PAIRED TAB -->
+  <section id="tab-paired" class="view">
+    <div class="bar">
+      <label>Работа: <select id="paired-work"></select></label>
+      <label>Режим: <select id="paired-case"></select></label>
+      <label>Зум: <select id="paired-zoom"><option>2</option><option selected>4</option><option>8</option><option>12</option><option>16</option></select></label>
+      <label><input type="checkbox" id="paired-grid"> Сетка 1×1</label>
+      <label><input type="checkbox" id="paired-overlay" checked> Карта ошибок A/B</label>
+      <button id="paired-flip-btn">Flip (Пробел): <strong id="paired-flip-label">B</strong></button>
+      <span class="pill" id="paired-ab-pill">A→B: <strong>—</strong></span>
+    </div>
+    <div class="flip-stage">
+      <div class="card">
+        <div class="card-head"><strong id="paired-stage-title">Сравнение</strong><span class="hint">клавиши: 1=Вход, 2=A, 3=B, 4=Эталон, Пробел=A↔B</span></div>
+        <div class="frame"><canvas id="paired-canvas"></canvas></div>
+        <div class="legend">
+          <span><i class="dot" style="background:#ff4d6d"></i>A прав, B испортил</span>
+          <span><i class="dot" style="background:#48d18a"></i>A ошибся, B исправил</span>
+          <span><i class="dot" style="background:#f5b942"></i>Обе ошиблись по-разному</span>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><strong>Топ регрессий (A прав → B ошибся)</strong></div>
+        <table>
+          <thead><tr><th>Работа / режим</th><th>−</th><th>+</th></tr></thead>
+          <tbody id="paired-reg-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>Модель</th><th>Роль</th><th>Средняя, %</th><th>1px recall, %</th><th>Ложные 1px</th><th>Испортила NP</th><th>Исправила NP</th></tr></thead>
+      <tbody id="paired-lb-body"></tbody>
+    </table>
+  </section>
+
+  <!-- CURVES TAB -->
+  <section id="tab-curves" class="view">
+    <div class="bar">
+      <label>Метрика: <select id="curve-metric"><option value="loss">loss</option><option value="mse">mse</option><option value="pixel">pixel</option><option value="pair">pair</option><option value="pal">pal</option><option value="lr">lr</option></select></label>
+      <span class="hint">Кривые загружаются из training_metrics.json зарегистрированных моделей</span>
+    </div>
+    <div class="card">
+      <svg id="curves-svg" class="chart" viewBox="0 0 900 260"></svg>
+      <div class="legend" id="curves-legend"></div>
+    </div>
+  </section>
+</main>
+
+<script src="lab-data.js"></script>
+<script>
+const LAB = window.__PIXELARTER_LAB_DATA__ || {models:[], wild:[], paired:null, training_curves:{}};
+const VERDICT_KEY = "pixelarter_lab_verdicts_v1";
+const state = {
+  tab: "wild",
+  a: LAB.default_a || (LAB.models[0] && LAB.models[0].alias) || "",
+  b: LAB.default_b || (LAB.models[1] && LAB.models[1].alias) || "",
+  blind: false,
+  wildIdx: 0,
+  wildMode: "medoid",
+  wildZoom: 8,
+  wildGrid: true,
+  wildShowInput: false,
+  wildFlip: "B",
+  wildX: 0,
+  wildY: 0,
+  wildSize: 32,
+  pairedIdx: 0,
+  pairedCase: "",
+  pairedZoom: 4,
+  pairedGrid: false,
+  pairedOverlay: true,
+  pairedFlip: "B",
+  verdicts: JSON.parse(localStorage.getItem(VERDICT_KEY) || "{}"),
+};
+
+const imgCache = new Map();
+function loadImg(src) {
+  if (!src) return Promise.resolve(null);
+  if (imgCache.has(src)) return imgCache.get(src);
+  const p = new Promise((res) => {
+    const im = new Image();
+    im.onload = () => res(im);
+    im.onerror = () => res(null);
+    im.src = src;
+  });
+  imgCache.set(src, p);
+  return p;
+}
+
+function displayName(alias, slot) {
+  if (state.blind) return slot === "A" ? "Модель A (скрыта)" : "Модель B (скрыта)";
+  return alias || "—";
+}
+
+function initSelectors() {
+  const selA = document.getElementById("sel-a");
+  const selB = document.getElementById("sel-b");
+  selA.innerHTML = ""; selB.innerHTML = "";
+  for (const m of LAB.models) {
+    const label = `${m.alias} (${m.role})`;
+    selA.add(new Option(label, m.alias));
+    selB.add(new Option(label, m.alias));
+  }
+  selA.value = state.a; selB.value = state.b;
+  document.getElementById("meta-line").textContent =
+    `Собрано: ${LAB.generated_at || "—"} · Моделей: ${LAB.models.length} · Прогонов модели: ${(LAB.cache_stats||{}).model_forward_calls ?? "—"}`;
+
+  const wSel = document.getElementById("wild-work");
+  wSel.innerHTML = "";
+  LAB.wild.forEach((w, i) => wSel.add(new Option(`${w.id}. ${w.title} (${w.grid_width}×${w.grid_height})`, i)));
+  if (LAB.wild.length) {
+    const bms = LAB.wild[0].bookmarks || [];
+    if (bms.length) { state.wildX = bms[0].x; state.wildY = bms[0].y; state.wildSize = bms[0].size || 32; }
+  }
+
+  if (LAB.paired && LAB.paired.works && LAB.paired.works.length) {
+    const pSel = document.getElementById("paired-work");
+    pSel.innerHTML = "";
+    LAB.paired.works.forEach((w, i) => pSel.add(new Option(`${w.title} · ${w.id}`, i)));
+    const cSel = document.getElementById("paired-case");
+    cSel.innerHTML = "";
+    const keys = Object.keys(LAB.paired.works[0].cases || {});
+    keys.forEach((k) => cSel.add(new Option(k, k)));
+    state.pairedCase = keys.includes("xy") ? "xy" : (keys[0] || "");
+    cSel.value = state.pairedCase;
+  }
+}
+
+function drawGridLines(ctx, w, h, zoom) {
+  if (zoom < 4) return;
+  ctx.strokeStyle = "rgba(255,255,255,0.14)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= w; x++) { ctx.moveTo(x * zoom + 0.5, 0); ctx.lineTo(x * zoom + 0.5, h * zoom); }
+  for (let y = 0; y <= h; y++) { ctx.moveTo(0, y * zoom + 0.5); ctx.lineTo(w * zoom, y * zoom + 0.5); }
+  ctx.stroke();
+}
+
+function drawBox(ctx, x, y, size, scaleX, scaleY) {
+  ctx.strokeStyle = "#4ea1ff";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x * scaleX, y * scaleY, size * scaleX, size * scaleY);
+}
+
+async function renderWild() {
+  const work = LAB.wild[state.wildIdx];
+  if (!work) return;
+  const mode = work.modes[state.wildMode] || Object.values(work.modes)[0];
+  const mA = mode.models[state.a], mB = mode.models[state.b];
+  document.getElementById("wild-head-a").textContent = displayName(state.a, "A");
+  document.getElementById("wild-head-b").textContent = displayName(state.b, "B");
+  document.getElementById("wild-coord-pill").innerHTML = `Фрагмент: <strong>${state.wildX}, ${state.wildY} (${state.wildSize}×${state.wildSize})</strong>`;
+  document.getElementById("wild-input-card").style.display = state.wildShowInput ? "block" : "none";
+
+  const bmWrap = document.getElementById("wild-bookmarks");
+  bmWrap.innerHTML = '<span class="hint">Закладки:</span>';
+  (work.bookmarks || []).forEach((bm) => {
+    const btn = document.createElement("button");
+    btn.className = "bm-btn";
+    btn.textContent = `${bm.label} (${bm.x}, ${bm.y})`;
+    btn.onclick = () => { state.wildX = bm.x; state.wildY = bm.y; state.wildSize = bm.size || 32; renderWild(); };
+    bmWrap.append(btn);
+  });
+
+  const [srcIm, imA, imB, imIn] = await Promise.all([
+    loadImg(work.source_image),
+    loadImg(mA && mA.image),
+    loadImg(mB && mB.image),
+    loadImg(mode.input_grid),
+  ]);
+
+  const previewW = Math.min(480, work.grid_width * 2);
+  const scaleGrid = previewW / work.grid_width;
+  const previewH = Math.round(work.grid_height * scaleGrid);
+
+  function paintFull(canvasId, im, isSource) {
+    const c = document.getElementById(canvasId);
+    c.width = previewW; c.height = previewH;
+    const ctx = c.getContext("2d");
+    ctx.imageSmoothingEnabled = isSource;
+    if (im) ctx.drawImage(im, 0, 0, previewW, previewH);
+    drawBox(ctx, state.wildX, state.wildY, state.wildSize, scaleGrid, scaleGrid);
+    c.onclick = (ev) => {
+      const r = c.getBoundingClientRect();
+      const gx = Math.floor(((ev.clientX - r.left) / r.width) * work.grid_width - state.wildSize / 2);
+      const gy = Math.floor(((ev.clientY - r.top) / r.height) * work.grid_height - state.wildSize / 2);
+      state.wildX = Math.max(0, Math.min(work.grid_width - state.wildSize, gx));
+      state.wildY = Math.max(0, Math.min(work.grid_height - state.wildSize, gy));
+      renderWild();
+    };
+  }
+  paintFull("wild-src-canvas", srcIm, true);
+  paintFull("wild-a-canvas", imA, false);
+  paintFull("wild-b-canvas", imB, false);
+
+  const z = state.wildZoom, sz = state.wildSize;
+  const flipCanvas = document.getElementById("wild-flip-canvas");
+  flipCanvas.width = sz * z; flipCanvas.height = sz * z;
+  const fctx = flipCanvas.getContext("2d");
+  fctx.imageSmoothingEnabled = false;
+  const flipImg = state.wildFlip === "A" ? imA : (state.wildFlip === "IN" ? imIn : imB);
+  if (flipImg) fctx.drawImage(flipImg, state.wildX, state.wildY, sz, sz, 0, 0, sz * z, sz * z);
+  if (state.wildGrid) drawGridLines(fctx, sz, sz, z);
+  const flipText = state.wildFlip === "A" ? displayName(state.a, "A") : (state.wildFlip === "IN" ? "Вход" : displayName(state.b, "B"));
+  document.getElementById("wild-flip-label").textContent = flipText;
+  document.getElementById("wild-loupe-tag").textContent = flipText;
+
+  if (state.wildShowInput && imIn) {
+    const ic = document.getElementById("wild-in-canvas");
+    ic.width = sz * z; ic.height = sz * z;
+    const ictx = ic.getContext("2d");
+    ictx.imageSmoothingEnabled = false;
+    ictx.drawImage(imIn, state.wildX, state.wildY, sz, sz, 0, 0, sz * z, sz * z);
+    if (state.wildGrid) drawGridLines(ictx, sz, sz, z);
+  }
+
+  // Diff map A vs B inside crop
+  const dc = document.getElementById("wild-diff-canvas");
+  dc.width = sz * z; dc.height = sz * z;
+  const dctx = dc.getContext("2d");
+  dctx.imageSmoothingEnabled = false;
+  if (imA && imB) {
+    const tmpA = document.createElement("canvas"); tmpA.width = sz; tmpA.height = sz;
+    const tmpB = document.createElement("canvas"); tmpB.width = sz; tmpB.height = sz;
+    tmpA.getContext("2d").drawImage(imA, state.wildX, state.wildY, sz, sz, 0, 0, sz, sz);
+    tmpB.getContext("2d").drawImage(imB, state.wildX, state.wildY, sz, sz, 0, 0, sz, sz);
+    const dA = tmpA.getContext("2d").getImageData(0, 0, sz, sz).data;
+    const dB = tmpB.getContext("2d").getImageData(0, 0, sz, sz).data;
+    let diffCount = 0;
+    dctx.drawImage(imB, state.wildX, state.wildY, sz, sz, 0, 0, sz * z, sz * z);
+    dctx.fillStyle = "rgba(0,0,0,0.55)"; dctx.fillRect(0, 0, sz * z, sz * z);
+    dctx.fillStyle = "rgba(255,93,108,0.85)";
+    for (let y = 0; y < sz; y++) {
+      for (let x = 0; x < sz; x++) {
+        const o = (y * sz + x) * 4;
+        if (dA[o] !== dB[o] || dA[o+1] !== dB[o+1] || dA[o+2] !== dB[o+2]) {
+          diffCount++;
+          dctx.fillRect(x * z, y * z, z, z);
+        }
+      }
+    }
+    document.getElementById("wild-diff-pill").innerHTML = `Расхождение в кропе: <strong>${diffCount} / ${sz*sz}</strong>`;
+  }
+  if (state.wildGrid) drawGridLines(dctx, sz, sz, z);
+
+  // Metrics table
+  const tbody = document.getElementById("wild-metrics-body");
+  tbody.innerHTML = "";
+  for (const [alias, info] of Object.entries(mode.models)) {
+    const m = info.metrics || {};
+    const tr = document.createElement("tr");
+    const name = state.blind ? (alias === state.a ? "Модель A" : alias === state.b ? "Модель B" : "Модель") : alias;
+    const idem = m.idempotency_changed_pct == null ? "—" : `${m.idempotency_changed_cells} (${m.idempotency_changed_pct.toFixed(2)}%)`;
+    tr.innerHTML = `<td>${name}</td><td>${m.changed_from_input_cells ?? "—"} (${(m.changed_from_input_pct ?? 0).toFixed(2)}%)</td>`
+      + `<td>${m.input_1px_count ?? "—"}</td><td>${m.output_1px_count ?? "—"}</td>`
+      + `<td class="warn">+${m.appeared_1px_count ?? 0}</td><td class="bad">−${m.disappeared_1px_count ?? 0}</td><td>${idem}</td>`;
+    tbody.append(tr);
+  }
+  updateVerdictUI();
+}
+
+function currentVerdictKey() {
+  const work = LAB.wild[state.wildIdx];
+  return work ? `${work.id}:${state.wildMode}:${state.wildX},${state.wildY}:${state.a}_vs_${state.b}` : "";
+}
+
+function updateVerdictUI() {
+  const key = currentVerdictKey();
+  const entry = state.verdicts[key];
+  document.querySelectorAll(".v-btn").forEach((b) => {
+    b.classList.toggle("chosen", Boolean(entry && entry.choice === b.dataset.verdict));
+  });
+  document.getElementById("verdict-status").textContent = entry
+    ? `Сохранено: ${entry.choice} (${Object.keys(state.verdicts).length} вердиктов)`
+    : `Всего сохранено вердиктов: ${Object.keys(state.verdicts).length}`;
+}
+
+async function renderPaired() {
+  const P = LAB.paired;
+  if (!P || !P.works || !P.works.length) return;
+  const work = P.works[state.pairedIdx];
+  const c = work.cases[state.pairedCase] || Object.values(work.cases)[0];
+  const mA = c.models[state.a], mB = c.models[state.b];
+  const [imT, imIn, imA, imB] = await Promise.all([
+    loadImg(work.truth), loadImg(c.input), loadImg(mA && mA.image), loadImg(mB && mB.image),
+  ]);
+  const z = state.pairedZoom;
+  const canvas = document.getElementById("paired-canvas");
+  canvas.width = work.width * z; canvas.height = work.height * z;
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingEnabled = false;
+  const map = {IN: imIn, A: imA, B: imB, T: imT};
+  const activeImg = map[state.pairedFlip] || imB || imA || imT;
+  if (activeImg) ctx.drawImage(activeImg, 0, 0, canvas.width, canvas.height);
+
+  if (state.pairedOverlay && imT && imA && imB) {
+    const read = (im) => {
+      const t = document.createElement("canvas"); t.width = work.width; t.height = work.height;
+      t.getContext("2d").drawImage(im, 0, 0);
+      return t.getContext("2d").getImageData(0, 0, work.width, work.height).data;
+    };
+    const dT = read(imT), dA = read(imA), dB = read(imB);
+    let broken = 0, fixed = 0, bothDiff = 0;
+    for (let y = 0; y < work.height; y++) {
+      for (let x = 0; x < work.width; x++) {
+        const o = (y * work.width + x) * 4;
+        if (dT[o+3] === 0) continue;
+        const okA = dA[o] === dT[o] && dA[o+1] === dT[o+1] && dA[o+2] === dT[o+2];
+        const okB = dB[o] === dT[o] && dB[o+1] === dT[o+1] && dB[o+2] === dT[o+2];
+        if (okA && !okB) { broken++; ctx.fillStyle = "rgba(255,77,109,0.65)"; ctx.fillRect(x*z, y*z, z, z); }
+        else if (!okA && okB) { fixed++; ctx.fillStyle = "rgba(72,209,138,0.65)"; ctx.fillRect(x*z, y*z, z, z); }
+        else if (!okA && !okB && (dA[o] !== dB[o] || dA[o+1] !== dB[o+1] || dA[o+2] !== dB[o+2])) {
+          bothDiff++; ctx.fillStyle = "rgba(245,185,66,0.55)"; ctx.fillRect(x*z, y*z, z, z);
+        }
+      }
+    }
+    document.getElementById("paired-ab-pill").innerHTML =
+      `B испортил: <strong class="bad">${broken}</strong> · исправил: <strong class="good">${fixed}</strong> · разн. ошибки: <strong class="warn">${bothDiff}</strong>`;
+  }
+  if (state.pairedGrid) drawGridLines(ctx, work.width, work.height, z);
+  const labelMap = {IN: "Вход", A: displayName(state.a, "A"), B: displayName(state.b, "B"), T: "Эталон"};
+  document.getElementById("paired-flip-label").textContent = labelMap[state.pairedFlip] || state.pairedFlip;
+  document.getElementById("paired-stage-title").textContent = `${work.title} · ${state.pairedCase} · ${labelMap[state.pairedFlip]}`;
+
+  const regBody = document.getElementById("paired-reg-body");
+  regBody.innerHTML = "";
+  (P.top_regressions || []).slice(0, 10).forEach((r) => {
+    const tr = document.createElement("tr");
+    tr.className = "clickable";
+    tr.innerHTML = `<td>${r.title} (${r.case})</td><td class="bad">−${r.a_right_b_wrong}</td><td class="good">+${r.a_wrong_b_right}</td>`;
+    tr.onclick = () => {
+      const wi = P.works.findIndex((w) => w.id === r.work_id);
+      if (wi >= 0) {
+        state.pairedIdx = wi; state.pairedCase = r.case;
+        document.getElementById("paired-work").value = wi;
+        document.getElementById("paired-case").value = r.case;
+        renderPaired();
+      }
+    };
+    regBody.append(tr);
+  });
+
+  const lbBody = document.getElementById("paired-lb-body");
+  lbBody.innerHTML = "";
+  (P.leaderboard || []).forEach((row) => {
+    const tr = document.createElement("tr");
+    const np = row.vs_nearest_palette || {};
+    const p1 = row.single_pixel || {};
+    tr.innerHTML = `<td>${row.alias}</td><td>${row.role}</td><td><strong>${row.overall_accuracy.toFixed(4)}</strong></td>`
+      + `<td>${(p1.authorial_1px_recall_pct ?? 0).toFixed(2)}</td><td>${p1.spurious_1px_count ?? 0}</td>`
+      + `<td class="bad">${np.damaged_clean_cells ?? 0}</td><td class="good">${np.fixed_dirty_cells ?? 0}</td>`;
+    lbBody.append(tr);
+  });
+}
+
+function renderCurves() {
+  const metric = document.getElementById("curve-metric").value;
+  const svg = document.getElementById("curves-svg");
+  const leg = document.getElementById("curves-legend");
+  const colors = ["#4ea1ff", "#48d18a", "#f5b942", "#ff5d6c", "#c084fc"];
+  const series = Object.entries(LAB.training_curves || {})
+    .map(([alias, pts]) => [alias, (pts || []).filter((p) => Number.isFinite(Number(p[metric])))])
+    .filter(([, pts]) => pts.length > 0);
+  svg.innerHTML = ""; leg.innerHTML = "";
+  if (!series.length) {
+    svg.innerHTML = '<text x="450" y="130" fill="#98a4b0" text-anchor="middle">Нет данных training_metrics.json для выбранной метрики</text>';
+    return;
+  }
+  const allX = series.flatMap(([, pts]) => pts.map((p, i) => Number(p.epoch ?? i + 1)));
+  const allY = series.flatMap(([, pts]) => pts.map((p) => Number(p[metric])));
+  const minX = Math.min(...allX), maxX = Math.max(...allX, minX + 1);
+  const minY = Math.min(...allY), maxY = Math.max(...allY, minY + 1e-9);
+  const pad = {l: 56, r: 20, t: 18, b: 28}, W = 900 - pad.l - pad.r, H = 260 - pad.t - pad.b;
+  const sx = (x) => pad.l + ((x - minX) / (maxX - minX)) * W;
+  const sy = (y) => pad.t + H - ((y - minY) / (maxY - minY)) * H;
+
+  svg.innerHTML += `<line x1="${pad.l}" y1="${pad.t+H}" x2="${pad.l+W}" y2="${pad.t+H}" stroke="#313942"/>`;
+  svg.innerHTML += `<line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${pad.t+H}" stroke="#313942"/>`;
+  series.forEach(([alias, pts], idx) => {
+    const col = colors[idx % colors.length];
+    const d = pts.map((p, i) => `${i===0?"M":"L"}${sx(Number(p.epoch ?? i+1)).toFixed(1)},${sy(Number(p[metric])).toFixed(1)}`).join(" ");
+    svg.innerHTML += `<path d="${d}" fill="none" stroke="${col}" stroke-width="2"/>`;
+    leg.innerHTML += `<span><i class="dot" style="background:${col}"></i>${alias}</span>`;
+  });
+}
+
+function renderAll() { renderWild(); renderPaired(); renderCurves(); }
+
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.onclick = () => {
+    state.tab = btn.dataset.tab;
+    document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === btn));
+    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "tab-" + state.tab));
+    renderAll();
+  };
+});
+document.getElementById("sel-a").onchange = (e) => { state.a = e.target.value; renderAll(); };
+document.getElementById("sel-b").onchange = (e) => { state.b = e.target.value; renderAll(); };
+document.getElementById("btn-swap").onclick = () => {
+  [state.a, state.b] = [state.b, state.a];
+  document.getElementById("sel-a").value = state.a;
+  document.getElementById("sel-b").value = state.b;
+  renderAll();
+};
+document.getElementById("chk-blind").onchange = (e) => { state.blind = e.target.checked; renderAll(); };
+document.getElementById("wild-work").onchange = (e) => {
+  state.wildIdx = Number(e.target.value);
+  const w = LAB.wild[state.wildIdx];
+  const bm = w && w.bookmarks && w.bookmarks[0];
+  state.wildX = bm ? bm.x : 0; state.wildY = bm ? bm.y : 0; state.wildSize = bm ? (bm.size || 32) : 32;
+  renderWild();
+};
+document.getElementById("wild-mode").onchange = (e) => { state.wildMode = e.target.value; renderWild(); };
+document.getElementById("wild-zoom").onchange = (e) => { state.wildZoom = Number(e.target.value); renderWild(); };
+document.getElementById("wild-grid").onchange = (e) => { state.wildGrid = e.target.checked; renderWild(); };
+document.getElementById("wild-show-input").onchange = (e) => { state.wildShowInput = e.target.checked; renderWild(); };
+document.getElementById("wild-flip-btn").onclick = () => { state.wildFlip = state.wildFlip === "A" ? "B" : "A"; renderWild(); };
+document.querySelectorAll(".v-btn").forEach((btn) => {
+  btn.onclick = () => {
+    const key = currentVerdictKey();
+    if (!key) return;
+    state.verdicts[key] = {choice: btn.dataset.verdict, model_a: state.a, model_b: state.b, blind: state.blind, at: new Date().toISOString()};
+    localStorage.setItem(VERDICT_KEY, JSON.stringify(state.verdicts));
+    updateVerdictUI();
+  };
+});
+document.getElementById("btn-export-verdicts").onclick = () => {
+  const blob = new Blob([JSON.stringify(state.verdicts, null, 2)], {type: "application/json"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "verdicts.json"; a.click();
+};
+document.getElementById("paired-work").onchange = (e) => { state.pairedIdx = Number(e.target.value); renderPaired(); };
+document.getElementById("paired-case").onchange = (e) => { state.pairedCase = e.target.value; renderPaired(); };
+document.getElementById("paired-zoom").onchange = (e) => { state.pairedZoom = Number(e.target.value); renderPaired(); };
+document.getElementById("paired-grid").onchange = (e) => { state.pairedGrid = e.target.checked; renderPaired(); };
+document.getElementById("paired-overlay").onchange = (e) => { state.pairedOverlay = e.target.checked; renderPaired(); };
+document.getElementById("paired-flip-btn").onclick = () => { state.pairedFlip = state.pairedFlip === "A" ? "B" : "A"; renderPaired(); };
+document.getElementById("curve-metric").onchange = renderCurves;
+
+window.addEventListener("keydown", (e) => {
+  if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (e.code === "Space") {
+    e.preventDefault();
+    if (state.tab === "wild") { state.wildFlip = state.wildFlip === "A" ? "B" : "A"; renderWild(); }
+    if (state.tab === "paired") { state.pairedFlip = state.pairedFlip === "A" ? "B" : "A"; renderPaired(); }
+  } else if (state.tab === "wild" && ["1", "2", "3"].includes(e.key)) {
+    state.wildFlip = e.key === "1" ? "IN" : (e.key === "2" ? "A" : "B");
+    renderWild();
+  } else if (state.tab === "paired" && ["1", "2", "3", "4"].includes(e.key)) {
+    state.pairedFlip = {1: "IN", 2: "A", 3: "B", 4: "T"}[e.key];
+    renderPaired();
+  }
+});
+
+initSelectors();
+renderAll();
+</script>
+</body>
+</html>

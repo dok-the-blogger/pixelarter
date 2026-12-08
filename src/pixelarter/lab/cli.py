@@ -1,0 +1,112 @@
+"""CLI subcommands for `pixelarter lab`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from pixelarter.lab.registry import ModelEntry, ModelRegistry
+from pixelarter.lab.runner import LabRunner
+from pixelarter.lab.wild import import_wild_manifest
+
+
+def cmd_lab_register(args: argparse.Namespace) -> None:
+    lab_dir = Path(args.lab_dir)
+    reg_path = lab_dir / "models.json"
+    registry = ModelRegistry.load(reg_path)
+    entry = ModelEntry(
+        alias=args.alias,
+        job_id=args.job_id,
+        role=args.role,
+        architecture=args.architecture,
+        base_channels=args.base_channels,
+        num_blocks=args.num_blocks,
+        input_size=args.input_size,
+        target_size=args.target_size,
+        epochs=args.epochs,
+        lr_schedule=args.lr_schedule,
+        loss_function=args.loss_function,
+        weights_path=str(args.weights) if args.weights else "",
+        training_metrics_path=str(args.metrics) if args.metrics else "",
+        notes=args.notes or "",
+    )
+    registry.upsert(entry)
+    registry.save(reg_path)
+    print(f"Registered model {entry.alias!r} ({entry.role}) in {reg_path}")
+
+
+def cmd_lab_set_roles(args: argparse.Namespace) -> None:
+    lab_dir = Path(args.lab_dir)
+    reg_path = lab_dir / "models.json"
+    registry = ModelRegistry.load(reg_path)
+    registry.set_ab_roles(args.model_a, args.model_b)
+    registry.save(reg_path)
+    print(f"Updated A/B roles: A={args.model_a}, B={args.model_b}")
+
+
+def cmd_lab_import_wild(args: argparse.Namespace) -> None:
+    lab_dir = Path(args.lab_dir)
+    out_path = lab_dir / "wild_suite.json"
+    suite = import_wild_manifest(Path(args.manifest), output_manifest_path=out_path)
+    print(f"Imported {len(suite['works'])} wild works into {out_path}")
+
+
+def cmd_lab_build(args: argparse.Namespace) -> None:
+    lab_dir = Path(args.lab_dir)
+    runner = LabRunner(lab_dir, device=args.device, batch_size=args.batch_size)
+    registry = runner.load_registry()
+
+    wild_ui = None
+    wild_digest = None
+    wild_path = Path(args.wild_suite) if args.wild_suite else (lab_dir / "wild_suite.json")
+    if wild_path.is_file():
+        wild_suite = json.loads(wild_path.read_text(encoding="utf-8"))
+        wild_ui, wild_digest = runner.evaluate_wild_suite(
+            registry, wild_suite, run_idempotency=not args.skip_idempotency
+        )
+
+    stats = runner.publish(registry, wild_ui=wild_ui, wild_digest=wild_digest)
+    print(json.dumps(stats.__dict__, ensure_ascii=False, indent=2))
+
+
+def register_lab_subcommands(subparsers: argparse._SubParsersAction) -> None:
+    lab_parser = subparsers.add_parser("lab", help="Persistent Pixelarter Lab bench commands")
+    lab_sub = lab_parser.add_subparsers(dest="lab_command", required=True)
+
+    reg = lab_sub.add_parser("register", help="Register or update a model in lab/models.json")
+    reg.add_argument("--lab-dir", type=Path, required=True)
+    reg.add_argument("--alias", required=True)
+    reg.add_argument("--job-id", required=True)
+    reg.add_argument("--role", choices=("champion", "candidate", "baseline", "control", "archived"), default="candidate")
+    reg.add_argument("--architecture", default="residual_cnn")
+    reg.add_argument("--base-channels", type=int, default=128)
+    reg.add_argument("--num-blocks", type=int, default=16)
+    reg.add_argument("--input-size", type=int, default=64)
+    reg.add_argument("--target-size", type=int, default=16)
+    reg.add_argument("--epochs", type=int, default=100)
+    reg.add_argument("--lr-schedule", default="cosine_60_100")
+    reg.add_argument("--loss-function", default="structural_v2")
+    reg.add_argument("--weights", type=Path)
+    reg.add_argument("--metrics", type=Path)
+    reg.add_argument("--notes", default="")
+    reg.set_defaults(func=cmd_lab_register)
+
+    roles = lab_sub.add_parser("set-roles", help="Set default A/B comparison slots without rerunning models")
+    roles.add_argument("--lab-dir", type=Path, required=True)
+    roles.add_argument("--model-a", required=True)
+    roles.add_argument("--model-b", required=True)
+    roles.set_defaults(func=cmd_lab_set_roles)
+
+    imp = lab_sub.add_parser("import-wild", help="Import a Wild JPEG manifest with verified raw RGB hashes")
+    imp.add_argument("--lab-dir", type=Path, required=True)
+    imp.add_argument("--manifest", type=Path, required=True)
+    imp.set_defaults(func=cmd_lab_import_wild)
+
+    bld = lab_sub.add_parser("build", help="Incrementally evaluate missing cache entries and publish lab UI")
+    bld.add_argument("--lab-dir", type=Path, required=True)
+    bld.add_argument("--wild-suite", type=Path)
+    bld.add_argument("--device", choices=("cpu", "cuda"))
+    bld.add_argument("--batch-size", type=int, default=16)
+    bld.add_argument("--skip-idempotency", action="store_true")
+    bld.set_defaults(func=cmd_lab_build)

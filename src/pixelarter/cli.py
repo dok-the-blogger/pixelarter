@@ -10,6 +10,7 @@ from pixelarter.formats.png import export_to_png, import_from_png
 from pixelarter.inference.grid import CELL_METHODS, DEFAULT_CELL_METHOD
 from pixelarter.inference.restoration import DEFAULT_COLORS, restore_image, save_restoration
 from pixelarter.ingest.pipeline import inspect_image, load_image_rgba, process_ingest
+from pixelarter.lab.cli import register_lab_subcommands
 from pixelarter.view.render import get_sidecar_path, render_preview
 
 
@@ -685,6 +686,8 @@ def main():
     assessment.add_argument("--config", type=Path, help="Inference YAML for this checkpoint")
     assessment.add_argument("--device", choices=("cpu", "cuda"), help="Model device (default: auto)")
     assessment.set_defaults(func=cmd_evaluate)
+
+    register_lab_subcommands(subparsers)
 
     args = parser.parse_args()
     args.func(args)
