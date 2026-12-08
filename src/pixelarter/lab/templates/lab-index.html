@@ -215,16 +215,31 @@ function displayName(alias, slot) {
   return alias || "—";
 }
 
-function initSelectors() {
+function syncModelSelectors() {
   const selA = document.getElementById("sel-a");
   const selB = document.getElementById("sel-b");
   selA.innerHTML = ""; selB.innerHTML = "";
+  if (state.blind) {
+    selA.add(new Option("Модель A (скрыта)", state.a || ""));
+    selB.add(new Option("Модель B (скрыта)", state.b || ""));
+    selA.value = state.a || "";
+    selB.value = state.b || "";
+    selA.disabled = true;
+    selB.disabled = true;
+    return;
+  }
+  selA.disabled = false;
+  selB.disabled = false;
   for (const m of LAB.models) {
     const label = `${m.alias} (${m.role})`;
     selA.add(new Option(label, m.alias));
     selB.add(new Option(label, m.alias));
   }
   selA.value = state.a; selB.value = state.b;
+}
+
+function initSelectors() {
+  syncModelSelectors();
   document.getElementById("meta-line").textContent =
     `Собрано: ${LAB.generated_at || "—"} · Моделей: ${LAB.models.length} · Прогонов модели: ${(LAB.cache_stats||{}).model_forward_calls ?? "—"}`;
 
@@ -447,7 +462,10 @@ async function renderPaired() {
 
   const regBody = document.getElementById("paired-reg-body");
   regBody.innerHTML = "";
-  (P.top_regressions || []).slice(0, 10).forEach((r) => {
+  const pairKey = `${state.a}->${state.b}`;
+  const regList = (P.pair_regressions && P.pair_regressions[pairKey])
+    || (state.a === P.model_a && state.b === P.model_b ? (P.top_regressions || []) : []);
+  regList.slice(0, 10).forEach((r) => {
     const tr = document.createElement("tr");
     tr.className = "clickable";
     tr.innerHTML = `<td>${r.title} (${r.case})</td><td class="bad">−${r.a_right_b_wrong}</td><td class="good">+${r.a_wrong_b_right}</td>`;
@@ -465,11 +483,15 @@ async function renderPaired() {
 
   const lbBody = document.getElementById("paired-lb-body");
   lbBody.innerHTML = "";
-  (P.leaderboard || []).forEach((row) => {
+  (P.leaderboard || []).forEach((row, idx) => {
     const tr = document.createElement("tr");
     const np = row.vs_nearest_palette || {};
     const p1 = row.single_pixel || {};
-    tr.innerHTML = `<td>${row.alias}</td><td>${row.role}</td><td><strong>${row.overall_accuracy.toFixed(4)}</strong></td>`
+    const lbAlias = state.blind
+      ? (row.alias === state.a ? "Модель A (скрыта)" : (row.alias === state.b ? "Модель B (скрыта)" : `Модель #${idx + 1} (скрыта)`))
+      : row.alias;
+    const lbRole = state.blind ? "—" : row.role;
+    tr.innerHTML = `<td>${lbAlias}</td><td>${lbRole}</td><td><strong>${row.overall_accuracy.toFixed(4)}</strong></td>`
       + `<td>${(p1.authorial_1px_recall_pct ?? 0).toFixed(2)}</td><td>${p1.spurious_1px_count ?? 0}</td>`
       + `<td class="bad">${np.damaged_clean_cells ?? 0}</td><td class="good">${np.fixed_dirty_cells ?? 0}</td>`;
     lbBody.append(tr);
@@ -503,11 +525,14 @@ function renderCurves() {
     const col = colors[idx % colors.length];
     const d = pts.map((p, i) => `${i===0?"M":"L"}${sx(Number(p.epoch ?? i+1)).toFixed(1)},${sy(Number(p[metric])).toFixed(1)}`).join(" ");
     svg.innerHTML += `<path d="${d}" fill="none" stroke="${col}" stroke-width="2"/>`;
-    leg.innerHTML += `<span><i class="dot" style="background:${col}"></i>${alias}</span>`;
+    const curveLabel = state.blind
+      ? (alias === state.a ? "Модель A (скрыта)" : (alias === state.b ? "Модель B (скрыта)" : `Модель #${idx + 1} (скрыта)`))
+      : alias;
+    leg.innerHTML += `<span><i class="dot" style="background:${col}"></i>${curveLabel}</span>`;
   });
 }
 
-function renderAll() { renderWild(); renderPaired(); renderCurves(); }
+function renderAll() { syncModelSelectors(); renderWild(); renderPaired(); renderCurves(); }
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.onclick = () => {

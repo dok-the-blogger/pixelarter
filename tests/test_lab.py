@@ -306,3 +306,109 @@ def test_acceptance_role_swap_zero_forwards_and_interrupted_publish_safety(tmp_p
     assert (lab_dir / "lab-data.js").read_text(encoding="utf-8") == stable_data_before_interrupt
     assert (lab_dir / "ai_digest.json").read_text(encoding="utf-8") == stable_digest_before_interrupt
     assert prev_data != stable_data_before_interrupt
+
+
+def test_wild_medoid_matches_production_euclidean_distance():
+    """9x0, 6x100, 1x255 patch: Euclidean medoid is 0, squared Euclidean would pick 100."""
+    from pixelarter.lab.wild import sample_grid_from_source
+
+    values = [0] * 9 + [100] * 6 + [255]
+    patch = np.array(values, dtype=np.uint8).reshape(4, 4, 1)
+    rgb = np.repeat(patch, 3, axis=-1)
+    sampled = sample_grid_from_source(rgb, grid_width=1, grid_height=1, cell_size=4, sample_side=4, mode="medoid")
+    assert tuple(int(c) for c in sampled[0, 0]) == (0, 0, 0)
+
+
+def test_read_training_curves_supports_epoch_history_and_loss_components(tmp_path):
+    from pixelarter.lab.registry import ModelEntry
+    from pixelarter.lab.runner import _read_training_curves
+
+    metrics_path = tmp_path / "training_metrics.json"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "epochs_completed": 2,
+                "epoch_history": [
+                    {
+                        "epoch": 1,
+                        "lr": 0.001,
+                        "loss": 0.01874,
+                        "epoch_seconds": 100.3,
+                        "loss_components": {"mse": 0.00529, "pair": 0.00412, "grad": 0.0021},
+                    },
+                    {
+                        "epoch": 2,
+                        "lr": 0.001,
+                        "loss": 0.01610,
+                        "epoch_seconds": 99.8,
+                        "loss_components": {"mse": 0.00461, "pair": 0.00350, "grad": 0.0018},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    entry = ModelEntry(
+        alias="stage5-gated128x16",
+        job_id="c366d809-128c-4016-8064-500000000100",
+        role="candidate",
+        architecture="gated_residual_cnn",
+        base_channels=128,
+        num_blocks=16,
+        training_metrics_path=str(metrics_path),
+    )
+    curves = _read_training_curves(entry)
+    assert len(curves) == 2
+    assert curves[0]["epoch"] == 1
+    assert curves[0]["loss"] == pytest.approx(0.01874)
+    assert curves[0]["mse"] == pytest.approx(0.00529)
+    assert curves[1]["pair"] == pytest.approx(0.00350)
+
+
+def test_paired_regressions_include_both_directions_and_blind_ui_hides_selectors(tmp_path):
+    from pixelarter.lab.registry import ModelEntry, ModelRegistry
+    from pixelarter.lab.runner import LabRunner
+
+    lab_dir = tmp_path / "lab"
+    lab_dir.mkdir()
+    reg = ModelRegistry(
+        models=[
+            ModelEntry(alias="mA", job_id="11111111-1111-1111-1111-111111111111", role="champion", architecture="residual_cnn", base_channels=64, num_blocks=6),
+            ModelEntry(alias="mB", job_id="22222222-2222-2222-2222-222222222222", role="candidate", architecture="residual_cnn", base_channels=64, num_blocks=6),
+        ],
+        default_a="mA",
+        default_b="mB",
+    )
+    reg.save(lab_dir / "models.json")
+    target = np.zeros((4, 4, 4), dtype=np.uint8)
+    target[:, :, 3] = 255
+    target[0, 0, :3] = [255, 0, 0]
+    target[0, 1, :3] = [0, 255, 0]
+    pred_a = target[:, :, :3].copy()
+    pred_a[0, 1] = [0, 0, 0]  # A wrong on 1 pixel
+    pred_b = target[:, :, :3].copy()
+    pred_b[0, 0] = [0, 0, 0]  # B wrong on 1 pixel, fixes A's pixel
+    pred_b[1, 0] = [255, 0, 0]  # B breaks 1 more pixel
+
+    work = {
+        "id": "w1",
+        "title": "TestWork",
+        "target_rgba": target,
+        "palette_rgb": [[0, 0, 0], [255, 0, 0], [0, 255, 0]],
+        "inputs": {"xy": target[:, :, :3].copy()},
+    }
+    runner = LabRunner(lab_dir, device="cpu")
+    ui_paired, _ = runner.evaluate_paired_cases(
+        reg,
+        [work],
+        precomputed={("mA", "w1", "xy"): pred_a, ("mB", "w1", "xy"): pred_b},
+    )
+    assert ui_paired["pair_regressions"]["mA->mB"][0]["a_right_b_wrong"] == 2
+    assert ui_paired["pair_regressions"]["mA->mB"][0]["a_wrong_b_right"] == 1
+    assert ui_paired["pair_regressions"]["mB->mA"][0]["a_right_b_wrong"] == 1
+    assert ui_paired["pair_regressions"]["mB->mA"][0]["a_wrong_b_right"] == 2
+
+    runner.publish(reg, paired_ui=ui_paired)
+    html = (lab_dir / "index.html").read_text(encoding="utf-8")
+    assert "syncModelSelectors" in html
+    assert "P.pair_regressions" in html

@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from pixelarter.inference.grid import _medoid
 from pixelarter.lab.cache import hash_palette_ordered, hash_rgb_bytes
 from pixelarter.lab.registry import atomic_write_json, sha256_file
 
@@ -75,19 +76,26 @@ def sample_grid_from_source(
     arr = np.asarray(source_rgb, dtype=np.uint8)
     pad = max(0, (cell_size - sample_side) // 2)
     out = np.empty((grid_height, grid_width, 3), dtype=np.uint8)
+    orders: dict[tuple[int, int], np.ndarray] = {}
     for gy in range(grid_height):
         y0 = gy * cell_size + pad
         y1 = min(arr.shape[0], y0 + sample_side)
         for gx in range(grid_width):
             x0 = gx * cell_size + pad
             x1 = min(arr.shape[1], x0 + sample_side)
-            patch = arr[y0:y1, x0:x1].reshape(-1, 3).astype(np.int32)
+            block = arr[y0:y1, x0:x1]
+            h, w = block.shape[:2]
+            pixels = block.reshape(-1, 3)
             if mode == "mean":
-                out[gy, gx] = np.rint(patch.mean(axis=0)).clip(0, 255).astype(np.uint8)
+                out[gy, gx] = np.floor(pixels.mean(axis=0) + 0.5).clip(0, 255).astype(np.uint8)
             else:
-                diffs = patch[:, None, :] - patch[None, :, :]
-                dists = (diffs * diffs).sum(axis=-1).sum(axis=1)
-                out[gy, gx] = patch[int(np.argmin(dists))].astype(np.uint8)
+                if (h, w) not in orders:
+                    yy, xx = np.indices((h, w))
+                    distance = (2 * yy - h + 1) ** 2 + (2 * xx - w + 1) ** 2
+                    orders[(h, w)] = np.argsort(distance.ravel(), kind="stable")
+                ordered = pixels[orders[(h, w)]]
+                weights = np.ones(len(ordered), dtype=np.float64)
+                out[gy, gx] = _medoid(ordered, weights).astype(np.uint8)
     return out
 
 
