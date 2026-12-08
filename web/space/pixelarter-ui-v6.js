@@ -157,6 +157,71 @@ function renderPngCanvas(canvas,geometry,createCanvas){
  return output;
 }
 
+const clamp=(n,a,b)=>Math.min(b,Math.max(a,n));
+const dist=(a,b)=>(a[0]-b[0])**2+(a[1]-b[1])**2+(a[2]-b[2])**2;
+const rgbKey=(r,g,b)=>r*65536+g*256+b;
+const rgbFrom=k=>[(k>>16)&255,(k>>8)&255,k&255];
+const luma=a=>.2126*a[0]+.7152*a[1]+.0722*a[2];
+const ACCENT_DIST_SQ=48*48;
+
+function nearest(rgb,pal){let best=0,score=Infinity;for(let i=0;i<pal.length;i++){let d=dist(rgb,pal[i]);if(d<score){score=d;best=i;}}return best;}
+
+// Preserve rare high-contrast 1px accents (e.g., eyes, highlights) when fitting a bounded palette.
+function rescueHighContrastAccents(centers,bins,limit){
+ if(limit<8||centers.length<4||!bins.length)return centers;
+ const maxAccents=Math.min(4,Math.floor(limit/6));
+ const protectedIdx=new Set();
+ for(let pass=0;pass<maxAccents;pass++){
+  let farBin=null,farDist=-1;
+  for(const q of bins){
+   let dMin=Infinity;
+   for(const c of centers){const d=dist(q.rgb,c);if(d<dMin)dMin=d;}
+   if(dMin>farDist){farDist=dMin;farBin=q;}
+  }
+  if(!farBin||farDist<ACCENT_DIST_SQ)break;
+  if(centers.length<limit){
+   protectedIdx.add(centers.length);
+   centers.push(farBin.rgb.slice());
+   continue;
+  }
+  let bestA=-1,bestB=-1,minPair=Infinity;
+  for(let i=0;i<centers.length;i++){
+   if(protectedIdx.has(i))continue;
+   for(let j=i+1;j<centers.length;j++){
+    if(protectedIdx.has(j))continue;
+    const d=dist(centers[i],centers[j]);
+    if(d<minPair){minPair=d;bestA=i;bestB=j;}
+   }
+  }
+  if(bestA<0||farDist<=4*minPair)break;
+  centers[bestA]=[0,1,2].map(c=>(centers[bestA][c]+centers[bestB][c])/2);
+  centers[bestB]=farBin.rgb.slice();
+  protectedIdx.add(bestB);
+ }
+ return centers;
+}
+
+function paletteFor(original,rgbSource,limit,protectAccents=true){
+ let keys=new Set();for(let i=0;i<original.data.length;i+=4){if(original.data[i+3])keys.add(rgbKey(original.data[i],original.data[i+1],original.data[i+2]));if(keys.size>limit)break;}
+ if(keys.size<=limit)return [...keys].sort((a,b)=>a-b).map(rgbFrom);
+ let exact=new Set(),bins=new Map();
+ for(let i=0;i<rgbSource.data.length;i+=4){if(!rgbSource.data[i+3])continue;let rgb=[rgbSource.data[i],rgbSource.data[i+1],rgbSource.data[i+2]];exact.add(rgbKey(...rgb));let k=(rgb[0]>>3)*1024+(rgb[1]>>3)*32+(rgb[2]>>3),b=bins.get(k)||{sum:[0,0,0],n:0};b.n++;for(let c=0;c<3;c++)b.sum[c]+=rgb[c];bins.set(k,b);}
+ if(exact.size<=limit)return [...exact].sort((a,b)=>a-b).map(rgbFrom).sort((a,b)=>luma(a)-luma(b));
+ let p=[...bins.entries()].sort((a,b)=>a[0]-b[0]).map(([,b])=>({rgb:b.sum.map(v=>v/b.n),weight:b.n**.75,n:b.n})),centers=[];
+ if(p.length<=limit)centers=p.map(q=>q.rgb.slice());
+ else{
+  let first=p.reduce((a,b)=>a.weight>=b.weight?a:b);centers=[first.rgb.slice()];
+  let bestD=new Float64Array(p.length).fill(Infinity);
+  for(let k=1;k<limit;k++){let last=centers.at(-1),j=0,v=-1;for(let i=0;i<p.length;i++){bestD[i]=Math.min(bestD[i],dist(p[i].rgb,last));let score=bestD[i]*p[i].weight;if(score>v){j=i;v=score;}}if(v<=0)break;centers.push(p[j].rgb.slice());}
+  for(let iter=0;iter<20;iter++){let sums=centers.map(()=>[0,0,0,0]);for(let q of p){let j=nearest(q.rgb,centers),s=sums[j];for(let c=0;c<3;c++)s[c]+=q.rgb[c]*q.weight;s[3]+=q.weight;}let move=0;centers=centers.map((c,j)=>{let s=sums[j];if(!s[3])return c;let next=s.slice(0,3).map(v=>v/s[3]);move+=dist(c,next);return next;});if(move<.01)break;}
+  if(protectAccents)centers=rescueHighContrastAccents(centers,p,limit);
+ }
+ return [...new Set(centers.map(c=>rgbKey(...c.map(v=>clamp(Math.round(v),0,255)))))].sort((a,b)=>a-b).map(rgbFrom).sort((a,b)=>luma(a)-luma(b));
+}
+
+function floatToByte(v){return Math.round(clamp(v,0,1)*255);}
+
+if(typeof document!=="undefined"){
 const $=id=>document.getElementById(id);
 const noInspector={reset(){},setSource(){},beginRun(){},markOutput(){}};
 let inspector=noInspector;
@@ -232,11 +297,6 @@ function showComparison(baseline,neural,stats){
 }
 const status=s=>$("status").textContent=s;
 let source=null, config=null, session=null, ort=null, provider=null, busy=false;
-const clamp=(n,a,b)=>Math.min(b,Math.max(a,n));
-const dist=(a,b)=>(a[0]-b[0])**2+(a[1]-b[1])**2+(a[2]-b[2])**2;
-const rgbKey=(r,g,b)=>r*65536+g*256+b;
-const rgbFrom=k=>[(k>>16)&255,(k>>8)&255,k&255];
-const luma=a=>.2126*a[0]+.7152*a[1]+.0722*a[2];
 const yieldUI=()=>new Promise(r=>setTimeout(r,0));
 function draw(id,im){const c=$(id);c.width=im.width;c.height=im.height;c.getContext("2d").putImageData(im,0,0);inspector.markOutput(id);outputReady.add(id);syncExport();}
 function sample(im,n,method){
@@ -260,23 +320,6 @@ function sample(im,n,method){
  }
  return {sampled:new ImageData(data,w,h),means:new ImageData(means,w,h)};
 }
-function paletteFor(original,means,limit){
- let keys=new Set();for(let i=0;i<original.data.length;i+=4){if(original.data[i+3])keys.add(rgbKey(original.data[i],original.data[i+1],original.data[i+2]));if(keys.size>limit)break;}
- if(keys.size<=limit)return [...keys].sort((a,b)=>a-b).map(rgbFrom);
- let exact=new Set(),bins=new Map();
- for(let i=0;i<means.data.length;i+=4){if(!means.data[i+3])continue;let rgb=[means.data[i],means.data[i+1],means.data[i+2]];exact.add(rgbKey(...rgb));let k=(rgb[0]>>3)*1024+(rgb[1]>>3)*32+(rgb[2]>>3),b=bins.get(k)||{sum:[0,0,0],n:0};b.n++;for(let c=0;c<3;c++)b.sum[c]+=rgb[c];bins.set(k,b);}
- if(exact.size<=limit)return [...exact].sort((a,b)=>a-b).map(rgbFrom).sort((a,b)=>luma(a)-luma(b));
- let p=[...bins.entries()].sort((a,b)=>a[0]-b[0]).map(([,b])=>({rgb:b.sum.map(v=>v/b.n),weight:b.n**.75})),centers=[];
- if(p.length<=limit)centers=p.map(q=>q.rgb);
- else{
-  let first=p.reduce((a,b)=>a.weight>=b.weight?a:b);centers=[first.rgb.slice()];
-  let bestD=new Float64Array(p.length).fill(Infinity);
-  for(let k=1;k<limit;k++){let last=centers.at(-1),j=0,v=-1;for(let i=0;i<p.length;i++){bestD[i]=Math.min(bestD[i],dist(p[i].rgb,last));let score=bestD[i]*p[i].weight;if(score>v){j=i;v=score;}}if(v<=0)break;centers.push(p[j].rgb.slice());}
-  for(let iter=0;iter<20;iter++){let sums=centers.map(()=>[0,0,0,0]);for(let q of p){let j=nearest(q.rgb,centers),s=sums[j];for(let c=0;c<3;c++)s[c]+=q.rgb[c]*q.weight;s[3]+=q.weight;}let move=0;centers=centers.map((c,j)=>{let s=sums[j];if(!s[3])return c;let next=s.slice(0,3).map(v=>v/s[3]);move+=dist(c,next);return next;});if(move<.01)break;}
- }
- return [...new Set(centers.map(c=>rgbKey(...c.map(v=>clamp(Math.round(v),0,255)))))].sort((a,b)=>a-b).map(rgbFrom).sort((a,b)=>luma(a)-luma(b));
-}
-function nearest(rgb,pal){let best=0,score=Infinity;for(let i=0;i<pal.length;i++){let d=dist(rgb,pal[i]);if(d<score){score=d;best=i;}}return best;}
 function project(rgb,mask,pal){let data=new Uint8ClampedArray(mask.data.length);for(let i=0;i<data.length;i+=4){if(!mask.data[i+3])continue;if(!pal.length)throw Error("No visible palette");let j=nearest([rgb.data[i],rgb.data[i+1],rgb.data[i+2]],pal);data.set([...pal[j],255],i);}return new ImageData(data,mask.width,mask.height);}
 function reflect(i,n){if(n===1)return 0;let p=2*(n-1);i=((i%p)+p)%p;return i<n?i:p-i;}
 function makeBackendProbe(n,kind){
@@ -400,21 +443,30 @@ async function loadSession(){
  session=await getBackend(selected);provider=selected==="webgpu"?"WebGPU · "+gpuAdapterName():"WASM CPU";
  return session;
 }
+const toolbarIds=["run","image","cell","colors","method","palette-source","backend","backend-test"];
 $("backend-test").onclick=async()=>{
- if(busy||!config)return;busy=true;const ids=["run","image","cell","colors","method","backend","backend-test"];const before=ids.map(id=>$(id).disabled);
- for(const id of ids)$(id).disabled=true;
+ if(busy||!config)return;busy=true;const before=toolbarIds.map(id=>$(id).disabled);
+ for(const id of toolbarIds)$(id).disabled=true;
  try{const selected=await verifyBackends(true);status("Backend test complete · Auto will use "+(selected==="webgpu"?"WebGPU":"WASM CPU"));}
  catch(e){console.error(e);status("Backend test failed: "+e.message);}
- finally{busy=false;ids.forEach((id,i)=>$(id).disabled=before[i]);}
+ finally{busy=false;toolbarIds.forEach((id,i)=>$(id).disabled=before[i]);}
 };
+function tileHasVisiblePixels(im,x,y,t){
+ const w=im.width,h=im.height;
+ for(let j=0;j<Math.min(t,h-y);j++)for(let i=0;i<Math.min(t,w-x);i++){
+  if(im.data[((y+j)*w+x+i)*4+3])return true;
+ }
+ return false;
+}
 async function infer(im,stats){
  let s=await loadSession(),n=config.input_size,t=config.target_size,w=im.width,h=im.height,before=Math.floor((n-t)/2),data=new Uint8ClampedArray(im.data.length),total=Math.ceil(w/t)*Math.ceil(h/t),done=0;
  for(let y=0;y<h;y+=t)for(let x=0;x<w;x+=t){
+  if(!tileHasVisiblePixels(im,x,y,t)){done++;continue;}
   let patch=new Float32Array(3*n*n);
   for(let j=0;j<n;j++)for(let i=0;i<n;i++){let pos=(reflect(y+j-before,h)*w+reflect(x+i-before,w))*4;for(let c=0;c<3;c++)patch[c*n*n+j*n+i]=im.data[pos+c]/255;}
   const tensor=new ort.Tensor("float32",patch,[1,3,n,n]);let result=null;
   try{const activeBefore=stats.changedByOne;const started=performance.now();result=await s.run({[s.inputNames[0]]:tensor});let output=result[s.outputNames[0]],v=await output.getData();if(output.dims.join(",")!==[1,3,t,t].join(","))throw Error("Unexpected model output shape");stats.tiles++;stats.milliseconds+=performance.now()-started;
-   for(let j=0;j<Math.min(t,h-y);j++)for(let i=0;i<Math.min(t,w-x);i++){let pos=((y+j)*w+x+i)*4;const values=[v[j*t+i],v[t*t+j*t+i],v[2*t*t+j*t+i]];recordFloatDelta(stats,im.data,pos,values);for(let c=0;c<3;c++)data[pos+c]=Math.floor(clamp(values[c],0,1)*255);data[pos+3]=im.data[pos+3];}
+   for(let j=0;j<Math.min(t,h-y);j++)for(let i=0;i<Math.min(t,w-x);i++){let pos=((y+j)*w+x+i)*4;const values=[v[j*t+i],v[t*t+j*t+i],v[2*t*t+j*t+i]];recordFloatDelta(stats,im.data,pos,values);for(let c=0;c<3;c++)data[pos+c]=floatToByte(values[c]);data[pos+3]=im.data[pos+3];}
    if(stats.changedByOne>activeBefore)stats.activeTiles++;
   }finally{tensor.dispose();if(result)for(const out of Object.values(result))out.dispose();}
   done++;status("Neural restoration · "+done+" / "+total+" tiles · "+provider);await yieldUI();
@@ -436,15 +488,33 @@ function save(id,name){
 }
 $("savebase").onclick=()=>save("baseline","pixelarter-baseline");
 $("savenn").onclick=()=>save("restored","pixelarter-restored");
-$("image").onchange=async()=>{if(busy)return;source=null;inspector.reset();resetExport();resetComparison();$("run").disabled=true;$("savebase").disabled=true;$("savenn").disabled=true;let file=$("image").files[0];if(!file)return;status("Opening image…");let bmp;try{if(file.size>20*1024*1024)throw Error("File exceeds 20 MiB preview limit");bmp=await createImageBitmap(file);if(bmp.width*bmp.height>4000000)throw Error("Image exceeds 4 megapixels");let c=$("original");c.width=bmp.width;c.height=bmp.height;let ctx=c.getContext("2d",{willReadFrequently:true});ctx.drawImage(bmp,0,0);source=ctx.getImageData(0,0,c.width,c.height);inspector.setSource();$("sourceinfo").textContent=c.width+" × "+c.height+" px";for(let id of ["baseline","restored"]){$(id).width=1;$(id).height=1;}$("run").disabled=false;status("Choose the logical cell size and restore.");}catch(e){console.error("Image decode failed",e);status("Image load failed: "+(e.message||String(e)));}finally{bmp?.close();}};
-$("run").onclick=async()=>{if(!source||busy)return;busy=true;for(let id of ["run","image","cell","colors","method","backend","backend-test","savebase","savenn"])$(id).disabled=true;try{
+$("image").onchange=async()=>{if(busy)return;source=null;inspector.reset();resetExport();resetComparison();$("run").disabled=true;$("savebase").disabled=true;$("savenn").disabled=true;let file=$("image").files[0];if(!file)return;status("Opening image…");let bmp;try{if(file.size>20*1024*1024)throw Error("File exceeds 20 MiB preview limit");try{bmp=await createImageBitmap(file,{colorSpaceConversion:"none",premultiplyAlpha:"none"});}catch{bmp=await createImageBitmap(file);}if(bmp.width*bmp.height>4000000)throw Error("Image exceeds 4 megapixels");let c=$("original");c.width=bmp.width;c.height=bmp.height;let ctx=c.getContext("2d",{willReadFrequently:true});ctx.drawImage(bmp,0,0);source=ctx.getImageData(0,0,c.width,c.height);inspector.setSource();$("sourceinfo").textContent=c.width+" × "+c.height+" px";for(let id of ["baseline","restored"]){$(id).width=1;$(id).height=1;}$("run").disabled=false;status("Choose the logical cell size and restore.");}catch(e){console.error("Image decode failed",e);status("Image load failed: "+(e.message||String(e)));}finally{bmp?.close();}};
+$("run").onclick=async()=>{if(!source||busy)return;busy=true;for(let id of [...toolbarIds,"savebase","savenn"])$(id).disabled=true;try{
  let n=Number($("cell").value),limit=Number($("colors").value);if(!Number.isInteger(n)||n<1||n>16||!Number.isInteger(limit)||limit<2||limit>256)throw Error("Invalid cell size or palette limit");
- let w=Math.ceil(source.width/n),h=Math.ceil(source.height/n);if(w*h>65536)throw Error("Preview limit: 65,536 logical pixels. Increase cell size.");
+ let w=Math.ceil(source.width/n),h=Math.ceil(source.height/n);if(w*h>131072)throw Error("Preview limit: 131,072 logical pixels. Increase cell size.");
  inspector.beginRun(n);resetExport(n);resetComparison();$("baseline").width=1;$("baseline").height=1;$("restored").width=1;$("restored").height=1;
- status("Sampling and fitting palette…");await yieldUI();let {sampled,means}=sample(source,n,$("method").value),visible=false,transparent=false;for(let i=3;i<means.data.length;i+=4){if(means.data[i])visible=true;else transparent=true;}
- let pal=visible?paletteFor(source,means,limit-Number(transparent)):[];const baselineResult=project(sampled,means,pal);draw("baseline",baselineResult);$("savebase").disabled=false;$("restored").width=1;$("restored").height=1;
- if(!config){status("Baseline ready · "+w+" × "+h+" · model not installed yet.");return;}
- status("Loading neural model…");await yieldUI();const stats=newInferenceStats();let rgb=visible?await infer(sampled,stats):sampled;const neuralResult=project(rgb,means,pal);draw("restored",neuralResult);$("savenn").disabled=false;$("engine").textContent=(provider||"No visible pixels")+" · "+config.model.name;status("Done · "+w+" × "+h+" logical pixels · "+(pal.length+Number(transparent))+" palette slots");try{showComparison(baselineResult,neuralResult,stats);}catch(e){console.error("Comparison display failed",e);}
- }catch(e){console.error(e);status("Error: "+e.message);}finally{busy=false;for(let id of ["run","image","cell","colors","method","backend","backend-test"])$(id).disabled=false;}};
+ status("Sampling grid…");await yieldUI();let {sampled,means}=sample(source,n,$("method").value),visible=false,transparent=false;for(let i=3;i<means.data.length;i+=4){if(means.data[i])visible=true;else transparent=true;}
+ const palSlots=limit-Number(transparent);
+ const useNeuralPalette=Boolean(config)&&($("palette-source")?.value!=="input");
+ if(!config){
+  let pal=visible?paletteFor(source,means,palSlots,true):[];
+  const baselineResult=project(sampled,means,pal);draw("baseline",baselineResult);$("savebase").disabled=false;
+  status("Baseline ready · "+w+" × "+h+" · model not installed yet.");return;
+ }
+ let pal=null,baselineResult=null;
+ if(!useNeuralPalette){
+  status("Fitting input palette (1px accent protection)…");await yieldUI();
+  pal=visible?paletteFor(source,means,palSlots,true):[];
+  baselineResult=project(sampled,means,pal);draw("baseline",baselineResult);$("savebase").disabled=false;
+ }
+ status("Loading neural model…");await yieldUI();const stats=newInferenceStats();let rgb=visible?await infer(sampled,stats):sampled;
+ if(useNeuralPalette){
+  status("Fitting palette from neural output (1px accent protection)…");await yieldUI();
+  pal=visible?paletteFor(source,rgb,palSlots,true):[];
+  baselineResult=project(sampled,means,pal);draw("baseline",baselineResult);$("savebase").disabled=false;
+ }
+ const neuralResult=project(rgb,means,pal);draw("restored",neuralResult);$("savenn").disabled=false;$("engine").textContent=(provider||"No visible pixels")+" · "+config.model.name;status("Done · "+w+" × "+h+" logical pixels · "+(pal.length+Number(transparent))+" palette slots");try{showComparison(baselineResult,neuralResult,stats);}catch(e){console.error("Comparison display failed",e);}
+}catch(e){console.error(e);status("Error: "+e.message);}finally{busy=false;for(let id of toolbarIds)$(id).disabled=false;}};
 status("Select an image to begin.");
 (async()=>{try{let r=await fetch("./config.json",{cache:"no-cache"});if(!r.ok)throw Error("No model configuration");let c=await r.json();if(!Number.isInteger(c.input_size)||!Number.isInteger(c.target_size)||c.target_size<1||c.input_size<c.target_size||c.input_size>128||!c.model?.name)throw Error("Invalid model configuration");config=c;$("backend-test").disabled=false;$("modelstate").textContent="Model: "+c.model.name+" · context "+c.input_size+" · output "+c.target_size+" · epochs completed "+(c.epochs_completed??(Number.isInteger(c.epoch)?c.epoch+1:"unknown"));}catch(e){$("modelstate").textContent="Model not installed · classical baseline only."}})();
+}

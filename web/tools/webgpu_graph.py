@@ -8,8 +8,22 @@ from onnx import helper
 MAX_CONCAT_INPUTS = 4
 
 
-def bound_concat_inputs(path: Path) -> None:
-    """Replace wide concatenations with ordered, bit-exact trees in the export."""
+def max_concat_inputs(path: Path) -> int:
+    """Return the maximum input arity among standard Concat nodes in an ONNX model."""
+    model = onnx.load(path)
+    arities = [
+        len(node.input)
+        for node in model.graph.node
+        if node.op_type == "Concat" and node.domain in ("", "ai.onnx")
+    ]
+    return max(arities, default=0)
+
+
+def bound_concat_inputs(path: Path) -> bool:
+    """Replace wide concatenations with ordered, bit-exact trees in the export.
+
+    Returns True if the graph was rewritten, False if it was already WebGPU-safe.
+    """
     model = onnx.load(path)
     graph = model.graph
     used = {value.name for value in (*graph.input, *graph.output, *graph.initializer)}
@@ -51,3 +65,5 @@ def bound_concat_inputs(path: Path) -> None:
         graph.node.extend(nodes)
         onnx.checker.check_model(model)
         onnx.save(model, path)
+        return True
+    return False

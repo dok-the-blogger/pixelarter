@@ -1,14 +1,16 @@
 """Deploy only tracked browser application files to the private preview Space."""
+
 import argparse
-from pathlib import Path
 import re
+from pathlib import Path
 
 from huggingface_hub import CommitOperationAdd, HfApi
 
 SPACE = "DOKtheblogger/Pixelarter"
 ROOT = Path(__file__).resolve().parents[1] / "space"
 
-def main():
+
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Commit the listed source files")
     args = parser.parse_args()
@@ -32,11 +34,14 @@ def main():
     if info.private is not True:
         raise RuntimeError("Preview Space must be private")
     result = api.create_commit(
-        repo_id=SPACE, repo_type="space",
+        repo_id=SPACE,
+        repo_type="space",
         operations=[CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(ROOT / name)) for name in names],
-        parent_commit=info.sha, commit_message="Deploy Pixelarter browser source",
+        parent_commit=info.sha,
+        commit_message="Deploy Pixelarter browser source",
     )
     print(result.commit_url)
+
 
 if __name__ == "__main__":
     main()

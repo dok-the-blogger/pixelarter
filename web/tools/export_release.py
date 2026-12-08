@@ -1,95 +1,208 @@
 """Export a trusted local Pixelarter checkpoint without publishing training state."""
+
 import argparse
-from dataclasses import asdict, is_dataclass
 import hashlib
 import json
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
+
 import numpy as np
-import torch
 import onnxruntime as ort
+import torch
 from safetensors.torch import save_file
+from webgpu_graph import MAX_CONCAT_INPUTS, bound_concat_inputs, max_concat_inputs
+
 from pixelarter.config import ModelConfig, load_config
 from pixelarter.inference.checkpoint import load_checkpoint
 from pixelarter.models.factory import build_model
-from webgpu_graph import bound_concat_inputs
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--checkpoint", type=Path, required=True)
-    p.add_argument("--config", type=Path, help="Only necessary for a checkpoint without saved configuration")
-    p.add_argument("--output", type=Path, required=True)
-    a = p.parse_args()
-    checkpoint = load_checkpoint(a.checkpoint)
+
+class CenterCropModel(torch.nn.Module):
+    """Wrap a Pixelarter network to emit the clamped center target tile."""
+
+    def __init__(self, model: torch.nn.Module, target_size: int) -> None:
+        super().__init__()
+        self.model = model
+        self.target_size = target_size
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.model(x)
+        top = (y.shape[-2] - self.target_size) // 2
+        left = (y.shape[-1] - self.target_size) // 2
+        return y[:, :, top : top + self.target_size, left : left + self.target_size].clamp(0, 1)
+
+
+def _extract_state_dict(checkpoint: dict[str, Any]) -> dict[str, torch.Tensor]:
+    """Support both full training checkpoints and exported weights.pth dictionaries."""
+    state = checkpoint.get("model_state_dict")
+    if isinstance(state, dict) and state:
+        return state
+    if checkpoint and all(isinstance(k, str) and isinstance(v, torch.Tensor) for k, v in checkpoint.items()):
+        return checkpoint
+    raise ValueError("Checkpoint contains neither 'model_state_dict' nor a flat tensor state_dict")
+
+
+def _resolve_model_spec(
+    checkpoint: dict[str, Any],
+    config_path: Path | None,
+    *,
+    model_name: str | None = None,
+    base_channels: int | None = None,
+    num_blocks: int | None = None,
+    input_size: int | None = None,
+    target_size: int | None = None,
+) -> tuple[ModelConfig, int, int]:
+    """Resolve model architecture and tile geometry from checkpoint, config file, or explicit flags."""
     saved = checkpoint.get("config")
     if is_dataclass(saved):
         saved = asdict(saved)
     if isinstance(saved, dict) and "model" in saved and "dataset" in saved:
         model_config = ModelConfig(**saved["model"])
-        n, t = saved["dataset"]["input_size"], saved["dataset"]["target_size"]
-        if a.config:
-            cfg = load_config(str(a.config))
+        n, t = int(saved["dataset"]["input_size"]), int(saved["dataset"]["target_size"])
+        if config_path is not None:
+            cfg = load_config(str(config_path))
             if cfg.model != model_config or (cfg.dataset.input_size, cfg.dataset.target_size) != (n, t):
                 raise ValueError("Explicit config does not match the checkpoint")
-    elif a.config:
-        cfg = load_config(str(a.config))
-        model_config = cfg.model
-        n, t = cfg.dataset.input_size, cfg.dataset.target_size
-    else:
-        raise ValueError("Checkpoint has no saved configuration; provide --config")
+        return model_config, n, t
+    if config_path is not None:
+        cfg = load_config(str(config_path))
+        return cfg.model, int(cfg.dataset.input_size), int(cfg.dataset.target_size)
+    if model_name is not None:
+        model_config = ModelConfig(
+            name=model_name,
+            base_channels=base_channels if base_channels is not None else 128,
+            num_blocks=num_blocks if num_blocks is not None else 16,
+        )
+        return model_config, input_size if input_size is not None else 64, target_size if target_size is not None else 16
+    raise ValueError("Checkpoint has no saved configuration; provide --config or --model-name")
+
+
+def _verify_onnx_parity(wrapper: torch.nn.Module, path: Path, sample_input: torch.Tensor) -> float:
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 4
+    session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+    max_error = 0.0
+    try:
+        samples = (sample_input, torch.zeros_like(sample_input), torch.ones_like(sample_input), torch.rand_like(sample_input))
+        for sample in samples:
+            expected = wrapper(sample).numpy()
+            actual = session.run(["output"], {"input": sample.numpy()})[0]
+            if not np.isfinite(actual).all():
+                raise ValueError("ONNX produced nonfinite values")
+            np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
+            max_error = max(max_error, float(np.max(np.abs(actual - expected))))
+    finally:
+        del session
+    return max_error
+
+
+def export_checkpoint(
+    checkpoint_path: Path,
+    output_dir: Path,
+    *,
+    config_path: Path | None = None,
+    model_name: str | None = None,
+    base_channels: int | None = None,
+    num_blocks: int | None = None,
+    input_size: int | None = None,
+    target_size: int | None = None,
+    epochs_completed: int | None = None,
+) -> dict[str, Any]:
+    """Export a checkpoint or weights.pth into WebGPU-ready ONNX, safetensors, and config.json."""
+    checkpoint = load_checkpoint(checkpoint_path)
+    model_config, n, t = _resolve_model_spec(
+        checkpoint,
+        config_path,
+        model_name=model_name,
+        base_channels=base_channels,
+        num_blocks=num_blocks,
+        input_size=input_size,
+        target_size=target_size,
+    )
     if model_config.head_type != "rgb" or model_config.in_channels != 3 or model_config.out_channels != 3:
         raise ValueError("The browser preview supports RGB restoration models only")
     if not 0 < t <= n <= 128:
         raise ValueError("Unsupported tile sizes")
+
     model = build_model(model_config)
-    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    model.load_state_dict(_extract_state_dict(checkpoint), strict=True)
     epoch = checkpoint.get("epoch")
     del checkpoint
     model.eval()
 
-    class Center(torch.nn.Module):
-        def __init__(self, model):
-            super().__init__()
-            self.model = model
-        def forward(self, x):
-            y = self.model(x)
-            top = (y.shape[-2] - t) // 2
-            left = (y.shape[-1] - t) // 2
-            return y[:, :, top:top+t, left:left+t].clamp(0, 1)
-
-    wrapper = Center(model).eval()
+    wrapper = CenterCropModel(model, t).eval()
     torch.set_num_threads(min(4, torch.get_num_threads()))
     torch.manual_seed(42)
-    x = torch.rand(1, 3, n, n)
-    a.output.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=a.output) as tmp:
-        tmp = Path(tmp)
-        path = tmp / "model.onnx"
+    sample_x = torch.rand(1, 3, n, n)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    with TemporaryDirectory(dir=output_dir) as tmp_str:
+        tmp = Path(tmp_str)
+        onnx_path = tmp / "model.onnx"
         with torch.no_grad():
-            torch.onnx.export(wrapper, x, str(path), input_names=["input"], output_names=["output"], opset_version=17, dynamo=False)
-            bound_concat_inputs(path)
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 4
-            s = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
-            max_error = 0.0
-            for sample in (x, torch.zeros_like(x), torch.ones_like(x), torch.rand_like(x)):
-                expected = wrapper(sample).numpy()
-                actual = s.run(["output"], {"input": sample.numpy()})[0]
-                if not np.isfinite(actual).all():
-                    raise ValueError("ONNX produced nonfinite values")
-                np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
-                max_error = max(max_error, float(np.max(np.abs(actual - expected))))
-            del s
+            torch.onnx.export(
+                wrapper,
+                sample_x,
+                str(onnx_path),
+                input_names=["input"],
+                output_names=["output"],
+                opset_version=17,
+                dynamo=False,
+            )
+            rewritten = bound_concat_inputs(onnx_path)
+            observed_max_concat = max_concat_inputs(onnx_path)
+            if observed_max_concat > MAX_CONCAT_INPUTS:
+                raise ValueError(f"ONNX Concat arity {observed_max_concat} exceeds WebGPU limit {MAX_CONCAT_INPUTS}")
+            max_error = _verify_onnx_parity(wrapper, onnx_path, sample_x)
+
         save_file({k: v.detach().cpu().contiguous().clone() for k, v in model.state_dict().items()}, str(tmp / "model.safetensors"))
-        config = {"model": asdict(model_config), "input_size": n, "target_size": t, "epoch": epoch if isinstance(epoch, int) else None,
-                  "epochs_completed": epoch + 1 if isinstance(epoch, int) else None,
-                  "onnx_opset": 17, "onnx_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                  "synthetic_cpu_check_max_abs_error": max_error}
+        resolved_epochs = epochs_completed if epochs_completed is not None else (epoch + 1 if isinstance(epoch, int) else None)
+        config = {
+            "model": asdict(model_config),
+            "input_size": n,
+            "target_size": t,
+            "epoch": epoch if isinstance(epoch, int) else (resolved_epochs - 1 if isinstance(resolved_epochs, int) else None),
+            "epochs_completed": resolved_epochs,
+            "onnx_opset": 17,
+            "onnx_sha256": hashlib.sha256(onnx_path.read_bytes()).hexdigest(),
+            "webgpu_max_concat_inputs": observed_max_concat,
+            "webgpu_graph_rewritten": rewritten,
+            "synthetic_cpu_check_max_abs_error": max_error,
+        }
         (tmp / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         for name in ("model.onnx", "model.safetensors", "config.json"):
-            (tmp / name).replace(a.output / name)
+            (tmp / name).replace(output_dir / name)
+    return config
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--config", type=Path, help="Only necessary for a checkpoint without saved configuration")
+    parser.add_argument("--model-name", type=str, help="Explicit architecture name when exporting weights.pth without config")
+    parser.add_argument("--base-channels", type=int, default=128)
+    parser.add_argument("--num-blocks", type=int, default=16)
+    parser.add_argument("--input-size", type=int, default=64)
+    parser.add_argument("--target-size", type=int, default=16)
+    parser.add_argument("--epochs-completed", type=int, help="Optional completed epoch count for weights.pth exports")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    config = export_checkpoint(
+        args.checkpoint,
+        args.output,
+        config_path=args.config,
+        model_name=args.model_name,
+        base_channels=args.base_channels,
+        num_blocks=args.num_blocks,
+        input_size=args.input_size,
+        target_size=args.target_size,
+        epochs_completed=args.epochs_completed,
+    )
     print(json.dumps(config, indent=2))
-    print("Export complete; synthetic PyTorch / ONNX CPU checks passed:", a.output)
+    print("Export complete; synthetic PyTorch / ONNX CPU checks passed:", args.output)
+
 
 if __name__ == "__main__":
     main()
