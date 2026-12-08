@@ -125,6 +125,16 @@ def _tiled_infer(
     return (canvas.clamp_(0, 1).permute(1, 2, 0).numpy() * 255).astype(np.uint8)
 
 
+def _normalize_curve_point(item: dict[str, Any]) -> dict[str, Any]:
+    point = dict(item)
+    components = point.get("loss_components")
+    if isinstance(components, dict):
+        for key, value in components.items():
+            if key not in point:
+                point[key] = value
+    return point
+
+
 def _read_training_curves(entry: ModelEntry) -> list[dict[str, Any]]:
     if not entry.training_metrics_path:
         return []
@@ -133,10 +143,11 @@ def _read_training_curves(entry: ModelEntry) -> list[dict[str, Any]]:
         return []
     raw = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(raw, list):
-        return raw
+        return [_normalize_curve_point(item) for item in raw if isinstance(item, dict)]
     if isinstance(raw, dict):
-        epochs = raw.get("epochs") or raw.get("history") or []
-        return list(epochs) if isinstance(epochs, list) else []
+        epochs = raw.get("epoch_history") or raw.get("epochs") or raw.get("history") or []
+        if isinstance(epochs, list):
+            return [_normalize_curve_point(item) for item in epochs if isinstance(item, dict)]
     return []
 
 
@@ -341,6 +352,7 @@ class LabRunner:
 
         ui_works: list[dict[str, Any]] = []
         regressions: list[dict[str, Any]] = []
+        pair_regressions: dict[str, list[dict[str, Any]]] = {}
         totals: dict[str, dict[str, list[float]]] = {m.alias: {} for m in registry.models}
         ab_totals = {
             "visible_pixels": 0,
@@ -371,10 +383,15 @@ class LabRunner:
                 np_totals,
                 px1_totals,
                 regressions,
+                pair_regressions,
             )
             ui_works.append(ui_card)
 
         regressions.sort(key=lambda r: r["a_right_b_wrong"], reverse=True)
+        top_pair_regressions: dict[str, list[dict[str, Any]]] = {}
+        for pair_key, items in pair_regressions.items():
+            items.sort(key=lambda r: (r["a_right_b_wrong"], -r["a_wrong_b_right"]), reverse=True)
+            top_pair_regressions[pair_key] = items[:20]
         leaderboard = self._build_paired_leaderboard(registry, totals, np_totals, px1_totals)
 
         ui_paired = {
@@ -385,6 +402,7 @@ class LabRunner:
             "leaderboard": leaderboard,
             "ab_summary": ab_totals,
             "top_regressions": regressions[:20],
+            "pair_regressions": top_pair_regressions,
             "works": ui_works,
         }
         dig_paired = {
@@ -410,6 +428,7 @@ class LabRunner:
         np_totals: dict[str, dict[str, int]],
         px1_totals: dict[str, dict[str, int]],
         regressions: list[dict[str, Any]],
+        pair_regressions: dict[str, list[dict[str, Any]]],
     ) -> dict[str, Any]:
         work_id = str(work["id"])
         target_rgba = np.asarray(work["target_rgba"], dtype=np.uint8)
@@ -480,6 +499,24 @@ class LabRunner:
                             "crop_path": f"crops/{crop_name}",
                         }
                     )
+
+            aliases = list(preds.keys())
+            for cand_a in aliases:
+                for cand_b in aliases:
+                    if cand_a == cand_b:
+                        continue
+                    pair_cmp = paired_ab_breakdown(preds[cand_a], preds[cand_b], target_rgb, vis)
+                    if pair_cmp["a_right_b_wrong"] > 0 or pair_cmp["a_wrong_b_right"] > 0:
+                        pair_regressions.setdefault(f"{cand_a}->{cand_b}", []).append(
+                            {
+                                "work_id": work_id,
+                                "title": work.get("title", work_id),
+                                "case": case_name,
+                                "a_right_b_wrong": pair_cmp["a_right_b_wrong"],
+                                "a_wrong_b_right": pair_cmp["a_wrong_b_right"],
+                                "visible_pixels": pair_cmp["visible_pixels"],
+                            }
+                        )
 
             ui_cases[case_name] = {
                 "input": _png_data_uri(input_rgb),
