@@ -251,13 +251,7 @@ class StructuralPixelartLoss(nn.Module):
 
 
 class HybridStructuralPixelartLoss(StructuralPixelartLoss):
-    """Hybrid MSE + structural regularizer (`structural_v2`).
-
-    Uses salience-weighted RGB MSE as the primary color core so palette projection stays
-    Bayes-optimal under heavy JPEG/blur uncertainty, while adding a structural neighbor-pair
-    and palette regularizer (0.09 * L_pair + 0.02 * L_pal) that suppresses unstructured
-    single-cell Medoid chatter on flat fills and preserves L(T, T) == 0 on 1px details.
-    """
+    """Hybrid MSE + structural regularizer (`structural_v2`)."""
 
     def __init__(
         self,
@@ -288,13 +282,7 @@ class HybridStructuralPixelartLoss(StructuralPixelartLoss):
 
 
 class CraftStructuralPixelartLoss(StructuralPixelartLoss):
-    """Stage 6 hybrid MSE + Oklab Charbonnier + stronger structural/palette anchor (`structural_v3`).
-
-    Combines salience-weighted RGB MSE (`0.75`) with smooth-L1 Oklab Charbonnier (`0.10`),
-    true 1px min-neighbor isolation (keeping `pal_gate = 1` active on high-contrast cluster edges
-    while still protecting isolated 1px dots), and stronger neighbor-pair (`0.15`) and palette
-    (`0.05`) anchors so discrete craft defects snap cleanly onto discrete colors.
-    """
+    """Stage 6 hybrid MSE + Oklab Charbonnier + stronger structural/palette anchor (`structural_v3`)."""
 
     def __init__(
         self,
@@ -331,3 +319,88 @@ class CraftStructuralPixelartLoss(StructuralPixelartLoss):
         return (
             salience * (self.rgb_mse_weight * rgb_mse + self.oklab_charb_weight * ok_charb)
         ).mean()
+
+
+class CraftFlatCoherentLoss(CraftStructuralPixelartLoss):
+    """Stage 7 loss (`structural_v4`): Stage 6 structural core + micro-scale flat-fill anti-dust anchor.
+
+    Adds a tight micro-Charbonnier (`flat_eps = 2e-4`) coherence penalty strictly across adjacent
+    4-neighbor pairs that share the exact same ground-truth color (`t_a == t_b`). Across any real
+    contour edge, checkerboard dither cell, or isolated 1px star/highlight (`t_a != t_b`), the
+    flatness mask vanishes identically (`0`), while subtle 2..5 RGB near-tone chatter inside flat
+    fills receives a crisp L1-like pull toward uniform color before palette quantization.
+    """
+
+    def __init__(
+        self,
+        *,
+        rgb_mse_weight: float = 0.75,
+        oklab_charb_weight: float = 0.10,
+        pair_weight: float = 0.15,
+        palette_weight: float = 0.05,
+        flat_coherence_weight: float = 0.08,
+        flat_eps: float = 2e-4,
+        detail_salience_boost: float = 1.5,
+        eps: float = 1e-3,
+    ) -> None:
+        super().__init__(
+            rgb_mse_weight=rgb_mse_weight,
+            oklab_charb_weight=oklab_charb_weight,
+            pair_weight=pair_weight,
+            palette_weight=palette_weight,
+            detail_salience_boost=detail_salience_boost,
+            eps=eps,
+        )
+        self.flat_coherence_weight = flat_coherence_weight
+        self.flat_eps = flat_eps
+
+    def _flat_pair_term(
+        self,
+        pred_rgb_diff: torch.Tensor,
+        pred_ok_diff: torch.Tensor,
+        tgt_rgb_a: torch.Tensor,
+        tgt_rgb_b: torch.Tensor,
+    ) -> torch.Tensor:
+        if pred_rgb_diff.numel() == 0:
+            return pred_rgb_diff.new_zeros(())
+        flat_mask = (tgt_rgb_a == tgt_rgb_b).all(dim=-1).to(dtype=pred_rgb_diff.dtype)
+        ok_micro = charbonnier_vec(pred_ok_diff, self.flat_eps)
+        rgb_micro = charbonnier_vec(pred_rgb_diff, self.flat_eps)
+        return (flat_mask * (ok_micro + 0.5 * rgb_micro)).mean()
+
+    def _compute_pair_and_palette(
+        self,
+        p_bhwc: torch.Tensor,
+        t_bhwc: torch.Tensor,
+        p_ok: torch.Tensor,
+        t_ok: torch.Tensor,
+        iso: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        l_pair_base, l_pal = super()._compute_pair_and_palette(p_bhwc, t_bhwc, p_ok, t_ok, iso)
+        _, h, w, _ = p_bhwc.shape
+        flat_terms: list[torch.Tensor] = []
+        if w >= 2:
+            flat_terms.append(
+                self._flat_pair_term(
+                    p_bhwc[:, :, 1:] - p_bhwc[:, :, :-1],
+                    p_ok[:, :, 1:] - p_ok[:, :, :-1],
+                    t_bhwc[:, :, 1:],
+                    t_bhwc[:, :, :-1],
+                )
+            )
+        if h >= 2:
+            flat_terms.append(
+                self._flat_pair_term(
+                    p_bhwc[:, 1:, :] - p_bhwc[:, :-1, :],
+                    p_ok[:, 1:, :] - p_ok[:, :-1, :],
+                    t_bhwc[:, 1:, :],
+                    t_bhwc[:, :-1, :],
+                )
+            )
+        if not flat_terms or self.pair_weight <= 0.0:
+            return l_pair_base, l_pal
+        l_flat = torch.stack(flat_terms).mean()
+        # Fold scaled flat coherence into l_pair so total == l_pixel + pair_weight * l_pair + ...
+        # while preserving the bounded {"pixel", "pair", "pal", "mse"} timing schema keys.
+        l_pair_combined = l_pair_base + (self.flat_coherence_weight / self.pair_weight) * l_flat
+        return l_pair_combined, l_pal

@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -16,6 +17,7 @@ from ..data.dataset import PixelartDataset
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
 from .structural_loss import (
+    CraftFlatCoherentLoss,
     CraftStructuralPixelartLoss,
     HybridStructuralPixelartLoss,
     StructuralPixelartLoss,
@@ -23,6 +25,8 @@ from .structural_loss import (
 
 LATEST_CHECKPOINT = "latest_model.pth"
 TRAINING_METRICS_FILE = "training_metrics.json"
+SELF_REFINE_EVERY_N_STEPS = 4
+SELF_REFINE_IDEMPOTENCY_WEIGHT = 0.15
 
 
 def cosine_lr(training: TrainingConfig, epoch: int) -> float:
@@ -274,6 +278,9 @@ def _build_criterion(config: Config, device: torch.device) -> tuple[nn.Module, S
     if config.training.loss == "structural_v3":
         structural = CraftStructuralPixelartLoss().to(device)
         return structural, structural
+    if config.training.loss == "structural_v4":
+        structural = CraftFlatCoherentLoss().to(device)
+        return structural, structural
     if config.training.loss == "l1":
         return nn.L1Loss(), None
     return nn.MSELoss(), None
@@ -327,6 +334,38 @@ def _sample_batch_polish_strength(
     return s
 
 
+def _build_second_pass_input(
+    model: nn.Module,
+    inputs: torch.Tensor,
+    *,
+    use_amp: bool,
+    amp_dtype: torch.dtype | None,
+) -> torch.Tensor:
+    """Run detached Pass 1 at s=1.0, quantize to 8-bit RGB, and reflect outer context rim."""
+    with torch.no_grad():
+        with torch.amp.autocast(device_type=inputs.device.type, dtype=amp_dtype, enabled=use_amp):
+            pass1 = model(inputs, polish_strength=1.0)
+        pass1_q = (pass1.float().clamp(0.0, 1.0) * 255.0).round().div_(255.0)
+        _, _, h, w = pass1_q.shape
+        rim = min(8, (min(h, w) - 1) // 4)
+        if rim > 0 and min(h, w) > 2 * rim + 2:
+            core = pass1_q[:, :, rim : h - rim, rim : w - rim]
+            pass1_q = F.pad(core, (rim, rim, rim, rim), mode="reflect")
+    return pass1_q
+
+
+def _settled_idempotency_penalty(
+    cropped_pass2: torch.Tensor,
+    cropped_pass1_q: torch.Tensor,
+    targets: torch.Tensor,
+) -> torch.Tensor:
+    """Anchor Pass 2 to Pass 1 on pixels where Pass 1 already landed within 1.5/255 of target."""
+    settled = (
+        (cropped_pass1_q - targets).abs().amax(dim=1, keepdim=True) < (1.5 / 255.0)
+    ).to(dtype=cropped_pass2.dtype)
+    return SELF_REFINE_IDEMPOTENCY_WEIGHT * (settled * (cropped_pass2 - cropped_pass1_q).abs()).mean()
+
+
 def _run_epoch(
     model: nn.Module,
     trainable_params: list[nn.Parameter],
@@ -348,6 +387,7 @@ def _run_epoch(
     comp_sums: dict[str, float] = {}
     use_amp = amp_dtype is not None
     uses_polish = bool(getattr(model, "supports_polish_strength", False))
+    uses_self_refine = uses_polish and isinstance(structural_criterion, CraftFlatCoherentLoss)
     progress_bar = tqdm(dataloader, desc=epoch_desc)
     for i, (inputs, targets) in enumerate(progress_bar):
         inputs = inputs.to(device, non_blocking=non_blocking)
@@ -357,13 +397,22 @@ def _run_epoch(
         in_hs = (in_h - th) // 2
         in_ws = (in_w - tw) // 2
 
+        do_second_pass = uses_self_refine and (
+            (i + 1) % SELF_REFINE_EVERY_N_STEPS == 0 or (len(dataloader) == 1 and i == 0)
+        )
+        active_inputs = (
+            _build_second_pass_input(model, inputs, use_amp=use_amp, amp_dtype=amp_dtype)
+            if (uses_self_refine and (i + 1) % SELF_REFINE_EVERY_N_STEPS == 0)
+            else inputs
+        )
+
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             if uses_polish:
-                s_batch = _sample_batch_polish_strength(inputs, targets, in_hs, in_ws, th, tw)
-                outputs = model(inputs, polish_strength=s_batch)
+                s_batch = _sample_batch_polish_strength(active_inputs, targets, in_hs, in_ws, th, tw)
+                outputs = model(active_inputs, polish_strength=s_batch)
             else:
-                outputs = model(inputs)
+                outputs = model(active_inputs)
 
         _, _, h, w = outputs.shape
         h_start = (h - th) // 2
@@ -372,6 +421,9 @@ def _run_epoch(
 
         if structural_criterion is not None:
             loss, batch_comps = structural_criterion.forward_with_components(cropped, targets)
+            if do_second_pass and active_inputs is not inputs:
+                crop1_q = active_inputs[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
+                loss = loss + _settled_idempotency_penalty(cropped, crop1_q, targets)
             for k, v in batch_comps.items():
                 comp_sums[k] = comp_sums.get(k, 0.0) + v
         else:

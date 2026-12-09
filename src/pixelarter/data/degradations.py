@@ -6,13 +6,14 @@ import torch
 import torchvision.transforms.functional as F
 from PIL import Image, ImageFilter
 
-from .pseudo_pixelart import apply_pseudo_pixelart_defects
+from .pseudo_pixelart import apply_pseudo_pixelart_defects, apply_pseudo_pixelart_v2_defects
 
 _SPARSE_REPLACEMENT_PROBS = {
     "near_pixelart_v2": 0.15,
     "near_pixelart_v3": 0.08,
     "near_pixelart_v4": 0.08,
     "pseudo_pixelart_v1": 0.06,
+    "pseudo_pixelart_v2": 0.06,
 }
 _RESCALE_PROBS = {
     "near_pixelart_rescale_v1": 0.30,
@@ -20,6 +21,7 @@ _RESCALE_PROBS = {
     "near_pixelart_v3": 0.24,
     "near_pixelart_v4": 0.25,
     "pseudo_pixelart_v1": 0.12,
+    "pseudo_pixelart_v2": 0.12,
 }
 _QUASI_GRID_SPECS: tuple[tuple[int, int], ...] = (
     (2, 2),
@@ -150,7 +152,6 @@ def _apply_smooth_raster_drift(img: Image.Image, max_amp: float = 6.5) -> Image.
         [random.uniform(-amp, amp) for _ in range(coarse_h * coarse_w * 3)],
         dtype=np.float32,
     ).reshape(coarse_h, coarse_w, 3)
-    # Bilinearly upsample shifted positive field via Pillow for fast smooth interpolation.
     shifted = np.clip(np.rint(rng + 128.0), 0, 255).astype(np.uint8)
     up = Image.fromarray(shifted, mode="RGB").resize((w, h), Image.Resampling.BILINEAR)
     drift = np.asarray(up, dtype=np.int16) - 128
@@ -165,7 +166,6 @@ def _quasi_medoid_v4(img: Image.Image, *, max_jpeg_quality: int = 90) -> Image.I
     """
     w, h = img.size
     cell_size, sample_side = random.choice(_QUASI_GRID_SPECS)
-    # Keep high-res temporary bounded when degrading large MCU subwindows.
     if max(w, h) * cell_size > 768 and cell_size > 4:
         cell_size, sample_side = 4, 4
 
@@ -224,7 +224,13 @@ class DegradationPipeline:
         return bool(
             self.cfg.enabled
             and getattr(self.cfg, "profile", None)
-            in ("near_pixelart_v2", "near_pixelart_v3", "near_pixelart_v4", "pseudo_pixelart_v1")
+            in (
+                "near_pixelart_v2",
+                "near_pixelart_v3",
+                "near_pixelart_v4",
+                "pseudo_pixelart_v1",
+                "pseudo_pixelart_v2",
+            )
         )
 
     def uses_reflect_mcu_context(self) -> bool:
@@ -232,7 +238,7 @@ class DegradationPipeline:
         return bool(
             self.cfg.enabled
             and getattr(self.cfg, "profile", None)
-            in ("near_pixelart_v3", "near_pixelart_v4", "pseudo_pixelart_v1")
+            in ("near_pixelart_v3", "near_pixelart_v4", "pseudo_pixelart_v1", "pseudo_pixelart_v2")
         )
 
     def sample_rescale_size(self, size: tuple[int, int]) -> tuple[int, int] | None:
@@ -242,7 +248,6 @@ class DegradationPipeline:
         if not self.cfg.enabled or rescale_prob <= 0.0:
             return None
         width, height = size
-        # Below 20 cells even a one-cell reduction exceeds 5%.
         if max(size) < 20 or random.random() >= rescale_prob:
             return None
         if min(size) >= 20:
@@ -251,7 +256,6 @@ class DegradationPipeline:
             axes = "x" if width >= 20 else "y"
 
         def shrink(length: int) -> int:
-            # Integer losses from ceil(2% of length) through floor(5% of length).
             return length - random.randint((length + 49) // 50, length // 20)
 
         return (shrink(width) if "x" in axes else width, shrink(height) if "y" in axes else height)
@@ -265,7 +269,10 @@ class DegradationPipeline:
             quality = random.randint(65, 88)
             subsampling = 2 if random.random() < 0.75 else 0
             return _jpeg(resampled, quality, subsampling=subsampling)
-        if profile in ("near_pixelart_v4", "pseudo_pixelart_v1") and random.random() < 0.12:
+        if (
+            profile in ("near_pixelart_v4", "pseudo_pixelart_v1", "pseudo_pixelart_v2")
+            and random.random() < 0.12
+        ):
             quality = random.randint(72, 95)
             subsampling = 2 if random.random() < 0.75 else 0
             return _jpeg(resampled, quality, subsampling=subsampling)
@@ -294,6 +301,8 @@ class DegradationPipeline:
             return self._near_pixelart_v4(img)
         if profile == "pseudo_pixelart_v1":
             return self._pseudo_pixelart_v1(img)
+        if profile == "pseudo_pixelart_v2":
+            return self._pseudo_pixelart_v2(img)
         if profile == "clean_weak_mix":
             return self._clean_weak_mix(img)
         if profile == "restoration_v1":
@@ -346,10 +355,6 @@ class DegradationPipeline:
     def _near_pixelart_v3(self, img: Image.Image) -> Image.Image:
         """
         Stage 4 native-1x-grid mix emphasizing compound blur+JPEG and truthful MCU phase.
-
-        12% clean, 20% Gaussian blur (0.40..0.95 px), 26% harsh JPEG (quality 50..85,
-        75% 4:2:0 / 25% 4:4:4), and 42% compound Gaussian blur (0.35..0.85 px) + harsh JPEG
-        (quality 52..82, 85% 4:2:0 / 15% 4:4:4) with 25% arbitrary 16x16 sub-MCU crop phase.
         """
         draw = random.random()
         if draw < 0.12:
@@ -372,12 +377,6 @@ class DegradationPipeline:
     def _near_pixelart_v4(self, img: Image.Image) -> Image.Image:
         """
         Stage 5 balanced 1x + k× quasi-pixel-art Medoid/Mean grid degradation mix.
-
-        18% clean (restoring strict flat-fill identity & f(f(x)) idempotency),
-        18% 1x Gaussian blur (0.38..0.95 px),
-        20% 1x harsh JPEG (quality 50..85, 75% 4:2:0 / 25% 4:4:4, MCU phase),
-        20% 1x compound blur + harsh JPEG (0.35..0.85 px + quality 52..84, MCU phase),
-        and 24% k× raster upscale + edge softness/drift + high-res JPEG -> Medoid/Mean 1x grid.
         """
         draw = random.random()
         if draw < 0.18:
@@ -401,14 +400,6 @@ class DegradationPipeline:
     def _pseudo_pixelart_v1(self, img: Image.Image) -> Image.Image:
         """
         Stage 6 discrete pseudo-pixel-art craft polishing mix (`pseudo_pixelart_v1`).
-
-        12% untouched clean ground truth (anchoring identity across s in [0, 1]),
-        10% classic Stage 5 raster/grid degradations (`_near_pixelart_v4`),
-        and 78% discrete sharp pseudo-pixel-art craft flaws (cluster encroachments, L-doubles
-        & jaggies, muddy AA/pillow-banding, broken dithering & Medoid chatter), of which:
-          - 50% remain razor-sharp (breaking blur-only activation bias),
-          - 35% chain through k× upscale + drift + JPEG (Q55..95) -> Medoid/Mean 1x grid,
-          - 15% chain through mild 1x JPEG (Q70..95) or soft 1x halo.
         """
         draw = random.random()
         if draw < 0.12:
@@ -426,14 +417,43 @@ class DegradationPipeline:
             pseudo = pseudo.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.30, 0.62)))
         quality = random.randint(70, 95)
         subsampling = 2 if random.random() < 0.75 else 0
-        return _jpeg_with_phase(pseudo, quality, subsampling=subsampling, phase=_sample_v3_jpeg_phase())
+        return _jpeg_with_phase(
+            pseudo, quality, subsampling=subsampling, phase=_sample_v3_jpeg_phase()
+        )
+
+    def _pseudo_pixelart_v2(self, img: Image.Image) -> Image.Image:
+        """
+        Stage 7 anisotropic contour attractors, flat-fill near-tone dust, and craft mix (`pseudo_pixelart_v2`).
+
+        14% untouched clean ground truth (anchoring fixed-point identity across s in [0, 1]),
+        12% classic Stage 5 raster/grid degradations (`_near_pixelart_v4`),
+        and 74% Stage 7 attractor + near-tone dust + discrete craft flaws (with strict 1px lock),
+        of which 48% stay razor-sharp, 36% chain through k× upscale + drift + JPEG -> Medoid/Mean,
+        and 16% chain through mild 1x halo + JPEG.
+        """
+        draw = random.random()
+        if draw < 0.14:
+            return img
+        if draw < 0.26:
+            return self._near_pixelart_v4(img)
+
+        pseudo = apply_pseudo_pixelart_v2_defects(img)
+        tail = random.random()
+        if tail < 0.48:
+            return pseudo
+        if tail < 0.84:
+            return _quasi_medoid_v4(pseudo, max_jpeg_quality=95)
+        if random.random() < 0.45:
+            pseudo = pseudo.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.28, 0.60)))
+        quality = random.randint(68, 95)
+        subsampling = 2 if random.random() < 0.75 else 0
+        return _jpeg_with_phase(
+            pseudo, quality, subsampling=subsampling, phase=_sample_v3_jpeg_phase()
+        )
 
     def _restoration_v1(self, img: Image.Image) -> Image.Image:
         """
         Physically grounded degradation mix for 1x-grid pixel art restoration.
-
-        Omits hue rotation and blind subpixel affine shifts that force MSE models
-        into spatial/color averaging.
         """
         draw = random.random()
         if draw < 0.20:
@@ -453,7 +473,6 @@ class DegradationPipeline:
             subsampling = 2 if random.random() < 0.5 else 0
             return _jpeg(img, quality, subsampling=subsampling)
 
-        # Mild compound degradation: soft blur or mild rescale + JPEG + optional light noise.
         if random.random() < 0.5:
             out = img.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.3, 0.6)))
         else:
@@ -472,25 +491,20 @@ class DegradationPipeline:
         return out
 
     def _baseline(self, img):
-        # 1. Scaling degradation (simulate upscaled pixel art with artifacts)
         scale = random.uniform(self.cfg.scale_range[0], self.cfg.scale_range[1])
         w, h = img.size
         new_w, new_h = max(1, int(w / scale)), max(1, int(h / scale))
 
-        # Downscale
         down_method = random.choice(self.resample_methods)
         img_down = img.resize((new_w, new_h), resample=down_method)
 
-        # Upscale back to original size (adds scaling artifacts)
         up_method = random.choice([Image.Resampling.BILINEAR, Image.Resampling.BICUBIC])
         img = img_down.resize((w, h), resample=up_method)
 
-        # 2. Blur (anti-aliasing-like effect)
         if random.random() < self.cfg.blur_prob:
             radius = random.uniform(0.1, 1.0)
             img = img.filter(ImageFilter.GaussianBlur(radius))
 
-        # 3. Subpixel shift
         if random.random() < self.cfg.shift_prob:
             dx = random.uniform(-0.5, 0.5)
             dy = random.uniform(-0.5, 0.5)
@@ -501,7 +515,6 @@ class DegradationPipeline:
                 resample=Image.Resampling.BILINEAR,
             )
 
-        # 4. Color jitter / palette drift
         if self.cfg.color_jitter_strength > 0:
             b = random.uniform(
                 max(0, 1 - self.cfg.color_jitter_strength), 1 + self.cfg.color_jitter_strength
@@ -517,12 +530,10 @@ class DegradationPipeline:
             t_img = F.adjust_hue(t_img, h_f)
             img = F.to_pil_image(t_img)
 
-        # 5. JPEG-like artifact
         if random.random() < self.cfg.jpeg_prob:
             quality = random.randint(60, 95)
             img = _jpeg(img, quality)
 
-        # 6. Noise
         noise_var = random.uniform(self.cfg.noise_var_range[0], self.cfg.noise_var_range[1])
         if noise_var > 0:
             t_img = F.to_tensor(img)
