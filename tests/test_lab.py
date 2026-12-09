@@ -412,3 +412,163 @@ def test_paired_regressions_include_both_directions_and_blind_ui_hides_selectors
     html = (lab_dir / "index.html").read_text(encoding="utf-8")
     assert "syncModelSelectors" in html
     assert "P.pair_regressions" in html
+
+
+def test_default_compact_calib43_works_are_valid_and_cover_all_families() -> None:
+    from importlib.resources import files
+
+    from pixelarter.calib45.evaluator import CASES
+    from pixelarter.lab.paired import DEFAULT_COMPACT_CALIB43_WORKS, DEFAULT_COMPACT_CASES
+
+    manifest = json.loads(files("pixelarter.calib43").joinpath("benchmark.json").read_bytes())
+    valid_ids = set(manifest["works"])
+    assert len(DEFAULT_COMPACT_CALIB43_WORKS) == len(set(DEFAULT_COMPACT_CALIB43_WORKS)) == 12
+    assert set(DEFAULT_COMPACT_CALIB43_WORKS).issubset(valid_ids)
+    families = {wid.split("__")[0] for wid in DEFAULT_COMPACT_CALIB43_WORKS}
+    assert families == {
+        "cavestory-nx",
+        "cdda-retrodays",
+        "gbstudio-retro",
+        "opengfx-iso",
+        "opensurge-16bit",
+    }
+    assert set(DEFAULT_COMPACT_CASES).issubset(set(CASES))
+
+
+def test_paired_suite_auto_publish_and_cache_reuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pixelarter.lab import paired as paired_mod
+    from pixelarter.lab.paired import write_paired_suite_manifest
+
+    lab_dir = tmp_path / "lab"
+    lab_dir.mkdir()
+    w_a = tmp_path / "mA.pth"
+    w_b = tmp_path / "mB.pth"
+    _make_tiny_checkpoint(w_a, seed=1)
+    _make_tiny_checkpoint(w_b, seed=2)
+
+    reg = ModelRegistry(
+        models=[
+            ModelEntry(
+                alias="mA",
+                job_id="11111111-1111-1111-1111-111111111111",
+                role="champion",
+                architecture="residual_cnn",
+                base_channels=8,
+                num_blocks=1,
+                input_size=16,
+                target_size=8,
+                weights_path=str(w_a),
+            ),
+            ModelEntry(
+                alias="mB",
+                job_id="22222222-2222-2222-2222-222222222222",
+                role="candidate",
+                architecture="residual_cnn",
+                base_channels=8,
+                num_blocks=1,
+                input_size=16,
+                target_size=8,
+                weights_path=str(w_b),
+            ),
+        ],
+        default_a="mA",
+        default_b="mB",
+    )
+    reg.save(lab_dir / "models.json")
+
+    fake_archive = tmp_path / "fake-calib45.zip"
+    fake_archive.write_bytes(b"mock-calib45-archive")
+
+    rgba = np.zeros((8, 8, 4), dtype=np.uint8)
+    rgba[:, :, 3] = 255
+    rgba[2:6, 2:6, :3] = [200, 50, 50]
+    rgba[3, 3, :3] = [40, 200, 80]
+    vis = rgba[:, :, 3] != 0
+    palette = np.array([[0, 0, 0], [200, 50, 50], [40, 200, 80]], dtype=np.int32)
+    clean_rgb = rgba[:, :, :3].copy()
+    noisy_rgb = np.clip(clean_rgb.astype(np.int16) + 15, 0, 255).astype(np.uint8)
+    fake_works = [
+        (
+            {"id": "demo__sprite", "title": "Demo Sprite", "artist": "Test"},
+            rgba,
+            vis,
+            palette,
+            {"clean": clean_rgb, "xy": noisy_rgb},
+        )
+    ]
+    monkeypatch.setattr(paired_mod, "load_calib45_works", lambda _path: fake_works)
+
+    write_paired_suite_manifest(
+        fake_archive,
+        lab_dir / "paired_suite.json",
+        benchmark="calib45",
+        preset="compact",
+        work_ids=["demo__sprite"],
+        cases=["clean", "xy"],
+    )
+
+    runner1 = LabRunner(lab_dir, device="cpu", batch_size=4)
+    stats1 = runner1.publish(reg)
+    assert stats1.model_forward_calls == 4  # 2 models × 2 cases
+    digest = json.loads((lab_dir / "ai_digest.json").read_text(encoding="utf-8"))
+    assert digest["paired"] is not None
+    assert digest["paired"]["benchmark"] == "calib45"
+    assert len(digest["paired"]["leaderboard"]) == 2
+    assert set(digest["paired"]["leaderboard"][0]["cases"].keys()) == {"clean", "xy"}
+
+    # Second publish reuses two-level cache with zero forward passes.
+    runner2 = LabRunner(lab_dir, device="cpu", batch_size=4)
+    stats2 = runner2.publish(reg)
+    assert stats2.model_forward_calls == 0
+    assert stats2.raw_hits == 4
+    assert stats2.proj_hits == 4
+
+
+def test_paired_suite_rejects_tampered_sha_and_unknown_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixelarter.lab import paired as paired_mod
+    from pixelarter.lab.paired import load_paired_suite, write_paired_suite_manifest
+
+    fake_archive = tmp_path / "fake-calib45.zip"
+    fake_archive.write_bytes(b"original")
+    suite_path = tmp_path / "paired_suite.json"
+    write_paired_suite_manifest(
+        fake_archive,
+        suite_path,
+        benchmark="calib45",
+        preset="compact",
+        work_ids=["w1"],
+        cases=["clean"],
+    )
+
+    # Tampered archive SHA fails fast.
+    fake_archive.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_paired_suite(suite_path)
+
+    # Restore archive, test unknown work_id and unknown case.
+    fake_archive.write_bytes(b"original")
+    rgba = np.zeros((4, 4, 4), dtype=np.uint8)
+    rgba[:, :, 3] = 255
+    monkeypatch.setattr(
+        paired_mod,
+        "load_calib45_works",
+        lambda _p: [({"id": "other"}, rgba, rgba[:, :, 3] != 0, np.zeros((1, 3), dtype=np.int32), {"clean": rgba[:, :, :3]})],
+    )
+    with pytest.raises(ValueError, match="Unknown paired work_ids"):
+        load_paired_suite(suite_path)
+
+    bad_case_suite = tmp_path / "bad_case.json"
+    bad_case_suite.write_text(
+        json.dumps(
+            {
+                "benchmark": "calib45",
+                "archive_path": str(fake_archive),
+                "cases": ["not_a_case"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unknown paired cases"):
+        load_paired_suite(bad_case_suite)

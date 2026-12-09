@@ -30,6 +30,7 @@ from pixelarter.lab.metrics import (
     wild_model_metrics,
     worst_window_hotspot,
 )
+from pixelarter.lab.paired import load_paired_suite
 from pixelarter.lab.registry import (
     ModelEntry,
     ModelRegistry,
@@ -585,9 +586,20 @@ class LabRunner:
         paired_digest: dict[str, Any] | None = None,
         wild_ui: list[dict[str, Any]] | None = None,
         wild_digest: dict[str, Any] | None = None,
+        auto_paired: bool = True,
     ) -> BuildStats:
         """Atomically publish `index.html`, `lab-data.js`, and `ai_digest.json`."""
         self.lab_dir.mkdir(parents=True, exist_ok=True)
+        if paired_ui is None and paired_digest is None and auto_paired:
+            paired_path = self.lab_dir / "paired_suite.json"
+            if paired_path.is_file():
+                benchmark_name, benchmark_sha256, paired_works = load_paired_suite(paired_path)
+                paired_ui, paired_digest = self.evaluate_paired_cases(
+                    registry,
+                    paired_works,
+                    benchmark_name=benchmark_name,
+                    benchmark_sha256=benchmark_sha256,
+                )
         alias_a, alias_b = registry.resolve_ab()
         curves = {m.alias: _read_training_curves(m) for m in registry.models}
         now = datetime.now(UTC).isoformat()
