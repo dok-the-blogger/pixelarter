@@ -21,12 +21,20 @@ from pixelarter.lab.metrics import (
     wild_model_metrics,
     worst_window_hotspot,
 )
+from pixelarter.lab.paired import (
+    DEFAULT_COMPACT_CALIB43_WORKS,
+    DEFAULT_COMPACT_CASES,
+    load_paired_suite,
+    write_paired_suite_manifest,
+)
 from pixelarter.lab.registry import ModelEntry, ModelRegistry
 from pixelarter.lab.runner import BuildStats, LabRunner
 from pixelarter.lab.wild import import_wild_manifest, sample_grid_from_source
 
 __all__ = [
     "BuildStats",
+    "DEFAULT_COMPACT_CALIB43_WORKS",
+    "DEFAULT_COMPACT_CASES",
     "LabRunner",
     "ModelEntry",
     "ModelRegistry",
@@ -41,6 +49,7 @@ __all__ = [
     "hash_palette_ordered",
     "hash_rgb_bytes",
     "import_wild_manifest",
+    "load_paired_suite",
     "paired_ab_breakdown",
     "paired_single_pixel_summary",
     "paired_vs_nearest_palette",
@@ -49,4 +58,5 @@ __all__ = [
     "wild_ab_diff",
     "wild_model_metrics",
     "worst_window_hotspot",
+    "write_paired_suite_manifest",
 ]

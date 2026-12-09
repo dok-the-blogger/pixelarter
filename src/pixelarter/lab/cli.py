@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from pixelarter.lab.paired import load_paired_suite, write_paired_suite_manifest
 from pixelarter.lab.registry import ModelEntry, ModelRegistry
 from pixelarter.lab.runner import LabRunner
 from pixelarter.lab.wild import import_wild_manifest
@@ -52,6 +53,21 @@ def cmd_lab_import_wild(args: argparse.Namespace) -> None:
     print(f"Imported {len(suite['works'])} wild works into {out_path}")
 
 
+def cmd_lab_import_paired(args: argparse.Namespace) -> None:
+    lab_dir = Path(args.lab_dir)
+    out_path = lab_dir / "paired_suite.json"
+    manifest = write_paired_suite_manifest(
+        Path(args.archive),
+        out_path,
+        benchmark=args.benchmark,
+        preset=args.preset,
+    )
+    print(
+        f"Configured paired suite ({manifest['benchmark']}, preset={manifest['preset']}, "
+        f"{len(manifest['work_ids']) or 'all'} works × {len(manifest['cases'])} cases) in {out_path}"
+    )
+
+
 def cmd_lab_build(args: argparse.Namespace) -> None:
     lab_dir = Path(args.lab_dir)
     runner = LabRunner(lab_dir, device=args.device, batch_size=args.batch_size)
@@ -66,7 +82,29 @@ def cmd_lab_build(args: argparse.Namespace) -> None:
             registry, wild_suite, run_idempotency=not args.skip_idempotency
         )
 
-    stats = runner.publish(registry, wild_ui=wild_ui, wild_digest=wild_digest)
+    paired_ui = None
+    paired_digest = None
+    if not args.skip_paired:
+        paired_path = (
+            Path(args.paired_suite) if args.paired_suite else (lab_dir / "paired_suite.json")
+        )
+        if paired_path.is_file():
+            benchmark_name, benchmark_sha256, paired_works = load_paired_suite(paired_path)
+            paired_ui, paired_digest = runner.evaluate_paired_cases(
+                registry,
+                paired_works,
+                benchmark_name=benchmark_name,
+                benchmark_sha256=benchmark_sha256,
+            )
+
+    stats = runner.publish(
+        registry,
+        paired_ui=paired_ui,
+        paired_digest=paired_digest,
+        wild_ui=wild_ui,
+        wild_digest=wild_digest,
+        auto_paired=not args.skip_paired,
+    )
     print(json.dumps(stats.__dict__, ensure_ascii=False, indent=2))
 
 
@@ -103,9 +141,18 @@ def register_lab_subcommands(subparsers: argparse._SubParsersAction) -> None:
     imp.add_argument("--manifest", type=Path, required=True)
     imp.set_defaults(func=cmd_lab_import_wild)
 
+    imp_p = lab_sub.add_parser("import-paired", help="Create lab/paired_suite.json pointing to a calib43/calib45 archive")
+    imp_p.add_argument("--lab-dir", type=Path, required=True)
+    imp_p.add_argument("--archive", type=Path, required=True)
+    imp_p.add_argument("--benchmark", choices=("calib43", "calib45"), default="calib43")
+    imp_p.add_argument("--preset", choices=("compact", "full"), default="compact")
+    imp_p.set_defaults(func=cmd_lab_import_paired)
+
     bld = lab_sub.add_parser("build", help="Incrementally evaluate missing cache entries and publish lab UI")
     bld.add_argument("--lab-dir", type=Path, required=True)
     bld.add_argument("--wild-suite", type=Path)
+    bld.add_argument("--paired-suite", type=Path)
+    bld.add_argument("--skip-paired", action="store_true")
     bld.add_argument("--device", choices=("cpu", "cuda"))
     bld.add_argument("--batch-size", type=int, default=16)
     bld.add_argument("--skip-idempotency", action="store_true")
