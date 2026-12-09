@@ -4,10 +4,16 @@ from ..config import ModelConfig
 from .baseline import BaselineCNN
 from .context_residual import ContextResidualCNN
 from .gated_residual import GatedResidualCNN
+from .polished_gated import PolishedGatedCNN
 from .residual import ResidualCNN
 
 BASELINE_MODEL_NAMES = ("baseline_unet", "baseline_cnn")
-RESIDUAL_MODEL_NAMES = ("residual_cnn", "context_residual_cnn", "gated_residual_cnn")
+RESIDUAL_MODEL_NAMES = (
+    "residual_cnn",
+    "context_residual_cnn",
+    "gated_residual_cnn",
+    "polished_gated_cnn",
+)
 SUPPORTED_MODEL_NAMES = (*BASELINE_MODEL_NAMES, *RESIDUAL_MODEL_NAMES)
 
 
@@ -44,6 +50,14 @@ def build_model(model_config: ModelConfig) -> nn.Module:
         )
     if arch == "gated_residual_cnn":
         return GatedResidualCNN(
+            in_channels=model_config.in_channels,
+            base_channels=base_channels,
+            out_channels=model_config.out_channels,
+            num_blocks=num_blocks,
+            head_type=model_config.head_type,
+        )
+    if arch == "polished_gated_cnn":
+        return PolishedGatedCNN(
             in_channels=model_config.in_channels,
             base_channels=base_channels,
             out_channels=model_config.out_channels,

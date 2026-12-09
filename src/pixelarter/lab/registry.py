@@ -65,15 +65,21 @@ class ModelEntry:
     training_metrics_path: str = ""
     notes: str = ""
     added_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    polish_strength: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        if payload.get("polish_strength") is None:
+            payload.pop("polish_strength", None)
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ModelEntry:
         role = data.get("role", "candidate")
         if role not in VALID_ROLES:
             raise ValueError(f"Unsupported model role: {role!r}")
+        raw_polish = data.get("polish_strength")
+        polish_val = None if raw_polish is None else float(raw_polish)
         return cls(
             alias=str(data["alias"]),
             job_id=str(data["job_id"]),
@@ -94,6 +100,7 @@ class ModelEntry:
             training_metrics_path=str(data.get("training_metrics_path", "")),
             notes=str(data.get("notes", "")),
             added_at=str(data.get("added_at", datetime.now(UTC).isoformat())),
+            polish_strength=polish_val,
         )
 
 

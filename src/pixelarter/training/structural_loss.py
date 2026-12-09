@@ -66,6 +66,31 @@ def target_isolation_map(tgt_ok_bhwc: torch.Tensor, contrast_ref: float = 0.20) 
     return (mean_contrast / contrast_ref).clamp(0.0, 1.0).square()
 
 
+def true_single_pixel_isolation_map(
+    tgt_ok_bhwc: torch.Tensor, contrast_ref: float = 0.12
+) -> torch.Tensor:
+    """True 1px isolation score in [0, 1]: 1 on isolated 1px dots, 0 on multi-pixel cluster edges.
+
+    Uses the minimum Oklab distance across all 8 neighbors rather than the mean, so high-contrast
+    contour edges (which share exact color with >=1 neighbor, min distance == 0) remain subject to
+    palette anti-mud anchoring (`pal_gate = 1`), while true isolated 1px accents (`min > 0`) stay
+    protected (`pal_gate = 0`) and receive full salience boost.
+    """
+    b, h, w, _ = tgt_ok_bhwc.shape
+    if h <= 1 and w <= 1:
+        return torch.zeros((b, h, w), device=tgt_ok_bhwc.device, dtype=tgt_ok_bhwc.dtype)
+    x = tgt_ok_bhwc.detach().permute(0, 3, 1, 2)
+    padded = F.pad(x, (1, 1, 1, 1), mode="replicate")
+    neighbors = torch.stack(
+        [padded[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w] for dy, dx in _NEIGHBOR_SHIFTS],
+        dim=1,
+    )
+    min_contrast = (
+        (neighbors - x.unsqueeze(1)).square().sum(dim=2).clamp(min=0.0).sqrt().amin(dim=1)
+    )
+    return (min_contrast / contrast_ref).clamp(0.0, 1.0).square()
+
+
 class StructuralPixelartLoss(nn.Module):
     """Structural loss preserving discrete colors, sharp 1px details, and dithering patterns.
 
@@ -87,6 +112,9 @@ class StructuralPixelartLoss(nn.Module):
         self.palette_weight = palette_weight
         self.detail_salience_boost = detail_salience_boost
         self.eps = eps
+
+    def _isolation_map(self, t_ok: torch.Tensor) -> torch.Tensor:
+        return target_isolation_map(t_ok)
 
     def _pair_term(
         self,
@@ -201,7 +229,7 @@ class StructuralPixelartLoss(nn.Module):
             p_ok = srgb_to_oklab(p_bhwc)
             t_ok = srgb_to_oklab(t_bhwc).detach()
 
-            iso = target_isolation_map(t_ok)
+            iso = self._isolation_map(t_ok)
             salience = 1.0 + self.detail_salience_boost * iso
 
             l_pixel = self._pixel_term(p_bhwc, t_bhwc, p_ok, t_ok, salience)
@@ -257,3 +285,49 @@ class HybridStructuralPixelartLoss(StructuralPixelartLoss):
         del p_ok, t_ok
         rgb_mse = (p_bhwc - t_bhwc).square().mean(dim=-1)
         return (salience * rgb_mse).mean()
+
+
+class CraftStructuralPixelartLoss(StructuralPixelartLoss):
+    """Stage 6 hybrid MSE + Oklab Charbonnier + stronger structural/palette anchor (`structural_v3`).
+
+    Combines salience-weighted RGB MSE (`0.75`) with smooth-L1 Oklab Charbonnier (`0.10`),
+    true 1px min-neighbor isolation (keeping `pal_gate = 1` active on high-contrast cluster edges
+    while still protecting isolated 1px dots), and stronger neighbor-pair (`0.15`) and palette
+    (`0.05`) anchors so discrete craft defects snap cleanly onto discrete colors.
+    """
+
+    def __init__(
+        self,
+        *,
+        rgb_mse_weight: float = 0.75,
+        oklab_charb_weight: float = 0.10,
+        pair_weight: float = 0.15,
+        palette_weight: float = 0.05,
+        detail_salience_boost: float = 1.5,
+        eps: float = 1e-3,
+    ) -> None:
+        super().__init__(
+            pair_weight=pair_weight,
+            palette_weight=palette_weight,
+            detail_salience_boost=detail_salience_boost,
+            eps=eps,
+        )
+        self.rgb_mse_weight = rgb_mse_weight
+        self.oklab_charb_weight = oklab_charb_weight
+
+    def _isolation_map(self, t_ok: torch.Tensor) -> torch.Tensor:
+        return true_single_pixel_isolation_map(t_ok)
+
+    def _pixel_term(
+        self,
+        p_bhwc: torch.Tensor,
+        t_bhwc: torch.Tensor,
+        p_ok: torch.Tensor,
+        t_ok: torch.Tensor,
+        salience: torch.Tensor,
+    ) -> torch.Tensor:
+        rgb_mse = (p_bhwc - t_bhwc).square().mean(dim=-1)
+        ok_charb = charbonnier_vec(p_ok - t_ok, self.eps)
+        return (
+            salience * (self.rgb_mse_weight * rgb_mse + self.oklab_charb_weight * ok_charb)
+        ).mean()

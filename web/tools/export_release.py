@@ -9,8 +9,10 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
+import onnx
 import onnxruntime as ort
 import torch
+from onnx import TensorProto, helper
 from safetensors.torch import save_file
 from webgpu_graph import MAX_CONCAT_INPUTS, bound_concat_inputs, max_concat_inputs
 
@@ -32,6 +34,32 @@ class CenterCropModel(torch.nn.Module):
         top = (y.shape[-2] - self.target_size) // 2
         left = (y.shape[-1] - self.target_size) // 2
         return y[:, :, top : top + self.target_size, left : left + self.target_size].clamp(0, 1)
+
+
+class PolishedCenterCropModel(torch.nn.Module):
+    """Wrap a Stage 6 controllable network with explicit `polish` strength tensor [1, 1, 1, 1]."""
+
+    def __init__(self, model: torch.nn.Module, target_size: int) -> None:
+        super().__init__()
+        self.model = model
+        self.target_size = target_size
+
+    def forward(self, x: torch.Tensor, polish: torch.Tensor) -> torch.Tensor:
+        y = self.model(x, polish_strength=polish)
+        top = (y.shape[-2] - self.target_size) // 2
+        left = (y.shape[-1] - self.target_size) // 2
+        return y[:, :, top : top + self.target_size, left : left + self.target_size].clamp(0, 1)
+
+
+def _attach_default_polish_initializer(path: Path, default_polish: float = 1.0) -> None:
+    """Attach a default [1, 1, 1, 1] initializer for `polish` so 1-input callers stay compatible."""
+    proto = onnx.load(str(path))
+    if not any(init.name == "polish" for init in proto.graph.initializer):
+        proto.graph.initializer.append(
+            helper.make_tensor("polish", TensorProto.FLOAT, [1, 1, 1, 1], [float(default_polish)])
+        )
+        onnx.checker.check_model(proto)
+        onnx.save(proto, str(path))
 
 
 def _extract_state_dict(checkpoint: dict[str, Any]) -> dict[str, torch.Tensor]:
@@ -75,24 +103,62 @@ def _resolve_model_spec(
             base_channels=base_channels if base_channels is not None else 128,
             num_blocks=num_blocks if num_blocks is not None else 16,
         )
-        return model_config, input_size if input_size is not None else 64, target_size if target_size is not None else 16
+        return (
+            model_config,
+            input_size if input_size is not None else 64,
+            target_size if target_size is not None else 16,
+        )
     raise ValueError("Checkpoint has no saved configuration; provide --config or --model-name")
 
 
-def _verify_onnx_parity(wrapper: torch.nn.Module, path: Path, sample_input: torch.Tensor) -> float:
+def _verify_onnx_parity(
+    wrapper: torch.nn.Module,
+    path: Path,
+    sample_input: torch.Tensor,
+    *,
+    supports_polish: bool = False,
+    default_polish: float = 1.0,
+) -> float:
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 4
     session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
     max_error = 0.0
     try:
-        samples = (sample_input, torch.zeros_like(sample_input), torch.ones_like(sample_input), torch.rand_like(sample_input))
+        samples = (
+            sample_input,
+            torch.zeros_like(sample_input),
+            torch.ones_like(sample_input),
+            torch.rand_like(sample_input),
+        )
         for sample in samples:
-            expected = wrapper(sample).numpy()
-            actual = session.run(["output"], {"input": sample.numpy()})[0]
-            if not np.isfinite(actual).all():
-                raise ValueError("ONNX produced nonfinite values")
-            np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
-            max_error = max(max_error, float(np.max(np.abs(actual - expected))))
+            if supports_polish:
+                # 1. Verify legacy single-input call uses default_polish initializer.
+                def_t = torch.full((1, 1, 1, 1), float(default_polish), dtype=torch.float32)
+                exp_default = wrapper(sample, def_t).numpy()
+                act_default = session.run(["output"], {"input": sample.numpy()})[0]
+                if not np.isfinite(act_default).all():
+                    raise ValueError("ONNX produced nonfinite values")
+                np.testing.assert_allclose(act_default, exp_default, rtol=1e-4, atol=1e-5)
+                max_error = max(max_error, float(np.max(np.abs(act_default - exp_default))))
+
+                # 2. Verify explicit dynamic polish values across 0.0, 0.5, 1.0.
+                for s_val in (0.0, 0.5, 1.0):
+                    p_t = torch.full((1, 1, 1, 1), s_val, dtype=torch.float32)
+                    expected = wrapper(sample, p_t).numpy()
+                    actual = session.run(
+                        ["output"], {"input": sample.numpy(), "polish": p_t.numpy()}
+                    )[0]
+                    if not np.isfinite(actual).all():
+                        raise ValueError("ONNX produced nonfinite values")
+                    np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
+                    max_error = max(max_error, float(np.max(np.abs(actual - expected))))
+            else:
+                expected = wrapper(sample).numpy()
+                actual = session.run(["output"], {"input": sample.numpy()})[0]
+                if not np.isfinite(actual).all():
+                    raise ValueError("ONNX produced nonfinite values")
+                np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
+                max_error = max(max_error, float(np.max(np.abs(actual - expected))))
     finally:
         del session
     return max_error
@@ -132,39 +198,75 @@ def export_checkpoint(
     del checkpoint
     model.eval()
 
-    wrapper = CenterCropModel(model, t).eval()
+    supports_polish = bool(getattr(model, "supports_polish_strength", False))
+    default_polish = float(getattr(model, "default_polish_strength", 1.0))
+    wrapper: torch.nn.Module = (
+        PolishedCenterCropModel(model, t).eval() if supports_polish else CenterCropModel(model, t).eval()
+    )
     torch.set_num_threads(min(4, torch.get_num_threads()))
     torch.manual_seed(42)
     sample_x = torch.rand(1, 3, n, n)
+    sample_polish = torch.full((1, 1, 1, 1), default_polish, dtype=torch.float32)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     with TemporaryDirectory(dir=output_dir) as tmp_str:
         tmp = Path(tmp_str)
         onnx_path = tmp / "model.onnx"
         with torch.no_grad():
-            torch.onnx.export(
-                wrapper,
-                sample_x,
-                str(onnx_path),
-                input_names=["input"],
-                output_names=["output"],
-                opset_version=17,
-                dynamo=False,
-            )
+            if supports_polish:
+                torch.onnx.export(
+                    wrapper,
+                    (sample_x, sample_polish),
+                    str(onnx_path),
+                    input_names=["input", "polish"],
+                    output_names=["output"],
+                    opset_version=17,
+                    dynamo=False,
+                )
+                _attach_default_polish_initializer(onnx_path, default_polish=default_polish)
+            else:
+                torch.onnx.export(
+                    wrapper,
+                    sample_x,
+                    str(onnx_path),
+                    input_names=["input"],
+                    output_names=["output"],
+                    opset_version=17,
+                    dynamo=False,
+                )
             rewritten = bound_concat_inputs(onnx_path)
             observed_max_concat = max_concat_inputs(onnx_path)
             if observed_max_concat > MAX_CONCAT_INPUTS:
-                raise ValueError(f"ONNX Concat arity {observed_max_concat} exceeds WebGPU limit {MAX_CONCAT_INPUTS}")
-            max_error = _verify_onnx_parity(wrapper, onnx_path, sample_x)
+                raise ValueError(
+                    f"ONNX Concat arity {observed_max_concat} exceeds WebGPU limit {MAX_CONCAT_INPUTS}"
+                )
+            max_error = _verify_onnx_parity(
+                wrapper,
+                onnx_path,
+                sample_x,
+                supports_polish=supports_polish,
+                default_polish=default_polish,
+            )
 
-        save_file({k: v.detach().cpu().contiguous().clone() for k, v in model.state_dict().items()}, str(tmp / "model.safetensors"))
-        resolved_epochs = epochs_completed if epochs_completed is not None else (epoch + 1 if isinstance(epoch, int) else None)
+        save_file(
+            {k: v.detach().cpu().contiguous().clone() for k, v in model.state_dict().items()},
+            str(tmp / "model.safetensors"),
+        )
+        resolved_epochs = (
+            epochs_completed
+            if epochs_completed is not None
+            else (epoch + 1 if isinstance(epoch, int) else None)
+        )
         config = {
             "model": asdict(model_config),
             "input_size": n,
             "target_size": t,
-            "epoch": epoch if isinstance(epoch, int) else (resolved_epochs - 1 if isinstance(resolved_epochs, int) else None),
+            "epoch": epoch
+            if isinstance(epoch, int)
+            else (resolved_epochs - 1 if isinstance(resolved_epochs, int) else None),
             "epochs_completed": resolved_epochs,
+            "supports_polish": supports_polish,
+            **({"default_polish": default_polish} if supports_polish else {}),
             "onnx_opset": 17,
             "onnx_sha256": hashlib.sha256(onnx_path.read_bytes()).hexdigest(),
             "webgpu_max_concat_inputs": observed_max_concat,
@@ -180,13 +282,23 @@ def export_checkpoint(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--config", type=Path, help="Only necessary for a checkpoint without saved configuration")
-    parser.add_argument("--model-name", type=str, help="Explicit architecture name when exporting weights.pth without config")
+    parser.add_argument(
+        "--config", type=Path, help="Only necessary for a checkpoint without saved configuration"
+    )
+    parser.add_argument(
+        "--model-name",
+        type=str,
+        help="Explicit architecture name when exporting weights.pth without config",
+    )
     parser.add_argument("--base-channels", type=int, default=128)
     parser.add_argument("--num-blocks", type=int, default=16)
     parser.add_argument("--input-size", type=int, default=64)
     parser.add_argument("--target-size", type=int, default=16)
-    parser.add_argument("--epochs-completed", type=int, help="Optional completed epoch count for weights.pth exports")
+    parser.add_argument(
+        "--epochs-completed",
+        type=int,
+        help="Optional completed epoch count for weights.pth exports",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     config = export_checkpoint(

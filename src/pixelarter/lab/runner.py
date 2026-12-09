@@ -90,6 +90,8 @@ def _load_torch_model(entry: ModelEntry, device: str) -> torch.nn.Module:
         )
     )
     network.load_state_dict(state, strict=True)
+    if entry.polish_strength is not None and hasattr(network, "default_polish_strength"):
+        network.default_polish_strength = float(entry.polish_strength)
     return network.eval().to(device)
 
 
@@ -213,6 +215,7 @@ class LabRunner:
             width=w,
             window=entry.input_size,
             target=entry.target_size,
+            polish_strength=entry.polish_strength,
         )
 
         def _compute() -> np.ndarray:

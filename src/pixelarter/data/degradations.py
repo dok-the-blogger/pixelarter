@@ -6,16 +6,20 @@ import torch
 import torchvision.transforms.functional as F
 from PIL import Image, ImageFilter
 
+from .pseudo_pixelart import apply_pseudo_pixelart_defects
+
 _SPARSE_REPLACEMENT_PROBS = {
     "near_pixelart_v2": 0.15,
     "near_pixelart_v3": 0.08,
     "near_pixelart_v4": 0.08,
+    "pseudo_pixelart_v1": 0.06,
 }
 _RESCALE_PROBS = {
     "near_pixelart_rescale_v1": 0.30,
     "near_pixelart_v2": 0.30,
     "near_pixelart_v3": 0.24,
     "near_pixelart_v4": 0.25,
+    "pseudo_pixelart_v1": 0.12,
 }
 _QUASI_GRID_SPECS: tuple[tuple[int, int], ...] = (
     (2, 2),
@@ -154,7 +158,7 @@ def _apply_smooth_raster_drift(img: Image.Image, max_amp: float = 6.5) -> Image.
     return Image.fromarray(out, mode="RGB")
 
 
-def _quasi_medoid_v4(img: Image.Image) -> Image.Image:
+def _quasi_medoid_v4(img: Image.Image, *, max_jpeg_quality: int = 90) -> Image.Image:
     """
     Simulate real quasi-pixel-art pipeline: k× raster upscale -> edge softness / smooth drift
     + high-res JPEG compression -> Medoid or Mean logical grid downsampling back to 1x.
@@ -172,7 +176,7 @@ def _quasi_medoid_v4(img: Image.Image) -> Image.Image:
     if random.random() < 0.65:
         hi = _apply_smooth_raster_drift(hi, max_amp=6.5)
     if random.random() < 0.92:
-        quality = random.randint(55, 90)
+        quality = random.randint(55, max_jpeg_quality)
         subsampling = 2 if random.random() < 0.80 else 0
         phase = (random.randint(0, 15), random.randint(0, 15))
         hi = _jpeg_with_phase(hi, quality, subsampling=subsampling, phase=phase)
@@ -220,14 +224,15 @@ class DegradationPipeline:
         return bool(
             self.cfg.enabled
             and getattr(self.cfg, "profile", None)
-            in ("near_pixelart_v2", "near_pixelart_v3", "near_pixelart_v4")
+            in ("near_pixelart_v2", "near_pixelart_v3", "near_pixelart_v4", "pseudo_pixelart_v1")
         )
 
     def uses_reflect_mcu_context(self) -> bool:
         """Whether dataset crops degrade MCU-aligned work subwindows and reflect borders."""
         return bool(
             self.cfg.enabled
-            and getattr(self.cfg, "profile", None) in ("near_pixelart_v3", "near_pixelart_v4")
+            and getattr(self.cfg, "profile", None)
+            in ("near_pixelart_v3", "near_pixelart_v4", "pseudo_pixelart_v1")
         )
 
     def sample_rescale_size(self, size: tuple[int, int]) -> tuple[int, int] | None:
@@ -252,7 +257,7 @@ class DegradationPipeline:
         return (shrink(width) if "x" in axes else width, shrink(height) if "y" in axes else height)
 
     def degrade_rescaled_work(self, resampled: Image.Image) -> Image.Image:
-        """Optionally chain post-resize JPEG compression on v3/v4 whole-work resizes."""
+        """Optionally chain post-resize JPEG compression on v3/v4/pseudo whole-work resizes."""
         if not self.cfg.enabled:
             return resampled
         profile = getattr(self.cfg, "profile", None)
@@ -260,8 +265,8 @@ class DegradationPipeline:
             quality = random.randint(65, 88)
             subsampling = 2 if random.random() < 0.75 else 0
             return _jpeg(resampled, quality, subsampling=subsampling)
-        if profile == "near_pixelart_v4" and random.random() < 0.10:
-            quality = random.randint(72, 92)
+        if profile in ("near_pixelart_v4", "pseudo_pixelart_v1") and random.random() < 0.12:
+            quality = random.randint(72, 95)
             subsampling = 2 if random.random() < 0.75 else 0
             return _jpeg(resampled, quality, subsampling=subsampling)
         return resampled
@@ -287,6 +292,8 @@ class DegradationPipeline:
             return self._near_pixelart_v3(img)
         if profile == "near_pixelart_v4":
             return self._near_pixelart_v4(img)
+        if profile == "pseudo_pixelart_v1":
+            return self._pseudo_pixelart_v1(img)
         if profile == "clean_weak_mix":
             return self._clean_weak_mix(img)
         if profile == "restoration_v1":
@@ -390,6 +397,36 @@ class DegradationPipeline:
             phase = _sample_v3_jpeg_phase()
             return _jpeg_with_phase(blurred, quality, subsampling=subsampling, phase=phase)
         return _quasi_medoid_v4(img)
+
+    def _pseudo_pixelart_v1(self, img: Image.Image) -> Image.Image:
+        """
+        Stage 6 discrete pseudo-pixel-art craft polishing mix (`pseudo_pixelart_v1`).
+
+        12% untouched clean ground truth (anchoring identity across s in [0, 1]),
+        10% classic Stage 5 raster/grid degradations (`_near_pixelart_v4`),
+        and 78% discrete sharp pseudo-pixel-art craft flaws (cluster encroachments, L-doubles
+        & jaggies, muddy AA/pillow-banding, broken dithering & Medoid chatter), of which:
+          - 50% remain razor-sharp (breaking blur-only activation bias),
+          - 35% chain through k× upscale + drift + JPEG (Q55..95) -> Medoid/Mean 1x grid,
+          - 15% chain through mild 1x JPEG (Q70..95) or soft 1x halo.
+        """
+        draw = random.random()
+        if draw < 0.12:
+            return img
+        if draw < 0.22:
+            return self._near_pixelart_v4(img)
+
+        pseudo = apply_pseudo_pixelart_defects(img)
+        tail = random.random()
+        if tail < 0.50:
+            return pseudo
+        if tail < 0.85:
+            return _quasi_medoid_v4(pseudo, max_jpeg_quality=95)
+        if random.random() < 0.45:
+            pseudo = pseudo.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.30, 0.62)))
+        quality = random.randint(70, 95)
+        subsampling = 2 if random.random() < 0.75 else 0
+        return _jpeg_with_phase(pseudo, quality, subsampling=subsampling, phase=_sample_v3_jpeg_phase())
 
     def _restoration_v1(self, img: Image.Image) -> Image.Image:
         """

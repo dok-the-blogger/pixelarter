@@ -55,20 +55,22 @@ class RawPredKey:
     window: int
     target: int
     infer_version: str = RAW_INFER_VERSION
+    polish_strength: float | None = None
 
     @property
     def digest(self) -> str:
-        return _key_digest(
-            {
-                "weights_sha256": self.weights_sha256,
-                "input_rgb_sha256": self.input_rgb_sha256,
-                "height": self.height,
-                "width": self.width,
-                "window": self.window,
-                "target": self.target,
-                "infer_version": self.infer_version,
-            }
-        )
+        payload: dict[str, Any] = {
+            "weights_sha256": self.weights_sha256,
+            "input_rgb_sha256": self.input_rgb_sha256,
+            "height": self.height,
+            "width": self.width,
+            "window": self.window,
+            "target": self.target,
+            "infer_version": self.infer_version,
+        }
+        if self.polish_strength is not None:
+            payload["polish_strength"] = round(float(self.polish_strength), 6)
+        return _key_digest(payload)
 
 
 @dataclass(frozen=True, slots=True)
