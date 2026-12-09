@@ -5,45 +5,86 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pixelarter Lab · Лабораторный стенд</title>
 <style>
-:root{--bg:#121518;--panel:#1a1f24;--border:#313942;--text:#eef1f4;--muted:#98a4b0;--accent:#4ea1ff;--good:#48d18a;--bad:#ff5d6c;--warn:#f5b942}
+:root{
+  --bg:#0f1216;--panel:#171c22;--panel2:#1d232b;--border:#2b3440;--border2:#384454;
+  --text:#eef2f6;--muted:#8f9ca9;--accent:#4ea1ff;--good:#3fd185;--bad:#ff5b6e;--warn:#f5b942;
+  --badge-a:#2d6cdf;--badge-b:#1d9b65;
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,sans-serif}
-header{position:sticky;top:0;z-index:20;background:#161a1f;border-bottom:1px solid var(--border);padding:.75rem 1.25rem;display:flex;gap:1rem;flex-wrap:wrap;align-items:center;justify-content:space-between}
-h1{font-size:1.15rem;margin:0;letter-spacing:.01em}
-.tabs{display:flex;gap:.4rem}
-.tab{background:transparent;color:var(--muted);border:1px solid var(--border);border-radius:.45rem;padding:.4rem .8rem;cursor:pointer;font:inherit}
-.tab.active{background:var(--accent);color:#08121f;border-color:var(--accent);font-weight:600}
-.controls{display:flex;gap:.65rem;flex-wrap:wrap;align-items:center}
-select,button{font:inherit;background:#232a31;color:var(--text);border:1px solid var(--border);border-radius:.4rem;padding:.35rem .6rem;cursor:pointer}
-button:hover{border-color:var(--accent)}
-main{max-width:1680px;margin:0 auto;padding:1rem 1.25rem 2.5rem}
+body{margin:0;background:var(--bg);color:var(--text);font:13.5px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{position:sticky;top:0;z-index:30;background:rgba(20,24,30,.96);backdrop-filter:blur(8px);border-bottom:1px solid var(--border);padding:.65rem 1.25rem;display:flex;gap:.9rem;flex-wrap:wrap;align-items:center;justify-content:space-between}
+h1{font-size:1.1rem;margin:0;letter-spacing:.01em;display:flex;align-items:center;gap:.5rem}
+.tabs{display:flex;gap:.35rem;background:var(--bg);padding:.22rem;border-radius:.55rem;border:1px solid var(--border)}
+.tab{background:transparent;color:var(--muted);border:none;border-radius:.4rem;padding:.38rem .85rem;cursor:pointer;font:inherit;font-weight:500;transition:background .12s,color .12s}
+.tab:hover{color:var(--text)}
+.tab.active{background:var(--accent);color:#061220;font-weight:600}
+.tab .cnt{opacity:.75;font-size:.8em;margin-left:.3rem}
+.controls{display:flex;gap:.55rem;flex-wrap:wrap;align-items:center}
+.slot-label{display:inline-flex;align-items:center;gap:.35rem;font-size:.84rem;color:var(--muted)}
+.badge{display:inline-flex;align-items:center;justify-content:center;font-size:.72rem;font-weight:700;padding:.08rem .4rem;border-radius:.3rem;letter-spacing:.02em;text-transform:uppercase}
+.badge-a{background:rgba(78,161,255,.18);color:#7cc0ff;border:1px solid rgba(78,161,255,.4)}
+.badge-b{background:rgba(63,209,133,.18);color:#6be6a4;border:1px solid rgba(63,209,133,.4)}
+.badge-role{background:#232a33;color:var(--muted);border:1px solid var(--border);font-weight:500;text-transform:none}
+select,button{font:inherit;background:#212832;color:var(--text);border:1px solid var(--border);border-radius:.42rem;padding:.34rem .62rem;cursor:pointer}
+button:hover,select:hover{border-color:var(--border2)}
+button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.seg{display:inline-flex;background:var(--bg);border:1px solid var(--border);border-radius:.45rem;padding:.15rem;gap:.15rem}
+.seg button{background:transparent;border:none;padding:.26rem .6rem;border-radius:.32rem;color:var(--muted);font-size:.82rem;font-weight:500}
+.seg button:hover{color:var(--text)}
+.seg button.active{background:#2a3442;color:var(--text);font-weight:600;box-shadow:inset 0 0 0 1px rgba(78,161,255,.35)}
+.seg button.active.is-a{background:rgba(78,161,255,.22);color:#9ad0ff}
+.seg button.active.is-b{background:rgba(63,209,133,.22);color:#83f0b6}
+main{max-width:1760px;margin:0 auto;padding:.9rem 1.25rem 2.5rem}
 .view{display:none}.view.active{display:block}
-.bar{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;background:var(--panel);border:1px solid var(--border);border-radius:.55rem;padding:.65rem .85rem;margin-bottom:.9rem}
-.pill{display:inline-flex;align-items:center;gap:.35rem;font-size:.82rem;padding:.2rem .55rem;border-radius:999px;background:#232a31;border:1px solid var(--border);color:var(--muted)}
+.bar{display:flex;gap:.65rem;flex-wrap:wrap;align-items:center;background:var(--panel);border:1px solid var(--border);border-radius:.55rem;padding:.55rem .8rem;margin-bottom:.8rem}
+.pill{display:inline-flex;align-items:center;gap:.35rem;font-size:.81rem;padding:.2rem .58rem;border-radius:999px;background:#202730;border:1px solid var(--border);color:var(--muted)}
 .pill strong{color:var(--text)}
-.good{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}
-.trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.8rem;margin-bottom:1rem}
-@media(max-width:1100px){.trio{grid-template-columns:1fr}}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:.55rem;padding:.65rem;min-width:0}
-.card-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem;margin-bottom:.45rem;font-size:.86rem}
-.frame{position:relative;overflow:auto;background:#0d1013;border:1px solid #262d35;border-radius:.35rem;min-height:180px;display:flex;align-items:center;justify-content:center}
+.good{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}.muted{color:var(--muted)}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:.55rem;padding:.65rem .75rem;min-width:0}
+.card-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.5rem;font-size:.86rem}
+.frame{position:relative;overflow:auto;border:1px solid #262e38;border-radius:.38rem;min-height:240px;display:flex;align-items:center;justify-content:center;padding:8px}
+.frame.bg-checker{background-color:#1a1e24;background-image:linear-gradient(45deg,#252b34 25%,transparent 25%),linear-gradient(-45deg,#252b34 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#252b34 75%),linear-gradient(-45deg,transparent 75%,#252b34 75%);background-size:16px 16px;background-position:0 0,0 8px,8px -8px,-8px 0}
+.frame.bg-dark{background:#0b0e12}
+.frame.bg-gray{background:#525862}
 canvas{image-rendering:pixelated;display:block;cursor:crosshair}
-.loupe-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:.8rem;margin-bottom:1rem}
-.bookmarks{display:flex;gap:.45rem;flex-wrap:wrap;align-items:center}
-.bm-btn{font-size:.82rem;padding:.25rem .55rem;background:#202935;border-color:#354a66}
-.verdict-bar{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;background:#19212a;border:1px solid #2e4259;border-radius:.55rem;padding:.6rem .85rem;margin-bottom:1rem}
-.v-btn.chosen{background:var(--accent);color:#08121f;border-color:var(--accent);font-weight:600}
-table{width:100%;border-collapse:collapse;font-size:.86rem;background:var(--panel);border:1px solid var(--border);border-radius:.55rem;overflow:hidden;margin-bottom:1rem}
-th,td{padding:.45rem .65rem;border-bottom:1px solid var(--border);text-align:right;white-space:nowrap}
-th:first-child,td:first-child{text-align:left}
-th{background:#1f252c;color:var(--muted);font-weight:600}
-tr.clickable{cursor:pointer}tr.clickable:hover{background:#232b34}
-.flip-stage{display:grid;grid-template-columns:1fr 340px;gap:.9rem;align-items:start}
-@media(max-width:1100px){.flip-stage{grid-template-columns:1fr}}
-.legend{display:flex;gap:.75rem;flex-wrap:wrap;font-size:.8rem;color:var(--muted);margin-top:.4rem}
+.flip-stage{display:grid;grid-template-columns:minmax(0,1fr) 390px;gap:.85rem;align-items:start;margin-bottom:.9rem}
+@media(max-width:1180px){.flip-stage{grid-template-columns:1fr}}
+.quad-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.55rem;width:100%}
+.quad-cell{display:flex;flex-direction:column;align-items:center;background:rgba(11,14,18,.55);border:1px solid var(--border);border-radius:.4rem;padding:.35rem}
+.quad-cell-label{font-size:.77rem;color:var(--muted);margin-bottom:.3rem;width:100%;display:flex;justify-content:space-between}
+.inspector{display:flex;gap:.8rem;flex-wrap:wrap;align-items:center;margin-top:.5rem;padding:.4rem .6rem;background:#12161c;border:1px solid var(--border);border-radius:.4rem;font-size:.8rem;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted)}
+.swatch{display:inline-block;width:11px;height:11px;border-radius:2px;border:1px solid rgba(255,255,255,.35);vertical-align:middle;margin-right:.28rem}
+.legend{display:flex;gap:.85rem;flex-wrap:wrap;font-size:.79rem;color:var(--muted);margin-top:.45rem;align-items:center}
 .dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:.3rem;vertical-align:middle}
-.hint{font-size:.8rem;color:var(--muted)}
-svg.chart{width:100%;height:260px;background:#0f1317;border:1px solid var(--border);border-radius:.45rem}
+.hint{font-size:.79rem;color:var(--muted)}
+.reg-scroll{max-height:520px;overflow-y:auto;border-radius:.4rem}
+table{width:100%;border-collapse:collapse;font-size:.84rem;background:var(--panel);border:1px solid var(--border);border-radius:.55rem;overflow:hidden;margin-bottom:.9rem}
+th,td{padding:.44rem .6rem;border-bottom:1px solid var(--border);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{background:var(--panel2);color:var(--muted);font-weight:600;user-select:none}
+th.sortable{cursor:pointer}
+th.sortable:hover{color:var(--text)}
+th.sorted{color:var(--accent)}
+tr.clickable{cursor:pointer}
+tr.clickable:hover{background:#212934}
+tr.row-active{background:rgba(78,161,255,.12);box-shadow:inset 3px 0 0 var(--accent)}
+tr.row-a{background:rgba(78,161,255,.07)}
+tr.row-b{background:rgba(63,209,133,.07)}
+.subval{display:block;font-size:.72rem;color:var(--muted);font-weight:400}
+.pick-btn{font-size:.72rem;padding:.12rem .38rem;margin-left:.35rem;opacity:.7;background:#1e2630}
+tr:hover .pick-btn{opacity:1}
+.wild-split{display:grid;grid-template-columns:420px minmax(0,1fr);gap:.85rem;align-items:start;margin-bottom:.9rem}
+@media(max-width:1180px){.wild-split{grid-template-columns:1fr}}
+.wild-loupe-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:.65rem}
+.bookmarks{display:flex;gap:.4rem;flex-wrap:wrap;align-items:center}
+.bm-btn{font-size:.79rem;padding:.22rem .5rem;background:#1e2733;border-color:#324660}
+.bm-btn.active{background:rgba(78,161,255,.22);border-color:var(--accent);color:#b7dcff}
+.verdict-bar{display:flex;gap:.45rem;flex-wrap:wrap;align-items:center;background:#16202a;border:1px solid #2b4057;border-radius:.5rem;padding:.5rem .75rem;margin-top:.7rem}
+.v-btn.chosen{background:var(--accent);color:#061220;border-color:var(--accent);font-weight:600}
+.chart-wrap{position:relative}
+svg.chart{width:100%;height:320px;background:#0e1217;border:1px solid var(--border);border-radius:.45rem;display:block}
+.chart-tip{position:absolute;pointer-events:none;background:rgba(16,20,26,.95);border:1px solid var(--border2);border-radius:.42rem;padding:.45rem .65rem;font-size:.79rem;box-shadow:0 8px 24px rgba(0,0,0,.45);display:none;z-index:10;min-width:175px}
+.kbd{display:inline-block;padding:.05rem .32rem;font-size:.73rem;font-family:ui-monospace,Consolas,monospace;background:#232b36;border:1px solid var(--border2);border-radius:.25rem;color:var(--text)}
 </style>
 </head>
 <body>
@@ -53,15 +94,15 @@ svg.chart{width:100%;height:260px;background:#0f1317;border:1px solid var(--bord
     <div class="hint" id="meta-line">Загрузка данных стенда…</div>
   </div>
   <div class="tabs">
-    <button class="tab active" data-tab="wild">Полевые (Wild)</button>
-    <button class="tab" data-tab="paired">Эталоны (Paired)</button>
+    <button class="tab active" data-tab="wild">Полевые (Wild)<span class="cnt" id="cnt-wild"></span></button>
+    <button class="tab" data-tab="paired">Эталоны (Paired)<span class="cnt" id="cnt-paired"></span></button>
     <button class="tab" data-tab="curves">Кривые обучения</button>
   </div>
   <div class="controls">
-    <label>A: <select id="sel-a"></select></label>
-    <label>B: <select id="sel-b"></select></label>
-    <button id="btn-swap" title="Поменять A и B местами">A ↔ B</button>
-    <label><input type="checkbox" id="chk-blind"> Слепой режим</label>
+    <label class="slot-label"><span class="badge badge-a">База A</span><select id="sel-a"></select></label>
+    <button id="btn-swap" title="Поменять Базу A и Кандидата B местами (клавиша S)">A ↔ B</button>
+    <label class="slot-label"><span class="badge badge-b">Кандидат B</span><select id="sel-b"></select></label>
+    <label class="slot-label" style="cursor:pointer"><input type="checkbox" id="chk-blind"> Слепой режим</label>
   </div>
 </header>
 
@@ -70,51 +111,80 @@ svg.chart{width:100%;height:260px;background:#0f1317;border:1px solid var(--bord
   <section id="tab-wild" class="view active">
     <div class="bar">
       <label>Работа: <select id="wild-work"></select></label>
-      <label>Сетка: <select id="wild-mode"><option value="medoid">medoid</option><option value="mean">mean</option></select></label>
-      <label>Зум фрагмента: <select id="wild-zoom"><option>4</option><option selected>8</option><option>12</option><option>16</option></select></label>
-      <label><input type="checkbox" id="wild-grid" checked> Сетка 1×1</label>
-      <label><input type="checkbox" id="wild-show-input"> Показать вход на сетке</label>
-      <button id="wild-flip-btn">Flip (Пробел): <strong id="wild-flip-label">B</strong></button>
+      <div class="seg" id="wild-mode-seg" title="Способ сэмплирования сетки">
+        <button data-mode="medoid" class="active">medoid</button>
+        <button data-mode="mean">mean</button>
+      </div>
+      <div class="seg" id="wild-layout-seg" title="Режим лупы">
+        <button data-layout="flip" class="active">Flip + Diff</button>
+        <button data-layout="side">Рядом (A | B | Diff)</button>
+      </div>
+      <label>Зум: <select id="wild-zoom"><option value="4">4×</option><option value="6">6×</option><option value="8" selected>8×</option><option value="12">12×</option><option value="16">16×</option></select></label>
+      <label><input type="checkbox" id="wild-grid" checked> Сетка 1×1 <span class="kbd">G</span></label>
+      <label><input type="checkbox" id="wild-show-input"> Вход на сетке</label>
       <span class="pill" id="wild-coord-pill">Фрагмент: <strong>0, 0</strong></span>
-      <span class="pill" id="wild-diff-pill">Расхождение A≠B: <strong>—</strong></span>
+      <span class="pill" id="wild-diff-pill">A ≠ B в кропе: <strong>—</strong></span>
     </div>
-    <div class="bar bookmarks" id="wild-bookmarks"></div>
-    <div class="verdict-bar">
-      <span>Выбор по фрагменту:</span>
-      <button class="v-btn" data-verdict="A">Лучше A</button>
-      <button class="v-btn" data-verdict="B">Лучше B</button>
-      <button class="v-btn" data-verdict="both">Оба годятся</button>
-      <span class="hint" id="verdict-status"></span>
-      <button id="btn-export-verdicts" style="margin-left:auto">Скачать verdicts.json</button>
+
+    <div class="wild-split">
+      <!-- Left navigator -->
+      <div class="card">
+        <div class="card-head">
+          <strong>Навигатор по работе</strong>
+          <div class="seg" id="wild-nav-seg">
+            <button data-nav="SRC" class="active">JPEG</button>
+            <button data-nav="A">База A</button>
+            <button data-nav="B">Канд. B</button>
+          </div>
+        </div>
+        <div class="frame bg-dark" style="min-height:220px"><canvas id="wild-nav-canvas"></canvas></div>
+        <div class="bookmarks" id="wild-bookmarks" style="margin-top:.55rem"></div>
+        <div class="hint" style="margin-top:.4rem">Клик по картинке перемещает окно лупы 32×32.</div>
+      </div>
+
+      <!-- Right loupe + verdicts -->
+      <div class="card">
+        <div class="card-head">
+          <div class="seg" id="wild-layer-seg">
+            <button data-layer="IN">1 Вход</button>
+            <button data-layer="A" class="is-a">2 База A</button>
+            <button data-layer="B" class="is-b active">3 Кандидат B</button>
+          </div>
+          <span class="hint"><span class="kbd">Пробел</span> A↔B · <span class="kbd">1–3</span> слои · <span class="kbd">G</span> сетка</span>
+        </div>
+        <div class="wild-loupe-grid" id="wild-loupe-grid">
+          <div class="quad-cell" id="wild-flip-box">
+            <div class="quad-cell-label"><strong id="wild-loupe-tag">Кандидат B</strong><span class="hint">Flip</span></div>
+            <div class="frame bg-dark" style="width:100%"><canvas id="wild-flip-canvas"></canvas></div>
+          </div>
+          <div class="quad-cell" id="wild-a-loupe-box" style="display:none">
+            <div class="quad-cell-label"><strong id="wild-head-a">База A</strong></div>
+            <div class="frame bg-dark" style="width:100%"><canvas id="wild-a-loupe-canvas"></canvas></div>
+          </div>
+          <div class="quad-cell" id="wild-b-loupe-box" style="display:none">
+            <div class="quad-cell-label"><strong id="wild-head-b">Кандидат B</strong></div>
+            <div class="frame bg-dark" style="width:100%"><canvas id="wild-b-loupe-canvas"></canvas></div>
+          </div>
+          <div class="quad-cell" id="wild-input-card" style="display:none">
+            <div class="quad-cell-label"><strong>Вход на сетке</strong><span class="hint">до модели</span></div>
+            <div class="frame bg-dark" style="width:100%"><canvas id="wild-in-canvas"></canvas></div>
+          </div>
+          <div class="quad-cell">
+            <div class="quad-cell-label"><strong>Расхождение A ≠ B</strong><span class="hint">красным — отличия</span></div>
+            <div class="frame bg-dark" style="width:100%"><canvas id="wild-diff-canvas"></canvas></div>
+          </div>
+        </div>
+        <div class="verdict-bar">
+          <span style="font-weight:500">Вердикт по фрагменту:</span>
+          <button class="v-btn" data-verdict="A">Лучше База A</button>
+          <button class="v-btn" data-verdict="B">Лучше Кандидат B</button>
+          <button class="v-btn" data-verdict="both">Оба годятся</button>
+          <span class="hint" id="verdict-status"></span>
+          <button id="btn-export-verdicts" style="margin-left:auto">Скачать verdicts.json</button>
+        </div>
+      </div>
     </div>
-    <div class="trio" id="wild-trio">
-      <div class="card">
-        <div class="card-head"><strong>Исходный JPEG</strong><span class="hint">клик — выбор фрагмента</span></div>
-        <div class="frame"><canvas id="wild-src-canvas"></canvas></div>
-      </div>
-      <div class="card">
-        <div class="card-head"><strong id="wild-head-a">Модель A</strong><span class="hint" id="wild-meta-a"></span></div>
-        <div class="frame"><canvas id="wild-a-canvas"></canvas></div>
-      </div>
-      <div class="card">
-        <div class="card-head"><strong id="wild-head-b">Модель B</strong><span class="hint" id="wild-meta-b"></span></div>
-        <div class="frame"><canvas id="wild-b-canvas"></canvas></div>
-      </div>
-    </div>
-    <div class="loupe-row">
-      <div class="card">
-        <div class="card-head"><strong>Фрагмент · Flip (Пробел / 1-3)</strong><span class="hint" id="wild-loupe-tag"></span></div>
-        <div class="frame"><canvas id="wild-flip-canvas"></canvas></div>
-      </div>
-      <div class="card" id="wild-input-card" style="display:none">
-        <div class="card-head"><strong>Вход модели на сетке</strong><span class="hint">до нейросети</span></div>
-        <div class="frame"><canvas id="wild-in-canvas"></canvas></div>
-      </div>
-      <div class="card">
-        <div class="card-head"><strong>Карта расхождений A ≠ B</strong><span class="hint">подсветка отличий</span></div>
-        <div class="frame"><canvas id="wild-diff-canvas"></canvas></div>
-      </div>
-    </div>
+
     <table>
       <thead><tr><th>Модель</th><th>Изм. от входа</th><th>1px было</th><th>1px стало</th><th>+1px появилось</th><th>−1px исчезло</th><th>Идемпотентность f(f(x))</th></tr></thead>
       <tbody id="wild-metrics-body"></tbody>
@@ -125,45 +195,120 @@ svg.chart{width:100%;height:260px;background:#0f1317;border:1px solid var(--bord
   <section id="tab-paired" class="view">
     <div class="bar">
       <label>Работа: <select id="paired-work"></select></label>
-      <label>Режим: <select id="paired-case"></select></label>
-      <label>Зум: <select id="paired-zoom"><option>2</option><option selected>4</option><option>8</option><option>12</option><option>16</option></select></label>
-      <label><input type="checkbox" id="paired-grid"> Сетка 1×1</label>
-      <label><input type="checkbox" id="paired-overlay" checked> Карта ошибок A/B</label>
-      <button id="paired-flip-btn">Flip (Пробел): <strong id="paired-flip-label">B</strong></button>
-      <span class="pill" id="paired-ab-pill">A→B: <strong>—</strong></span>
+      <div class="seg" id="paired-cases-seg" title="Корзина деградации"></div>
+      <div class="seg" id="paired-layout-seg" title="Режим просмотра сцены">
+        <button data-layout="flip" class="active">Flip (Микроскоп)</button>
+        <button data-layout="quad">Рядом (4-up)</button>
+      </div>
+      <label>Зум: <select id="paired-zoom"><option value="fit" selected>Авто (Fit)</option><option value="2">2×</option><option value="4">4×</option><option value="6">6×</option><option value="8">8×</option><option value="12">12×</option><option value="16">16×</option></select></label>
+      <div class="seg" id="paired-bg-seg" title="Фон под спрайтом">
+        <button data-bg="checker" class="active">Шахматка</button>
+        <button data-bg="dark">Тёмный</button>
+        <button data-bg="gray">Серый</button>
+      </div>
+      <label><input type="checkbox" id="paired-grid"> Сетка <span class="kbd">G</span></label>
+      <label><input type="checkbox" id="paired-overlay" checked> Маска ошибок <span class="kbd">E</span></label>
     </div>
+
     <div class="flip-stage">
       <div class="card">
-        <div class="card-head"><strong id="paired-stage-title">Сравнение</strong><span class="hint">клавиши: 1=Вход, 2=A, 3=B, 4=Эталон, Пробел=A↔B</span></div>
-        <div class="frame"><canvas id="paired-canvas"></canvas></div>
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:.55rem;flex-wrap:wrap">
+            <strong id="paired-stage-title">Сравнение</strong>
+            <div class="seg" id="paired-layer-seg">
+              <button data-layer="IN">1 Вход</button>
+              <button data-layer="A" class="is-a">2 База A</button>
+              <button data-layer="B" class="is-b active">3 Кандидат B</button>
+              <button data-layer="T">4 Эталон</button>
+            </div>
+          </div>
+          <span class="pill" id="paired-ab-pill">Кандидат B к Базе A: <strong>—</strong></span>
+        </div>
+
+        <div class="frame bg-checker" id="paired-flip-frame" style="min-height:460px">
+          <canvas id="paired-canvas"></canvas>
+        </div>
+
+        <div class="quad-grid" id="paired-quad-grid" style="display:none">
+          <div class="quad-cell">
+            <div class="quad-cell-label"><strong>4 · Эталон (Truth)</strong><span class="hint" id="q-truth-meta"></span></div>
+            <div class="frame bg-checker" style="min-height:210px;width:100%"><canvas id="paired-q-truth"></canvas></div>
+          </div>
+          <div class="quad-cell">
+            <div class="quad-cell-label"><strong>2 · База A</strong><span class="hint" id="q-a-meta"></span></div>
+            <div class="frame bg-checker" style="min-height:210px;width:100%"><canvas id="paired-q-a"></canvas></div>
+          </div>
+          <div class="quad-cell">
+            <div class="quad-cell-label"><strong>3 · Кандидат B</strong><span class="hint" id="q-b-meta"></span></div>
+            <div class="frame bg-checker" style="min-height:210px;width:100%"><canvas id="paired-q-b"></canvas></div>
+          </div>
+          <div class="quad-cell">
+            <div class="quad-cell-label"><strong>Карта ошибок A → B</strong><span class="hint">красный=B сломал · зелёный=B исправил</span></div>
+            <div class="frame bg-checker" style="min-height:210px;width:100%"><canvas id="paired-q-diff"></canvas></div>
+          </div>
+        </div>
+
+        <div class="inspector" id="paired-inspector">Наведите курсор на спрайт, чтобы увидеть координаты и сравнение пикселя (Эталон · База A · Кандидат B)</div>
+
         <div class="legend">
-          <span><i class="dot" style="background:#ff4d6d"></i>A прав, B испортил</span>
-          <span><i class="dot" style="background:#48d18a"></i>A ошибся, B исправил</span>
+          <span><i class="dot" style="background:#3fd185"></i>Кандидат B исправил (A ошибся → B прав)</span>
+          <span><i class="dot" style="background:#ff5b6e"></i>Кандидат B сломал (A прав → B ошибся)</span>
           <span><i class="dot" style="background:#f5b942"></i>Обе ошиблись по-разному</span>
+          <span class="hint" id="paired-overlay-hint" style="margin-left:auto"><span class="kbd">Пробел</span> A↔B · <span class="kbd">1–4</span> слои · <span class="kbd">↑/↓</span> кейсы</span>
         </div>
       </div>
+
       <div class="card">
-        <div class="card-head"><strong>Топ регрессий (A прав → B ошибся)</strong></div>
-        <table>
-          <thead><tr><th>Работа / режим</th><th>−</th><th>+</th></tr></thead>
-          <tbody id="paired-reg-body"></tbody>
+        <div class="card-head">
+          <strong>Спорные кейсы (A → B)</strong>
+          <div class="seg" id="paired-reg-sort-seg">
+            <button data-sort="reg" class="active" title="Где Кандидат B сломал больше всего">Регрессии B</button>
+            <button data-sort="win" title="Где Кандидат B исправил больше всего">Победы B</button>
+            <button data-sort="net" title="Наибольший сдвиг |+ − −|">Все</button>
+          </div>
+        </div>
+        <div class="reg-scroll">
+          <table style="margin-bottom:0;border:none;border-radius:0">
+            <thead><tr><th>Работа / режим</th><th title="Кандидат B исправил">+B</th><th title="Кандидат B сломал">−B</th><th title="Чистый баланс B к A">Δ</th></tr></thead>
+            <tbody id="paired-reg-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="padding:.6rem .75rem">
+      <div class="card-head" style="margin-bottom:.55rem">
+        <div>
+          <strong>Лидерборд на эталонном срезе</strong>
+          <span class="hint" id="paired-lb-sub" style="margin-left:.5rem">клик по заголовку — сортировка · клик по корзине — открыть режим</span>
+        </div>
+        <div class="seg" id="paired-lb-mode-seg">
+          <button data-mode="abs" class="active">Значения</button>
+          <button data-mode="delta">Δ к Базе A</button>
+        </div>
+      </div>
+      <div style="overflow-x:auto">
+        <table style="margin-bottom:0">
+          <thead id="paired-lb-head"></thead>
+          <tbody id="paired-lb-body"></tbody>
         </table>
       </div>
     </div>
-    <table>
-      <thead><tr><th>Модель</th><th>Роль</th><th>Средняя, %</th><th>1px recall, %</th><th>Ложные 1px</th><th>Испортила NP</th><th>Исправила NP</th></tr></thead>
-      <tbody id="paired-lb-body"></tbody>
-    </table>
   </section>
 
   <!-- CURVES TAB -->
   <section id="tab-curves" class="view">
     <div class="bar">
-      <label>Метрика: <select id="curve-metric"><option value="loss">loss</option><option value="mse">mse</option><option value="pixel">pixel</option><option value="pair">pair</option><option value="pal">pal</option><option value="lr">lr</option></select></label>
-      <span class="hint">Кривые загружаются из training_metrics.json зарегистрированных моделей</span>
+      <label>Метрика: <select id="curve-metric"><option value="loss">loss (общий)</option><option value="mse">mse</option><option value="pixel">pixel</option><option value="pair">pair</option><option value="pal">pal</option><option value="lr">lr</option></select></label>
+      <label><input type="checkbox" id="curve-log"> Лог-шкала Y</label>
+      <label><input type="checkbox" id="curve-skip1"> Скрыть 1-ю эпоху</label>
+      <span class="hint">Наведите мышь на график для сравнения значений всех моделей на конкретной эпохе</span>
     </div>
     <div class="card">
-      <svg id="curves-svg" class="chart" viewBox="0 0 900 260"></svg>
+      <div class="chart-wrap">
+        <svg id="curves-svg" class="chart" viewBox="0 0 960 320"></svg>
+        <div id="curves-tip" class="chart-tip"></div>
+      </div>
       <div class="legend" id="curves-legend"></div>
     </div>
   </section>
@@ -173,13 +318,32 @@ svg.chart{width:100%;height:260px;background:#0f1317;border:1px solid var(--bord
 <script>
 const LAB = window.__PIXELARTER_LAB_DATA__ || {models:[], wild:[], paired:null, training_curves:{}};
 const VERDICT_KEY = "pixelarter_lab_verdicts_v1";
+
+function resolveInitialAB() {
+  const models = LAB.models || [];
+  let a = LAB.default_a || (models[0] && models[0].alias) || "";
+  let b = LAB.default_b || (models[1] && models[1].alias) || "";
+  // Prefer natural convention: A = Champion (Base), B = Candidate when default_a is candidate & default_b is champion
+  const mA = models.find((m) => m.alias === a);
+  const mB = models.find((m) => m.alias === b);
+  if (mA && mB && mA.role === "candidate" && mB.role === "champion") {
+    [a, b] = [b, a];
+  }
+  return [a, b];
+}
+
+const [initA, initB] = resolveInitialAB();
+
 const state = {
   tab: "wild",
-  a: LAB.default_a || (LAB.models[0] && LAB.models[0].alias) || "",
-  b: LAB.default_b || (LAB.models[1] && LAB.models[1].alias) || "",
+  a: initA,
+  b: initB,
   blind: false,
+  // Wild state
   wildIdx: 0,
   wildMode: "medoid",
+  wildLayout: "flip",
+  wildNav: "SRC",
   wildZoom: 8,
   wildGrid: true,
   wildShowInput: false,
@@ -187,12 +351,23 @@ const state = {
   wildX: 0,
   wildY: 0,
   wildSize: 32,
+  // Paired state
   pairedIdx: 0,
   pairedCase: "",
-  pairedZoom: 4,
+  pairedLayout: "flip",
+  pairedZoom: "fit",
+  pairedBg: "checker",
   pairedGrid: false,
   pairedOverlay: true,
   pairedFlip: "B",
+  pairedRegSort: "reg",
+  pairedLbMode: "abs",
+  pairedSortCol: "overall_accuracy",
+  pairedSortDir: -1,
+  pairedHover: null,
+  // Curves state
+  curveLog: false,
+  curveSkip1: false,
   verdicts: JSON.parse(localStorage.getItem(VERDICT_KEY) || "{}"),
 };
 
@@ -211,8 +386,19 @@ function loadImg(src) {
 }
 
 function displayName(alias, slot) {
-  if (state.blind) return slot === "A" ? "Модель A (скрыта)" : "Модель B (скрыта)";
+  if (state.blind) return slot === "A" ? "База A (скрыта)" : "Кандидат B (скрыта)";
   return alias || "—";
+}
+
+function fmtHex(r, g, b) {
+  return "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
+function fmtDate(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("ru-RU", {day:"2-digit", month:"2-digit", year:"numeric", hour:"2-digit", minute:"2-digit"});
 }
 
 function syncModelSelectors() {
@@ -220,8 +406,8 @@ function syncModelSelectors() {
   const selB = document.getElementById("sel-b");
   selA.innerHTML = ""; selB.innerHTML = "";
   if (state.blind) {
-    selA.add(new Option("Модель A (скрыта)", state.a || ""));
-    selB.add(new Option("Модель B (скрыта)", state.b || ""));
+    selA.add(new Option("База A (скрыта)", state.a || ""));
+    selB.add(new Option("Кандидат B (скрыта)", state.b || ""));
     selA.value = state.a || "";
     selB.value = state.b || "";
     selA.disabled = true;
@@ -240,9 +426,11 @@ function syncModelSelectors() {
 
 function initSelectors() {
   syncModelSelectors();
+  const cs = LAB.cache_stats || {};
   document.getElementById("meta-line").textContent =
-    `Собрано: ${LAB.generated_at || "—"} · Моделей: ${LAB.models.length} · Прогонов модели: ${(LAB.cache_stats||{}).model_forward_calls ?? "—"}`;
+    `Обновлено: ${fmtDate(LAB.generated_at)} · Моделей: ${LAB.models.length} · Кэш: ${cs.raw_hits ?? 0} хитов / ${cs.model_forward_calls ?? 0} прогонов`;
 
+  document.getElementById("cnt-wild").textContent = LAB.wild.length ? ` (${LAB.wild.length})` : "";
   const wSel = document.getElementById("wild-work");
   wSel.innerHTML = "";
   LAB.wild.forEach((w, i) => wSel.add(new Option(`${w.id}. ${w.title} (${w.grid_width}×${w.grid_height})`, i)));
@@ -252,21 +440,30 @@ function initSelectors() {
   }
 
   if (LAB.paired && LAB.paired.works && LAB.paired.works.length) {
+    const keys = Object.keys(LAB.paired.works[0].cases || {});
+    document.getElementById("cnt-paired").textContent = ` (${LAB.paired.works.length}×${keys.length})`;
     const pSel = document.getElementById("paired-work");
     pSel.innerHTML = "";
-    LAB.paired.works.forEach((w, i) => pSel.add(new Option(`${w.title} · ${w.id}`, i)));
-    const cSel = document.getElementById("paired-case");
-    cSel.innerHTML = "";
-    const keys = Object.keys(LAB.paired.works[0].cases || {});
-    keys.forEach((k) => cSel.add(new Option(k, k)));
-    state.pairedCase = keys.includes("xy") ? "xy" : (keys[0] || "");
-    cSel.value = state.pairedCase;
+    LAB.paired.works.forEach((w, i) => pSel.add(new Option(`${w.title} (${w.width}×${w.height}) · ${w.id}`, i)));
+    state.pairedCase = keys.includes("jpeg70_420") ? "jpeg70_420" : (keys.includes("xy") ? "xy" : (keys[0] || ""));
+    const seg = document.getElementById("paired-cases-seg");
+    seg.innerHTML = "";
+    keys.forEach((k) => {
+      const btn = document.createElement("button");
+      btn.dataset.case = k;
+      btn.textContent = k;
+      btn.classList.toggle("active", k === state.pairedCase);
+      btn.onclick = () => { state.pairedCase = k; renderPaired(); };
+      seg.append(btn);
+    });
+  } else {
+    document.getElementById("cnt-paired").textContent = " (нет)";
   }
 }
 
 function drawGridLines(ctx, w, h, zoom) {
   if (zoom < 4) return;
-  ctx.strokeStyle = "rgba(255,255,255,0.14)";
+  ctx.strokeStyle = "rgba(255,255,255,0.16)";
   ctx.lineWidth = 1;
   ctx.beginPath();
   for (let x = 0; x <= w; x++) { ctx.moveTo(x * zoom + 0.5, 0); ctx.lineTo(x * zoom + 0.5, h * zoom); }
@@ -278,6 +475,25 @@ function drawBox(ctx, x, y, size, scaleX, scaleY) {
   ctx.strokeStyle = "#4ea1ff";
   ctx.lineWidth = 2;
   ctx.strokeRect(x * scaleX, y * scaleY, size * scaleX, size * scaleY);
+  ctx.strokeStyle = "rgba(0,0,0,0.65)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x * scaleX - 1, y * scaleY - 1, size * scaleX + 2, size * scaleY + 2);
+}
+
+function drawHoverCrosshair(ctx, pt, zoom) {
+  if (!pt) return;
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(pt.x * zoom + 0.5, pt.y * zoom + 0.5, zoom - 1, zoom - 1);
+  ctx.strokeStyle = "rgba(0,0,0,0.8)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(pt.x * zoom - 0.5, pt.y * zoom - 0.5, zoom + 1, zoom + 1);
+}
+
+function setSegActive(containerId, attr, val) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  el.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset[attr] === val));
 }
 
 async function renderWild() {
@@ -285,16 +501,26 @@ async function renderWild() {
   if (!work) return;
   const mode = work.modes[state.wildMode] || Object.values(work.modes)[0];
   const mA = mode.models[state.a], mB = mode.models[state.b];
-  document.getElementById("wild-head-a").textContent = displayName(state.a, "A");
-  document.getElementById("wild-head-b").textContent = displayName(state.b, "B");
+
+  setSegActive("wild-mode-seg", "mode", state.wildMode);
+  setSegActive("wild-layout-seg", "layout", state.wildLayout);
+  setSegActive("wild-nav-seg", "nav", state.wildNav);
+  setSegActive("wild-layer-seg", "layer", state.wildFlip);
+
+  document.getElementById("wild-head-a").textContent = `База A · ${displayName(state.a, "A")}`;
+  document.getElementById("wild-head-b").textContent = `Кандидат B · ${displayName(state.b, "B")}`;
   document.getElementById("wild-coord-pill").innerHTML = `Фрагмент: <strong>${state.wildX}, ${state.wildY} (${state.wildSize}×${state.wildSize})</strong>`;
-  document.getElementById("wild-input-card").style.display = state.wildShowInput ? "block" : "none";
+  document.getElementById("wild-input-card").style.display = state.wildShowInput ? "flex" : "none";
+  document.getElementById("wild-flip-box").style.display = state.wildLayout === "flip" ? "flex" : "none";
+  document.getElementById("wild-a-loupe-box").style.display = state.wildLayout === "side" ? "flex" : "none";
+  document.getElementById("wild-b-loupe-box").style.display = state.wildLayout === "side" ? "flex" : "none";
 
   const bmWrap = document.getElementById("wild-bookmarks");
   bmWrap.innerHTML = '<span class="hint">Закладки:</span>';
   (work.bookmarks || []).forEach((bm) => {
     const btn = document.createElement("button");
     btn.className = "bm-btn";
+    btn.classList.toggle("active", bm.x === state.wildX && bm.y === state.wildY);
     btn.textContent = `${bm.label} (${bm.x}, ${bm.y})`;
     btn.onclick = () => { state.wildX = bm.x; state.wildY = bm.y; state.wildSize = bm.size || 32; renderWild(); };
     bmWrap.append(btn);
@@ -307,50 +533,46 @@ async function renderWild() {
     loadImg(mode.input_grid),
   ]);
 
-  const previewW = Math.min(480, work.grid_width * 2);
+  const previewW = Math.min(390, work.grid_width * 2);
   const scaleGrid = previewW / work.grid_width;
   const previewH = Math.round(work.grid_height * scaleGrid);
-
-  function paintFull(canvasId, im, isSource) {
-    const c = document.getElementById(canvasId);
-    c.width = previewW; c.height = previewH;
-    const ctx = c.getContext("2d");
-    ctx.imageSmoothingEnabled = isSource;
-    if (im) ctx.drawImage(im, 0, 0, previewW, previewH);
-    drawBox(ctx, state.wildX, state.wildY, state.wildSize, scaleGrid, scaleGrid);
-    c.onclick = (ev) => {
-      const r = c.getBoundingClientRect();
-      const gx = Math.floor(((ev.clientX - r.left) / r.width) * work.grid_width - state.wildSize / 2);
-      const gy = Math.floor(((ev.clientY - r.top) / r.height) * work.grid_height - state.wildSize / 2);
-      state.wildX = Math.max(0, Math.min(work.grid_width - state.wildSize, gx));
-      state.wildY = Math.max(0, Math.min(work.grid_height - state.wildSize, gy));
-      renderWild();
-    };
-  }
-  paintFull("wild-src-canvas", srcIm, true);
-  paintFull("wild-a-canvas", imA, false);
-  paintFull("wild-b-canvas", imB, false);
+  const navCanvas = document.getElementById("wild-nav-canvas");
+  navCanvas.width = previewW; navCanvas.height = previewH;
+  const nctx = navCanvas.getContext("2d");
+  const navImg = state.wildNav === "A" ? imA : (state.wildNav === "B" ? imB : srcIm);
+  nctx.imageSmoothingEnabled = state.wildNav === "SRC";
+  if (navImg) nctx.drawImage(navImg, 0, 0, previewW, previewH);
+  drawBox(nctx, state.wildX, state.wildY, state.wildSize, scaleGrid, scaleGrid);
+  navCanvas.onclick = (ev) => {
+    const r = navCanvas.getBoundingClientRect();
+    const gx = Math.floor(((ev.clientX - r.left) / r.width) * work.grid_width - state.wildSize / 2);
+    const gy = Math.floor(((ev.clientY - r.top) / r.height) * work.grid_height - state.wildSize / 2);
+    state.wildX = Math.max(0, Math.min(work.grid_width - state.wildSize, gx));
+    state.wildY = Math.max(0, Math.min(work.grid_height - state.wildSize, gy));
+    renderWild();
+  };
 
   const z = state.wildZoom, sz = state.wildSize;
-  const flipCanvas = document.getElementById("wild-flip-canvas");
-  flipCanvas.width = sz * z; flipCanvas.height = sz * z;
-  const fctx = flipCanvas.getContext("2d");
-  fctx.imageSmoothingEnabled = false;
+  function paintLoupe(canvasId, im) {
+    const c = document.getElementById(canvasId);
+    c.width = sz * z; c.height = sz * z;
+    const ctx = c.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    if (im) ctx.drawImage(im, state.wildX, state.wildY, sz, sz, 0, 0, sz * z, sz * z);
+    if (state.wildGrid) drawGridLines(ctx, sz, sz, z);
+  }
+
   const flipImg = state.wildFlip === "A" ? imA : (state.wildFlip === "IN" ? imIn : imB);
-  if (flipImg) fctx.drawImage(flipImg, state.wildX, state.wildY, sz, sz, 0, 0, sz * z, sz * z);
-  if (state.wildGrid) drawGridLines(fctx, sz, sz, z);
-  const flipText = state.wildFlip === "A" ? displayName(state.a, "A") : (state.wildFlip === "IN" ? "Вход" : displayName(state.b, "B"));
-  document.getElementById("wild-flip-label").textContent = flipText;
+  const flipText = state.wildFlip === "A" ? `База A · ${displayName(state.a, "A")}` : (state.wildFlip === "IN" ? "Вход на сетке" : `Кандидат B · ${displayName(state.b, "B")}`);
   document.getElementById("wild-loupe-tag").textContent = flipText;
 
-  if (state.wildShowInput && imIn) {
-    const ic = document.getElementById("wild-in-canvas");
-    ic.width = sz * z; ic.height = sz * z;
-    const ictx = ic.getContext("2d");
-    ictx.imageSmoothingEnabled = false;
-    ictx.drawImage(imIn, state.wildX, state.wildY, sz, sz, 0, 0, sz * z, sz * z);
-    if (state.wildGrid) drawGridLines(ictx, sz, sz, z);
+  if (state.wildLayout === "flip") {
+    paintLoupe("wild-flip-canvas", flipImg);
+  } else {
+    paintLoupe("wild-a-loupe-canvas", imA);
+    paintLoupe("wild-b-loupe-canvas", imB);
   }
+  if (state.wildShowInput) paintLoupe("wild-in-canvas", imIn);
 
   // Diff map A vs B inside crop
   const dc = document.getElementById("wild-diff-canvas");
@@ -366,8 +588,8 @@ async function renderWild() {
     const dB = tmpB.getContext("2d").getImageData(0, 0, sz, sz).data;
     let diffCount = 0;
     dctx.drawImage(imB, state.wildX, state.wildY, sz, sz, 0, 0, sz * z, sz * z);
-    dctx.fillStyle = "rgba(0,0,0,0.55)"; dctx.fillRect(0, 0, sz * z, sz * z);
-    dctx.fillStyle = "rgba(255,93,108,0.85)";
+    dctx.fillStyle = "rgba(0,0,0,0.58)"; dctx.fillRect(0, 0, sz * z, sz * z);
+    dctx.fillStyle = "rgba(255,91,110,0.88)";
     for (let y = 0; y < sz; y++) {
       for (let x = 0; x < sz; x++) {
         const o = (y * sz + x) * 4;
@@ -377,7 +599,7 @@ async function renderWild() {
         }
       }
     }
-    document.getElementById("wild-diff-pill").innerHTML = `Расхождение в кропе: <strong>${diffCount} / ${sz*sz}</strong>`;
+    document.getElementById("wild-diff-pill").innerHTML = `A ≠ B в кропе: <strong>${diffCount} / ${sz*sz}</strong>`;
   }
   if (state.wildGrid) drawGridLines(dctx, sz, sz, z);
 
@@ -387,9 +609,12 @@ async function renderWild() {
   for (const [alias, info] of Object.entries(mode.models)) {
     const m = info.metrics || {};
     const tr = document.createElement("tr");
-    const name = state.blind ? (alias === state.a ? "Модель A" : alias === state.b ? "Модель B" : "Модель") : alias;
+    if (alias === state.a) tr.classList.add("row-a");
+    if (alias === state.b) tr.classList.add("row-b");
+    const badge = alias === state.a ? ' <span class="badge badge-a">A</span>' : (alias === state.b ? ' <span class="badge badge-b">B</span>' : "");
+    const name = state.blind ? (alias === state.a ? "База A" : alias === state.b ? "Кандидат B" : "Модель") : alias;
     const idem = m.idempotency_changed_pct == null ? "—" : `${m.idempotency_changed_cells} (${m.idempotency_changed_pct.toFixed(2)}%)`;
-    tr.innerHTML = `<td>${name}</td><td>${m.changed_from_input_cells ?? "—"} (${(m.changed_from_input_pct ?? 0).toFixed(2)}%)</td>`
+    tr.innerHTML = `<td>${name}${badge}</td><td>${m.changed_from_input_cells ?? "—"} (${(m.changed_from_input_pct ?? 0).toFixed(2)}%)</td>`
       + `<td>${m.input_1px_count ?? "—"}</td><td>${m.output_1px_count ?? "—"}</td>`
       + `<td class="warn">+${m.appeared_1px_count ?? 0}</td><td class="bad">−${m.disappeared_1px_count ?? 0}</td><td>${idem}</td>`;
     tbody.append(tr);
@@ -409,92 +634,321 @@ function updateVerdictUI() {
     b.classList.toggle("chosen", Boolean(entry && entry.choice === b.dataset.verdict));
   });
   document.getElementById("verdict-status").textContent = entry
-    ? `Сохранено: ${entry.choice} (${Object.keys(state.verdicts).length} вердиктов)`
+    ? `Выбрано: ${entry.choice} · всего вердиктов: ${Object.keys(state.verdicts).length}`
     : `Всего сохранено вердиктов: ${Object.keys(state.verdicts).length}`;
+}
+
+let pairedPixelCache = null;
+
+function computePairedZoom(work, isQuad) {
+  if (state.pairedZoom !== "fit") return Number(state.pairedZoom);
+  const frame = document.getElementById("paired-flip-frame");
+  const availW = Math.max(320, (frame ? frame.clientWidth : 760) - 24);
+  const availH = isQuad ? 280 : 520;
+  const maxW = isQuad ? Math.floor((availW - 24) / 2) : availW;
+  const z = Math.floor(Math.min(maxW / work.width, availH / work.height));
+  return Math.max(2, Math.min(12, z));
+}
+
+function getPairedRegList(P) {
+  const pairKey = `${state.a}->${state.b}`;
+  const raw = (P.pair_regressions && P.pair_regressions[pairKey])
+    || (state.a === P.model_a && state.b === P.model_b ? (P.top_regressions || []) : []);
+  const list = raw.slice();
+  if (state.pairedRegSort === "reg") {
+    list.sort((x, y) => (y.a_right_b_wrong - x.a_right_b_wrong) || (x.a_wrong_b_right - y.a_wrong_b_right));
+  } else if (state.pairedRegSort === "win") {
+    list.sort((x, y) => (y.a_wrong_b_right - x.a_wrong_b_right) || (x.a_right_b_wrong - y.a_right_b_wrong));
+  } else {
+    list.sort((x, y) => Math.abs(y.a_wrong_b_right - y.a_right_b_wrong) - Math.abs(x.a_wrong_b_right - x.a_right_b_wrong));
+  }
+  return list;
+}
+
+function updatePairedInspector() {
+  const el = document.getElementById("paired-inspector");
+  if (!pairedPixelCache || !state.pairedHover) {
+    el.textContent = "Наведите курсор на спрайт, чтобы увидеть координаты и сравнение пикселя (Эталон · База A · Кандидат B)";
+    return;
+  }
+  const {w, h, dT, dA, dB} = pairedPixelCache;
+  const {x, y} = state.pairedHover;
+  if (x < 0 || y < 0 || x >= w || y >= h) return;
+  const o = (y * w + x) * 4;
+  if (dT[o+3] === 0) {
+    el.innerHTML = `<span>(${x}, ${y})</span> <span class="muted">прозрачный фон (alpha=0, не учитывается в метрике)</span>`;
+    return;
+  }
+  const hexT = fmtHex(dT[o], dT[o+1], dT[o+2]);
+  const hexA = fmtHex(dA[o], dA[o+1], dA[o+2]);
+  const hexB = fmtHex(dB[o], dB[o+1], dB[o+2]);
+  const okA = hexA === hexT;
+  const okB = hexB === hexT;
+  el.innerHTML =
+    `<span><strong>(${x}, ${y})</strong></span>`
+    + `<span>Эталон: <i class="swatch" style="background:${hexT}"></i>${hexT}</span>`
+    + `<span>База A: <i class="swatch" style="background:${hexA}"></i>${hexA} <strong class="${okA?"good":"bad"}">${okA?"✓":"✗"}</strong></span>`
+    + `<span>Кандидат B: <i class="swatch" style="background:${hexB}"></i>${hexB} <strong class="${okB?"good":"bad"}">${okB?"✓":"✗"}</strong></span>`;
 }
 
 async function renderPaired() {
   const P = LAB.paired;
   if (!P || !P.works || !P.works.length) return;
+
+  setSegActive("paired-cases-seg", "case", state.pairedCase);
+  setSegActive("paired-layout-seg", "layout", state.pairedLayout);
+  setSegActive("paired-bg-seg", "bg", state.pairedBg);
+  setSegActive("paired-layer-seg", "layer", state.pairedFlip);
+  setSegActive("paired-reg-sort-seg", "sort", state.pairedRegSort);
+  setSegActive("paired-lb-mode-seg", "mode", state.pairedLbMode);
+
+  const bgClass = "bg-" + state.pairedBg;
+  document.querySelectorAll("#tab-paired .frame").forEach((f) => {
+    f.classList.remove("bg-checker", "bg-dark", "bg-gray");
+    f.classList.add(bgClass);
+  });
+
   const work = P.works[state.pairedIdx];
   const c = work.cases[state.pairedCase] || Object.values(work.cases)[0];
   const mA = c.models[state.a], mB = c.models[state.b];
   const [imT, imIn, imA, imB] = await Promise.all([
     loadImg(work.truth), loadImg(c.input), loadImg(mA && mA.image), loadImg(mB && mB.image),
   ]);
-  const z = state.pairedZoom;
-  const canvas = document.getElementById("paired-canvas");
-  canvas.width = work.width * z; canvas.height = work.height * z;
-  const ctx = canvas.getContext("2d");
-  ctx.imageSmoothingEnabled = false;
-  const map = {IN: imIn, A: imA, B: imB, T: imT};
-  const activeImg = map[state.pairedFlip] || imB || imA || imT;
-  if (activeImg) ctx.drawImage(activeImg, 0, 0, canvas.width, canvas.height);
 
-  if (state.pairedOverlay && imT && imA && imB) {
-    const read = (im) => {
-      const t = document.createElement("canvas"); t.width = work.width; t.height = work.height;
-      t.getContext("2d").drawImage(im, 0, 0);
-      return t.getContext("2d").getImageData(0, 0, work.width, work.height).data;
-    };
-    const dT = read(imT), dA = read(imA), dB = read(imB);
-    let broken = 0, fixed = 0, bothDiff = 0;
+  const readPixels = (im) => {
+    const t = document.createElement("canvas"); t.width = work.width; t.height = work.height;
+    if (im) t.getContext("2d").drawImage(im, 0, 0);
+    return t.getContext("2d").getImageData(0, 0, work.width, work.height).data;
+  };
+  const dT = readPixels(imT), dA = readPixels(imA), dB = readPixels(imB);
+  pairedPixelCache = {w: work.width, h: work.height, dT, dA, dB};
+
+  let broken = 0, fixed = 0, bothDiff = 0;
+  for (let y = 0; y < work.height; y++) {
+    for (let x = 0; x < work.width; x++) {
+      const o = (y * work.width + x) * 4;
+      if (dT[o+3] === 0) continue;
+      const okA = dA[o] === dT[o] && dA[o+1] === dT[o+1] && dA[o+2] === dT[o+2];
+      const okB = dB[o] === dT[o] && dB[o+1] === dT[o+1] && dB[o+2] === dT[o+2];
+      if (okA && !okB) broken++;
+      else if (!okA && okB) fixed++;
+      else if (!okA && !okB && (dA[o] !== dB[o] || dA[o+1] !== dB[o+1] || dA[o+2] !== dB[o+2])) bothDiff++;
+    }
+  }
+  const net = fixed - broken;
+  const netCls = net > 0 ? "good" : (net < 0 ? "bad" : "");
+  document.getElementById("paired-ab-pill").innerHTML =
+    `Кандидат B исправил: <strong class="good">+${fixed}</strong> · сломал: <strong class="bad">−${broken}</strong> · баланс: <strong class="${netCls}">${net>=0?"+":""}${net}</strong>`;
+
+  const paintErrorOverlay = (ctx, z) => {
     for (let y = 0; y < work.height; y++) {
       for (let x = 0; x < work.width; x++) {
         const o = (y * work.width + x) * 4;
         if (dT[o+3] === 0) continue;
         const okA = dA[o] === dT[o] && dA[o+1] === dT[o+1] && dA[o+2] === dT[o+2];
         const okB = dB[o] === dT[o] && dB[o+1] === dT[o+1] && dB[o+2] === dT[o+2];
-        if (okA && !okB) { broken++; ctx.fillStyle = "rgba(255,77,109,0.65)"; ctx.fillRect(x*z, y*z, z, z); }
-        else if (!okA && okB) { fixed++; ctx.fillStyle = "rgba(72,209,138,0.65)"; ctx.fillRect(x*z, y*z, z, z); }
+        if (okA && !okB) { ctx.fillStyle = "rgba(255,91,110,0.62)"; ctx.fillRect(x*z, y*z, z, z); }
+        else if (!okA && okB) { ctx.fillStyle = "rgba(63,209,133,0.62)"; ctx.fillRect(x*z, y*z, z, z); }
         else if (!okA && !okB && (dA[o] !== dB[o] || dA[o+1] !== dB[o+1] || dA[o+2] !== dB[o+2])) {
-          bothDiff++; ctx.fillStyle = "rgba(245,185,66,0.55)"; ctx.fillRect(x*z, y*z, z, z);
+          ctx.fillStyle = "rgba(245,185,66,0.52)"; ctx.fillRect(x*z, y*z, z, z);
         }
       }
     }
-    document.getElementById("paired-ab-pill").innerHTML =
-      `B испортил: <strong class="bad">${broken}</strong> · исправил: <strong class="good">${fixed}</strong> · разн. ошибки: <strong class="warn">${bothDiff}</strong>`;
-  }
-  if (state.pairedGrid) drawGridLines(ctx, work.width, work.height, z);
-  const labelMap = {IN: "Вход", A: displayName(state.a, "A"), B: displayName(state.b, "B"), T: "Эталон"};
-  document.getElementById("paired-flip-label").textContent = labelMap[state.pairedFlip] || state.pairedFlip;
-  document.getElementById("paired-stage-title").textContent = `${work.title} · ${state.pairedCase} · ${labelMap[state.pairedFlip]}`;
+  };
 
+  const isQuad = state.pairedLayout === "quad";
+  document.getElementById("paired-flip-frame").style.display = isQuad ? "none" : "flex";
+  document.getElementById("paired-quad-grid").style.display = isQuad ? "grid" : "none";
+  document.getElementById("paired-layer-seg").style.display = isQuad ? "none" : "inline-flex";
+
+  const z = computePairedZoom(work, isQuad);
+  const labelMap = {IN: "Вход", A: `База A (${displayName(state.a,"A")})`, B: `Кандидат B (${displayName(state.b,"B")})`, T: "Эталон"};
+  document.getElementById("paired-stage-title").textContent = `${work.title} · ${state.pairedCase} (${z}×)`;
+
+  const attachHover = (canvas) => {
+    canvas.onmousemove = (ev) => {
+      const r = canvas.getBoundingClientRect();
+      const x = Math.floor(((ev.clientX - r.left) / r.width) * work.width);
+      const y = Math.floor(((ev.clientY - r.top) / r.height) * work.height);
+      if (!state.pairedHover || state.pairedHover.x !== x || state.pairedHover.y !== y) {
+        state.pairedHover = {x, y};
+        updatePairedInspector();
+        if (isQuad) renderPaired();
+      }
+    };
+    canvas.onmouseleave = () => {
+      state.pairedHover = null;
+      updatePairedInspector();
+      if (isQuad) renderPaired();
+    };
+  };
+
+  if (!isQuad) {
+    const canvas = document.getElementById("paired-canvas");
+    canvas.width = work.width * z; canvas.height = work.height * z;
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    const activeImg = {IN: imIn, A: imA, B: imB, T: imT}[state.pairedFlip] || imB || imA || imT;
+    if (activeImg) ctx.drawImage(activeImg, 0, 0, canvas.width, canvas.height);
+    const showOverlay = state.pairedOverlay && (state.pairedFlip === "A" || state.pairedFlip === "B");
+    if (showOverlay) paintErrorOverlay(ctx, z);
+    if (state.pairedGrid) drawGridLines(ctx, work.width, work.height, z);
+    attachHover(canvas);
+    document.getElementById("paired-overlay-hint").innerHTML =
+      (state.pairedOverlay && !showOverlay)
+        ? '<span class="warn">Маска скрыта на Входе/Эталоне</span> · <span class="kbd">Пробел</span> A↔B'
+        : '<span class="kbd">Пробел</span> A↔B · <span class="kbd">1–4</span> слои · <span class="kbd">↑/↓</span> кейсы';
+  } else {
+    document.getElementById("q-truth-meta").textContent = `${work.width}×${work.height}`;
+    document.getElementById("q-a-meta").textContent = mA ? `${displayName(state.a,"A")} · ${mA.accuracy.toFixed(2)}%` : "";
+    document.getElementById("q-b-meta").textContent = mB ? `${displayName(state.b,"B")} · ${mB.accuracy.toFixed(2)}%` : "";
+    const drawQuad = (id, im, withOverlay) => {
+      const cv = document.getElementById(id);
+      cv.width = work.width * z; cv.height = work.height * z;
+      const ctx = cv.getContext("2d");
+      ctx.imageSmoothingEnabled = false;
+      if (im) ctx.drawImage(im, 0, 0, cv.width, cv.height);
+      if (withOverlay) paintErrorOverlay(ctx, z);
+      if (state.pairedGrid) drawGridLines(ctx, work.width, work.height, z);
+      if (state.pairedHover) drawHoverCrosshair(ctx, state.pairedHover, z);
+      attachHover(cv);
+    };
+    drawQuad("paired-q-truth", imT, false);
+    drawQuad("paired-q-a", imA, false);
+    drawQuad("paired-q-b", imB, false);
+    drawQuad("paired-q-diff", imB, true);
+  }
+  updatePairedInspector();
+
+  // Regressions / Wins list
   const regBody = document.getElementById("paired-reg-body");
   regBody.innerHTML = "";
-  const pairKey = `${state.a}->${state.b}`;
-  const regList = (P.pair_regressions && P.pair_regressions[pairKey])
-    || (state.a === P.model_a && state.b === P.model_b ? (P.top_regressions || []) : []);
-  regList.slice(0, 10).forEach((r) => {
+  const regList = getPairedRegList(P);
+  regList.slice(0, 15).forEach((r) => {
     const tr = document.createElement("tr");
     tr.className = "clickable";
-    tr.innerHTML = `<td>${r.title} (${r.case})</td><td class="bad">−${r.a_right_b_wrong}</td><td class="good">+${r.a_wrong_b_right}</td>`;
+    if (r.work_id === work.id && r.case === state.pairedCase) tr.classList.add("row-active");
+    const d = r.a_wrong_b_right - r.a_right_b_wrong;
+    const dCls = d > 0 ? "good" : (d < 0 ? "bad" : "muted");
+    tr.innerHTML = `<td>${r.title}<span class="subval">${r.case}</span></td>`
+      + `<td class="good">+${r.a_wrong_b_right}</td>`
+      + `<td class="bad">−${r.a_right_b_wrong}</td>`
+      + `<td class="${dCls}"><strong>${d>=0?"+":""}${d}</strong></td>`;
     tr.onclick = () => {
       const wi = P.works.findIndex((w) => w.id === r.work_id);
       if (wi >= 0) {
         state.pairedIdx = wi; state.pairedCase = r.case;
         document.getElementById("paired-work").value = wi;
-        document.getElementById("paired-case").value = r.case;
         renderPaired();
       }
     };
     regBody.append(tr);
   });
 
-  const lbBody = document.getElementById("paired-lb-body");
-  lbBody.innerHTML = "";
-  (P.leaderboard || []).forEach((row, idx) => {
+  renderPairedLeaderboard(P);
+}
+
+function renderPairedLeaderboard(P) {
+  const rows = (P.leaderboard || []).slice();
+  if (!rows.length) return;
+  const caseKeys = Object.keys(rows[0].cases || {});
+  const baseRow = rows.find((r) => r.alias === state.a);
+
+  const getVal = (row, col) => {
+    if (col === "overall_accuracy") return row.overall_accuracy ?? 0;
+    if (col === "1px_recall") return (row.single_pixel || {}).authorial_1px_recall_pct ?? 0;
+    if (col === "spurious_1px") return (row.single_pixel || {}).spurious_1px_count ?? 0;
+    if (col === "np_net") {
+      const np = row.vs_nearest_palette || {};
+      return (np.fixed_dirty_cells ?? 0) - (np.damaged_clean_cells ?? 0);
+    }
+    if (col.startsWith("case:")) return (row.cases || {})[col.slice(5)] ?? 0;
+    return 0;
+  };
+
+  rows.sort((x, y) => (getVal(x, state.pairedSortCol) - getVal(y, state.pairedSortCol)) * state.pairedSortDir);
+
+  const cols = [
+    {id: "alias", label: "Модель", sortable: false},
+    {id: "role", label: "Роль", sortable: false},
+    {id: "overall_accuracy", label: "Средняя, %", sortable: true, higherBetter: true},
+    ...caseKeys.map((k) => ({id: "case:" + k, label: k.replace("blur05_jpeg70_420", "blur+jpg").replace("jpeg70_420", "jpg70"), caseKey: k, sortable: true, higherBetter: true})),
+    {id: "1px_recall", label: "1px recall, %", sortable: true, higherBetter: true},
+    {id: "spurious_1px", label: "Ложные 1px", sortable: true, higherBetter: false},
+    {id: "np_net", label: "vs Наивная палитра", sortable: true, higherBetter: true, title: "Чистый выигрыш (исправлено − сломано) относительно ближайшего цвета палитры"},
+  ];
+
+  const thead = document.getElementById("paired-lb-head");
+  thead.innerHTML = "";
+  const htr = document.createElement("tr");
+  cols.forEach((col) => {
+    const th = document.createElement("th");
+    if (col.title) th.title = col.title;
+    const arrow = state.pairedSortCol === col.id ? (state.pairedSortDir < 0 ? " ▼" : " ▲") : "";
+    th.textContent = col.label + arrow;
+    if (col.sortable) {
+      th.classList.add("sortable");
+      if (state.pairedSortCol === col.id) th.classList.add("sorted");
+      th.onclick = () => {
+        if (col.caseKey) state.pairedCase = col.caseKey;
+        if (state.pairedSortCol === col.id) state.pairedSortDir *= -1;
+        else { state.pairedSortCol = col.id; state.pairedSortDir = col.higherBetter ? -1 : 1; }
+        renderPaired();
+      };
+    }
+    htr.append(th);
+  });
+  thead.append(htr);
+
+  const isDelta = state.pairedLbMode === "delta" && Boolean(baseRow);
+  const fmtNum = (val, baseVal, digits, higherBetter) => {
+    if (!isDelta) return val.toFixed(digits);
+    const d = val - baseVal;
+    if (Math.abs(d) < 1e-9) return '<span class="muted">0</span>';
+    const good = higherBetter ? d > 0 : d < 0;
+    return `<span class="${good?"good":"bad"}">${d>0?"+":""}${d.toFixed(digits)}</span>`;
+  };
+
+  const tbody = document.getElementById("paired-lb-body");
+  tbody.innerHTML = "";
+  rows.forEach((row, idx) => {
     const tr = document.createElement("tr");
+    const isA = row.alias === state.a, isB = row.alias === state.b;
+    if (isA) tr.classList.add("row-a");
+    if (isB) tr.classList.add("row-b");
     const np = row.vs_nearest_palette || {};
+    const npNet = (np.fixed_dirty_cells ?? 0) - (np.damaged_clean_cells ?? 0);
+    const baseNp = baseRow ? ((baseRow.vs_nearest_palette || {}).fixed_dirty_cells ?? 0) - ((baseRow.vs_nearest_palette || {}).damaged_clean_cells ?? 0) : 0;
     const p1 = row.single_pixel || {};
+    const baseP1 = baseRow ? (baseRow.single_pixel || {}) : {};
+
     const lbAlias = state.blind
-      ? (row.alias === state.a ? "Модель A (скрыта)" : (row.alias === state.b ? "Модель B (скрыта)" : `Модель #${idx + 1} (скрыта)`))
+      ? (isA ? "База A (скрыта)" : (isB ? "Кандидат B (скрыта)" : `Модель #${idx + 1} (скрыта)`))
       : row.alias;
-    const lbRole = state.blind ? "—" : row.role;
-    tr.innerHTML = `<td>${lbAlias}</td><td>${lbRole}</td><td><strong>${row.overall_accuracy.toFixed(4)}</strong></td>`
-      + `<td>${(p1.authorial_1px_recall_pct ?? 0).toFixed(2)}</td><td>${p1.spurious_1px_count ?? 0}</td>`
-      + `<td class="bad">${np.damaged_clean_cells ?? 0}</td><td class="good">${np.fixed_dirty_cells ?? 0}</td>`;
-    lbBody.append(tr);
+    const badge = isA ? ' <span class="badge badge-a">A</span>' : (isB ? ' <span class="badge badge-b">B</span>' : "");
+    const pickBtn = (!state.blind && !isB) ? `<button class="pick-btn" data-pick="${row.alias}" title="Поставить в слот Кандидата B">→ B</button>` : "";
+    const lbRole = state.blind ? "—" : `<span class="badge badge-role">${row.role}</span>`;
+
+    let html = `<td>${lbAlias}${badge}${pickBtn}</td><td>${lbRole}</td>`
+      + `<td><strong>${fmtNum(row.overall_accuracy, baseRow ? baseRow.overall_accuracy : 0, 4, true)}</strong></td>`;
+    caseKeys.forEach((k) => {
+      const v = (row.cases || {})[k] ?? 0;
+      const bv = baseRow ? ((baseRow.cases || {})[k] ?? 0) : 0;
+      html += `<td>${fmtNum(v, bv, 2, true)}</td>`;
+    });
+    html += `<td>${fmtNum(p1.authorial_1px_recall_pct ?? 0, baseP1.authorial_1px_recall_pct ?? 0, 2, true)}</td>`
+      + `<td>${fmtNum(p1.spurious_1px_count ?? 0, baseP1.spurious_1px_count ?? 0, 0, false)}</td>`
+      + `<td>${isDelta ? fmtNum(npNet, baseNp, 0, true) : `<strong class="good">+${npNet}</strong><span class="subval">+${np.fixed_dirty_cells ?? 0} / −${np.damaged_clean_cells ?? 0}</span>`}</td>`;
+    tr.innerHTML = html;
+    const btn = tr.querySelector(".pick-btn");
+    if (btn) {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        state.b = btn.dataset.pick;
+        renderAll();
+      };
+    }
+    tbody.append(tr);
   });
 }
 
@@ -502,37 +956,100 @@ function renderCurves() {
   const metric = document.getElementById("curve-metric").value;
   const svg = document.getElementById("curves-svg");
   const leg = document.getElementById("curves-legend");
-  const colors = ["#4ea1ff", "#48d18a", "#f5b942", "#ff5d6c", "#c084fc"];
+  const tip = document.getElementById("curves-tip");
+  const colors = ["#4ea1ff", "#3fd185", "#f5b942", "#ff5b6e", "#c084fc", "#2dd4bf"];
+
   const series = Object.entries(LAB.training_curves || {})
-    .map(([alias, pts]) => [alias, (pts || []).filter((p) => Number.isFinite(Number(p[metric])))])
+    .map(([alias, pts]) => {
+      let clean = (pts || [])
+        .map((p, i) => ({x: Number(p.epoch ?? i + 1), y: Number(p[metric])}))
+        .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y) && (!state.curveLog || p.y > 0));
+      if (state.curveSkip1 && clean.length > 1) clean = clean.filter((p) => p.x > 1);
+      return [alias, clean];
+    })
     .filter(([, pts]) => pts.length > 0);
-  svg.innerHTML = ""; leg.innerHTML = "";
+
+  svg.innerHTML = ""; leg.innerHTML = ""; tip.style.display = "none";
   if (!series.length) {
-    svg.innerHTML = '<text x="450" y="130" fill="#98a4b0" text-anchor="middle">Нет данных training_metrics.json для выбранной метрики</text>';
+    svg.innerHTML = '<text x="480" y="160" fill="#8f9ca9" text-anchor="middle">Нет данных training_metrics.json для выбранной метрики</text>';
     return;
   }
-  const allX = series.flatMap(([, pts]) => pts.map((p, i) => Number(p.epoch ?? i + 1)));
-  const allY = series.flatMap(([, pts]) => pts.map((p) => Number(p[metric])));
+
+  const allX = series.flatMap(([, pts]) => pts.map((p) => p.x));
+  const yMap = (v) => state.curveLog ? Math.log10(v) : v;
+  const allY = series.flatMap(([, pts]) => pts.map((p) => yMap(p.y)));
   const minX = Math.min(...allX), maxX = Math.max(...allX, minX + 1);
   const minY = Math.min(...allY), maxY = Math.max(...allY, minY + 1e-9);
-  const pad = {l: 56, r: 20, t: 18, b: 28}, W = 900 - pad.l - pad.r, H = 260 - pad.t - pad.b;
+  const pad = {l: 68, r: 22, t: 20, b: 32}, W = 960 - pad.l - pad.r, H = 320 - pad.t - pad.b;
   const sx = (x) => pad.l + ((x - minX) / (maxX - minX)) * W;
-  const sy = (y) => pad.t + H - ((y - minY) / (maxY - minY)) * H;
+  const sy = (y) => pad.t + H - ((yMap(y) - minY) / (maxY - minY)) * H;
 
-  svg.innerHTML += `<line x1="${pad.l}" y1="${pad.t+H}" x2="${pad.l+W}" y2="${pad.t+H}" stroke="#313942"/>`;
-  svg.innerHTML += `<line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${pad.t+H}" stroke="#313942"/>`;
+  let markup = "";
+  for (let i = 0; i <= 4; i++) {
+    const frac = i / 4;
+    const yy = pad.t + H - frac * H;
+    const rawVal = minY + frac * (maxY - minY);
+    const val = state.curveLog ? Math.pow(10, rawVal) : rawVal;
+    const label = val < 0.001 ? val.toExponential(1) : val.toFixed(4);
+    markup += `<line x1="${pad.l}" y1="${yy.toFixed(1)}" x2="${pad.l+W}" y2="${yy.toFixed(1)}" stroke="#212934"/>`;
+    markup += `<text x="${pad.l-8}" y="${(yy+4).toFixed(1)}" fill="#8f9ca9" font-size="11" text-anchor="end">${label}</text>`;
+  }
+  for (let i = 0; i <= 5; i++) {
+    const ep = Math.round(minX + (i / 5) * (maxX - minX));
+    const xx = sx(ep);
+    markup += `<line x1="${xx.toFixed(1)}" y1="${pad.t}" x2="${xx.toFixed(1)}" y2="${pad.t+H}" stroke="#1c222b"/>`;
+    markup += `<text x="${xx.toFixed(1)}" y="${pad.t+H+18}" fill="#8f9ca9" font-size="11" text-anchor="middle">ep ${ep}</text>`;
+  }
+  markup += `<line x1="${pad.l}" y1="${pad.t+H}" x2="${pad.l+W}" y2="${pad.t+H}" stroke="#384454"/>`;
+  markup += `<line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${pad.t+H}" stroke="#384454"/>`;
+
   series.forEach(([alias, pts], idx) => {
     const col = colors[idx % colors.length];
-    const d = pts.map((p, i) => `${i===0?"M":"L"}${sx(Number(p.epoch ?? i+1)).toFixed(1)},${sy(Number(p[metric])).toFixed(1)}`).join(" ");
-    svg.innerHTML += `<path d="${d}" fill="none" stroke="${col}" stroke-width="2"/>`;
+    const isAB = alias === state.a || alias === state.b;
+    const d = pts.map((p, i) => `${i===0?"M":"L"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ");
+    markup += `<path d="${d}" fill="none" stroke="${col}" stroke-width="${isAB ? 2.6 : 1.5}" opacity="${isAB ? 1 : 0.65}"/>`;
     const curveLabel = state.blind
-      ? (alias === state.a ? "Модель A (скрыта)" : (alias === state.b ? "Модель B (скрыта)" : `Модель #${idx + 1} (скрыта)`))
+      ? (alias === state.a ? "База A (скрыта)" : (alias === state.b ? "Кандидат B (скрыта)" : `Модель #${idx + 1} (скрыта)`))
       : alias;
     leg.innerHTML += `<span><i class="dot" style="background:${col}"></i>${curveLabel}</span>`;
   });
+  markup += `<line id="curve-cross" x1="0" y1="${pad.t}" x2="0" y2="${pad.t+H}" stroke="#4ea1ff" stroke-dasharray="3,3" visibility="hidden"/>`;
+  svg.innerHTML = markup;
+
+  const cross = svg.querySelector("#curve-cross");
+  svg.onmousemove = (ev) => {
+    const r = svg.getBoundingClientRect();
+    const px = ((ev.clientX - r.left) / r.width) * 960;
+    if (px < pad.l || px > pad.l + W) { cross.setAttribute("visibility", "hidden"); tip.style.display = "none"; return; }
+    const epoch = Math.round(minX + ((px - pad.l) / W) * (maxX - minX));
+    const cx = sx(epoch);
+    cross.setAttribute("x1", cx.toFixed(1));
+    cross.setAttribute("x2", cx.toFixed(1));
+    cross.setAttribute("visibility", "visible");
+    const lines = [`<div style="font-weight:600;margin-bottom:.25rem">Эпоха ${epoch} (${metric})</div>`];
+    series.forEach(([alias, pts], idx) => {
+      const pt = pts.find((p) => p.x === epoch) || pts.reduce((best, p) => Math.abs(p.x - epoch) < Math.abs(best.x - epoch) ? p : best, pts[0]);
+      if (pt && Math.abs(pt.x - epoch) <= 2) {
+        const col = colors[idx % colors.length];
+        const lbl = state.blind ? (alias === state.a ? "База A" : alias === state.b ? "Кандидат B" : `#${idx+1}`) : alias;
+        lines.push(`<div><i class="dot" style="background:${col}"></i>${lbl}: <strong>${pt.y < 0.001 ? pt.y.toExponential(2) : pt.y.toFixed(5)}</strong></div>`);
+      }
+    });
+    tip.innerHTML = lines.join("");
+    tip.style.display = "block";
+    const leftPx = Math.min(r.width - 210, Math.max(12, ev.clientX - r.left + 14));
+    tip.style.left = leftPx + "px";
+    tip.style.top = "14px";
+  };
+  svg.onmouseleave = () => { cross.setAttribute("visibility", "hidden"); tip.style.display = "none"; };
 }
 
 function renderAll() { syncModelSelectors(); renderWild(); renderPaired(); renderCurves(); }
+
+// Blur selects automatically so Space/1-4/G/E hotkeys never get trapped
+document.querySelectorAll("select").forEach((sel) => {
+  sel.addEventListener("change", () => sel.blur());
+});
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.onclick = () => {
@@ -542,15 +1059,13 @@ document.querySelectorAll(".tab").forEach((btn) => {
     renderAll();
   };
 });
+
 document.getElementById("sel-a").onchange = (e) => { state.a = e.target.value; renderAll(); };
 document.getElementById("sel-b").onchange = (e) => { state.b = e.target.value; renderAll(); };
-document.getElementById("btn-swap").onclick = () => {
-  [state.a, state.b] = [state.b, state.a];
-  document.getElementById("sel-a").value = state.a;
-  document.getElementById("sel-b").value = state.b;
-  renderAll();
-};
+document.getElementById("btn-swap").onclick = () => { [state.a, state.b] = [state.b, state.a]; renderAll(); };
 document.getElementById("chk-blind").onchange = (e) => { state.blind = e.target.checked; renderAll(); };
+
+// Wild listeners
 document.getElementById("wild-work").onchange = (e) => {
   state.wildIdx = Number(e.target.value);
   const w = LAB.wild[state.wildIdx];
@@ -558,11 +1073,13 @@ document.getElementById("wild-work").onchange = (e) => {
   state.wildX = bm ? bm.x : 0; state.wildY = bm ? bm.y : 0; state.wildSize = bm ? (bm.size || 32) : 32;
   renderWild();
 };
-document.getElementById("wild-mode").onchange = (e) => { state.wildMode = e.target.value; renderWild(); };
+document.querySelectorAll("#wild-mode-seg button").forEach((b) => { b.onclick = () => { state.wildMode = b.dataset.mode; renderWild(); }; });
+document.querySelectorAll("#wild-layout-seg button").forEach((b) => { b.onclick = () => { state.wildLayout = b.dataset.layout; renderWild(); }; });
+document.querySelectorAll("#wild-nav-seg button").forEach((b) => { b.onclick = () => { state.wildNav = b.dataset.nav; renderWild(); }; });
+document.querySelectorAll("#wild-layer-seg button").forEach((b) => { b.onclick = () => { state.wildFlip = b.dataset.layer; renderWild(); }; });
 document.getElementById("wild-zoom").onchange = (e) => { state.wildZoom = Number(e.target.value); renderWild(); };
 document.getElementById("wild-grid").onchange = (e) => { state.wildGrid = e.target.checked; renderWild(); };
 document.getElementById("wild-show-input").onchange = (e) => { state.wildShowInput = e.target.checked; renderWild(); };
-document.getElementById("wild-flip-btn").onclick = () => { state.wildFlip = state.wildFlip === "A" ? "B" : "A"; renderWild(); };
 document.querySelectorAll(".v-btn").forEach((btn) => {
   btn.onclick = () => {
     const key = currentVerdictKey();
@@ -577,26 +1094,57 @@ document.getElementById("btn-export-verdicts").onclick = () => {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob); a.download = "verdicts.json"; a.click();
 };
+
+// Paired listeners
 document.getElementById("paired-work").onchange = (e) => { state.pairedIdx = Number(e.target.value); renderPaired(); };
-document.getElementById("paired-case").onchange = (e) => { state.pairedCase = e.target.value; renderPaired(); };
-document.getElementById("paired-zoom").onchange = (e) => { state.pairedZoom = Number(e.target.value); renderPaired(); };
+document.getElementById("paired-zoom").onchange = (e) => { state.pairedZoom = e.target.value; renderPaired(); };
 document.getElementById("paired-grid").onchange = (e) => { state.pairedGrid = e.target.checked; renderPaired(); };
 document.getElementById("paired-overlay").onchange = (e) => { state.pairedOverlay = e.target.checked; renderPaired(); };
-document.getElementById("paired-flip-btn").onclick = () => { state.pairedFlip = state.pairedFlip === "A" ? "B" : "A"; renderPaired(); };
-document.getElementById("curve-metric").onchange = renderCurves;
+document.querySelectorAll("#paired-layout-seg button").forEach((b) => { b.onclick = () => { state.pairedLayout = b.dataset.layout; renderPaired(); }; });
+document.querySelectorAll("#paired-bg-seg button").forEach((b) => { b.onclick = () => { state.pairedBg = b.dataset.bg; renderPaired(); }; });
+document.querySelectorAll("#paired-layer-seg button").forEach((b) => { b.onclick = () => { state.pairedFlip = b.dataset.layer; renderPaired(); }; });
+document.querySelectorAll("#paired-reg-sort-seg button").forEach((b) => { b.onclick = () => { state.pairedRegSort = b.dataset.sort; renderPaired(); }; });
+document.querySelectorAll("#paired-lb-mode-seg button").forEach((b) => { b.onclick = () => { state.pairedLbMode = b.dataset.mode; renderPaired(); }; });
 
+// Curves listeners
+document.getElementById("curve-metric").onchange = renderCurves;
+document.getElementById("curve-log").onchange = (e) => { state.curveLog = e.target.checked; renderCurves(); };
+document.getElementById("curve-skip1").onchange = (e) => { state.curveSkip1 = e.target.checked; renderCurves(); };
+
+// Keyboard shortcuts
 window.addEventListener("keydown", (e) => {
-  if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
   if (e.code === "Space") {
     e.preventDefault();
     if (state.tab === "wild") { state.wildFlip = state.wildFlip === "A" ? "B" : "A"; renderWild(); }
     if (state.tab === "paired") { state.pairedFlip = state.pairedFlip === "A" ? "B" : "A"; renderPaired(); }
+  } else if (e.key === "s" || e.key === "S" || e.key === "ы" || e.key === "Ы") {
+    [state.a, state.b] = [state.b, state.a]; renderAll();
+  } else if (e.key === "g" || e.key === "G" || e.key === "п" || e.key === "П") {
+    if (state.tab === "wild") { state.wildGrid = !state.wildGrid; document.getElementById("wild-grid").checked = state.wildGrid; renderWild(); }
+    if (state.tab === "paired") { state.pairedGrid = !state.pairedGrid; document.getElementById("paired-grid").checked = state.pairedGrid; renderPaired(); }
+  } else if ((e.key === "e" || e.key === "E" || e.key === "у" || e.key === "У") && state.tab === "paired") {
+    state.pairedOverlay = !state.pairedOverlay; document.getElementById("paired-overlay").checked = state.pairedOverlay; renderPaired();
   } else if (state.tab === "wild" && ["1", "2", "3"].includes(e.key)) {
     state.wildFlip = e.key === "1" ? "IN" : (e.key === "2" ? "A" : "B");
     renderWild();
   } else if (state.tab === "paired" && ["1", "2", "3", "4"].includes(e.key)) {
     state.pairedFlip = {1: "IN", 2: "A", 3: "B", 4: "T"}[e.key];
     renderPaired();
+  } else if (state.tab === "paired" && (e.key === "ArrowDown" || e.key === "ArrowUp") && LAB.paired) {
+    e.preventDefault();
+    const list = getPairedRegList(LAB.paired).slice(0, 15);
+    if (!list.length) return;
+    const curWork = LAB.paired.works[state.pairedIdx];
+    const cur = list.findIndex((r) => r.work_id === curWork.id && r.case === state.pairedCase);
+    const nextIdx = e.key === "ArrowDown" ? (cur + 1) % list.length : (cur <= 0 ? list.length - 1 : cur - 1);
+    const target = list[nextIdx];
+    const wi = LAB.paired.works.findIndex((w) => w.id === target.work_id);
+    if (wi >= 0) {
+      state.pairedIdx = wi; state.pairedCase = target.case;
+      document.getElementById("paired-work").value = wi;
+      renderPaired();
+    }
   }
 });
 
