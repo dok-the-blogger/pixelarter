@@ -50,6 +50,7 @@ class ModelConfig:
             "residual_cnn",
             "context_residual_cnn",
             "gated_residual_cnn",
+            "polished_gated_cnn",
         ):
             raise ValueError(f"Unknown model name: {self.name!r}")
         if self.base_channels < 1:
@@ -67,6 +68,12 @@ def _validate_cosine_schedule(training: "TrainingConfig") -> None:
         raise ValueError("Cosine decay requires 0 <= start epoch < end epoch")
     if not (math.isfinite(training.lr) and 0 < training.min_lr <= training.lr):
         raise ValueError("Cosine decay requires a finite 0 < min_lr <= lr")
+    if (
+        type(training.warmup_epochs) is not int
+        or training.warmup_epochs < 0
+        or (training.warmup_epochs > 0 and training.warmup_epochs >= training.lr_decay_end_epoch)
+    ):
+        raise ValueError("Cosine warmup_epochs must satisfy 0 <= warmup_epochs < lr_decay_end_epoch")
 
 
 @dataclass
@@ -76,26 +83,36 @@ class TrainingConfig:
     device: str = "cuda"
     save_dir: str = "runs/baseline"
     log_every_n_steps: int = 50
-    loss: Literal["mse", "l1", "structural_v1", "structural_v2"] = "mse"
+    loss: Literal["mse", "l1", "structural_v1", "structural_v2", "structural_v3"] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
     min_lr: float = 1e-5
     lr_decay_start_epoch: int = 0
     lr_decay_end_epoch: int = 100
+    warmup_epochs: int = 0
+    init_weights: str | None = None
     amp: Literal["auto", "bf16", "fp16", "off"] = "auto"
     max_grad_norm: float | None = 1.0
 
     def __post_init__(self):
         if self.lr_schedule not in ("constant", "cosine"):
             raise ValueError(f"Unknown learning-rate schedule: {self.lr_schedule!r}")
+        if type(self.warmup_epochs) is not int or self.warmup_epochs < 0:
+            raise ValueError(
+                f"training.warmup_epochs must be a non-negative integer, got {self.warmup_epochs!r}"
+            )
         if self.lr_schedule == "cosine":
             _validate_cosine_schedule(self)
-        if self.loss not in ("mse", "l1", "structural_v1", "structural_v2"):
+        if self.loss not in ("mse", "l1", "structural_v1", "structural_v2", "structural_v3"):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
             raise ValueError(
                 f"training.seed must be a non-negative integer or None, got {self.seed!r}"
             )
+        if self.init_weights is not None and (
+            not isinstance(self.init_weights, str) or not self.init_weights.strip()
+        ):
+            raise ValueError("training.init_weights must be a non-empty path string or None")
         if self.amp not in ("auto", "bf16", "fp16", "off"):
             raise ValueError(f"Unknown training.amp mode: {self.amp!r}")
         if self.max_grad_norm is not None and (
@@ -129,6 +146,7 @@ class DegradationConfig:
         "near_pixelart_v2",
         "near_pixelart_v3",
         "near_pixelart_v4",
+        "pseudo_pixelart_v1",
     ] = "baseline"
 
     def __post_init__(self):
@@ -142,6 +160,7 @@ class DegradationConfig:
             "near_pixelart_v2",
             "near_pixelart_v3",
             "near_pixelart_v4",
+            "pseudo_pixelart_v1",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 

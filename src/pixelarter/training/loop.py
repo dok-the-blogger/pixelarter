@@ -15,14 +15,22 @@ from ..config import Config, DataLoaderConfig, TrainingConfig
 from ..data.dataset import PixelartDataset
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
-from .structural_loss import HybridStructuralPixelartLoss, StructuralPixelartLoss
+from .structural_loss import (
+    CraftStructuralPixelartLoss,
+    HybridStructuralPixelartLoss,
+    StructuralPixelartLoss,
+)
 
 LATEST_CHECKPOINT = "latest_model.pth"
 TRAINING_METRICS_FILE = "training_metrics.json"
 
 
 def cosine_lr(training: TrainingConfig, epoch: int) -> float:
-    """Rate used for updates in this one-based epoch, independent of the stop epoch."""
+    """Rate used for updates in this one-based epoch, with optional linear warmup."""
+    warmup = getattr(training, "warmup_epochs", 0)
+    if warmup > 0 and epoch <= warmup:
+        alpha = epoch / (warmup + 1)
+        return training.min_lr + alpha * (training.lr - training.min_lr)
     start, end = training.lr_decay_start_epoch, training.lr_decay_end_epoch
     if epoch <= start:
         return training.lr
@@ -172,7 +180,9 @@ def _extract_saved_sections(saved_config: object, config: Config) -> tuple[str, 
 def _validate_resume_schedule(saved_training: dict, training: TrainingConfig, next_epoch_1b: int) -> None:
     if saved_training.get("lr_schedule", "constant") == "cosine":
         keys = ("lr_schedule", "lr", "min_lr", "lr_decay_start_epoch", "lr_decay_end_epoch")
-        if any(saved_training.get(key) != getattr(training, key) for key in keys):
+        if any(saved_training.get(key) != getattr(training, key) for key in keys) or (
+            saved_training.get("warmup_epochs", 0) != getattr(training, "warmup_epochs", 0)
+        ):
             raise ValueError("Cannot change a running cosine schedule on resume")
     elif training.lr_schedule == "cosine" and next_epoch_1b > training.lr_decay_start_epoch:
         raise ValueError("Cannot start cosine decay retroactively from a constant-rate checkpoint")
@@ -186,6 +196,26 @@ def _restore_rng_state(checkpoint: dict, device: torch.device) -> None:
     torch.set_rng_state(rng["torch"])
     if device.type == "cuda" and "cuda" in rng:
         torch.cuda.set_rng_state(rng["cuda"], device)
+
+
+def _extract_model_state(checkpoint: dict, path: str | Path) -> dict[str, torch.Tensor]:
+    state = checkpoint.get("model_state_dict")
+    if isinstance(state, dict) and state:
+        return state
+    if checkpoint and all(isinstance(k, str) and isinstance(v, torch.Tensor) for k, v in checkpoint.items()):
+        return checkpoint
+    raise ValueError(f"Checkpoint {path} does not contain a valid model_state_dict")
+
+
+def _apply_init_weights(model: nn.Module, init_path: str | Path) -> None:
+    """Warm-start model weights from a base checkpoint (freezing base if model supports adapters)."""
+    checkpoint = load_checkpoint(init_path)
+    state = _extract_model_state(checkpoint, init_path)
+    load_base = getattr(model, "load_base_state_dict", None)
+    if callable(load_base):
+        load_base(state, freeze=True)
+    else:
+        model.load_state_dict(state, strict=True)
 
 
 def _restore_training_state(
@@ -216,6 +246,11 @@ def _restore_training_state(
     _validate_resume_schedule(saved_training, config.training, epoch + 1)
 
     model.load_state_dict(checkpoint["model_state_dict"])
+    if hasattr(model, "freeze_base") and any(
+        len(g.get("params", [])) < sum(1 for _ in model.parameters())
+        for g in checkpoint["optimizer_state_dict"].get("param_groups", [])
+    ):
+        model.freeze_base()
     optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
     if prior_timing_out is not None and isinstance(checkpoint.get("timing"), dict):
         prior_timing_out.update(checkpoint["timing"])
@@ -236,6 +271,9 @@ def _build_criterion(config: Config, device: torch.device) -> tuple[nn.Module, S
     if config.training.loss == "structural_v2":
         structural = HybridStructuralPixelartLoss().to(device)
         return structural, structural
+    if config.training.loss == "structural_v3":
+        structural = CraftStructuralPixelartLoss().to(device)
+        return structural, structural
     if config.training.loss == "l1":
         return nn.L1Loss(), None
     return nn.MSELoss(), None
@@ -243,31 +281,55 @@ def _build_criterion(config: Config, device: torch.device) -> tuple[nn.Module, S
 
 def _backward_and_step(
     loss: torch.Tensor,
-    model: nn.Module,
+    model_or_params: nn.Module | list[nn.Parameter],
     optimizer: torch.optim.Optimizer,
     scaler: torch.amp.GradScaler | None,
     *,
     max_grad_norm: float | None = 1.0,
 ) -> None:
+    trainable_params = (
+        [p for p in model_or_params.parameters() if p.requires_grad]
+        if isinstance(model_or_params, nn.Module)
+        else model_or_params
+    )
     if scaler is not None and scaler.is_enabled():
         scaler.scale(loss).backward()
         if max_grad_norm is not None:
             scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
         scaler.step(optimizer)
         scaler.update()
         return
     loss.backward()
     if max_grad_norm is not None:
-        grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        grad_norm = nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
         if not torch.isfinite(grad_norm):
             optimizer.zero_grad(set_to_none=True)
             return
     optimizer.step()
 
 
+def _sample_batch_polish_strength(
+    inputs: torch.Tensor,
+    targets: torch.Tensor,
+    h_start: int,
+    w_start: int,
+    th: int,
+    tw: int,
+) -> torch.Tensor:
+    """Use s=1.0 on degraded samples and U[0, 1] on clean samples to anchor slider identity."""
+    center_in = inputs[:, :, h_start : h_start + th, w_start : w_start + tw]
+    is_clean = (center_in == targets).all(dim=(1, 2, 3))
+    s = torch.ones((inputs.shape[0], 1, 1, 1), device=inputs.device, dtype=torch.float32)
+    if is_clean.any():
+        rand_s = torch.rand((int(is_clean.sum().item()), 1, 1, 1), device=inputs.device)
+        s[is_clean] = rand_s
+    return s
+
+
 def _run_epoch(
     model: nn.Module,
+    trainable_params: list[nn.Parameter],
     dataloader: DataLoader,
     optimizer: torch.optim.Optimizer,
     criterion: nn.Module,
@@ -285,16 +347,25 @@ def _run_epoch(
     total_loss = 0.0
     comp_sums: dict[str, float] = {}
     use_amp = amp_dtype is not None
+    uses_polish = bool(getattr(model, "supports_polish_strength", False))
     progress_bar = tqdm(dataloader, desc=epoch_desc)
     for i, (inputs, targets) in enumerate(progress_bar):
         inputs = inputs.to(device, non_blocking=non_blocking)
         targets = targets.to(device, non_blocking=non_blocking)
+        _, _, in_h, in_w = inputs.shape
+        th, tw = targets.shape[-2:]
+        in_hs = (in_h - th) // 2
+        in_ws = (in_w - tw) // 2
+
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            outputs = model(inputs)
+            if uses_polish:
+                s_batch = _sample_batch_polish_strength(inputs, targets, in_hs, in_ws, th, tw)
+                outputs = model(inputs, polish_strength=s_batch)
+            else:
+                outputs = model(inputs)
 
         _, _, h, w = outputs.shape
-        th, tw = targets.shape[-2:]
         h_start = (h - th) // 2
         w_start = (w - tw) // 2
         cropped = outputs[:, :, h_start : h_start + th, w_start : w_start + tw].float()
@@ -305,7 +376,7 @@ def _run_epoch(
                 comp_sums[k] = comp_sums.get(k, 0.0) + v
         else:
             loss = criterion(cropped, targets)
-        _backward_and_step(loss, model, optimizer, scaler, max_grad_norm=max_grad_norm)
+        _backward_and_step(loss, trainable_params, optimizer, scaler, max_grad_norm=max_grad_norm)
 
         total_loss += loss.item()
         if (i + 1) % log_every_n_steps == 0:
@@ -448,7 +519,58 @@ def _init_amp(
     return amp_dtype, scaler
 
 
-def train_loop(config: Config, *, resume_from: str | Path | None = None):
+def _finalize_run_config(
+    config: Config,
+    optimizer: torch.optim.Optimizer,
+    amp_dtype: torch.dtype | None,
+    resume_from: str | Path | None,
+    resolved_init: str | Path | None,
+) -> dict:
+    run_config = asdict(config)
+    if resolved_init is not None:
+        run_config["training"]["init_weights"] = None
+    if config.training.lr_schedule == "constant":
+        run_config["training"]["lr"] = optimizer.param_groups[0]["lr"]
+    if amp_dtype is None and config.training.amp == "auto" and resume_from is not None:
+        run_config["training"]["amp"] = "off"
+    return run_config
+
+
+def _prepare_model_and_params(
+    config: Config,
+    device: torch.device,
+    seed: int | None,
+    resume_from: str | Path | None,
+    resolved_init: str | Path | None,
+) -> tuple[nn.Module, list[nn.Parameter]]:
+    model = build_model(config.model)
+    if resolved_init is not None:
+        _apply_init_weights(model, resolved_init)
+    elif hasattr(model, "freeze_base") and resume_from is not None:
+        peek = load_checkpoint(resume_from)
+        opt_groups = peek.get("optimizer_state_dict", {}).get("param_groups", [])
+        if opt_groups and len(opt_groups[0].get("params", [])) < sum(1 for _ in model.parameters()):
+            model.freeze_base()
+        del peek
+    model = model.to(device)
+    if seed is not None:
+        _seed_rng(seed, device)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    if not trainable_params:
+        raise ValueError("Model has no trainable parameters (all requires_grad are False)")
+    return model, trainable_params
+
+
+def train_loop(
+    config: Config,
+    *,
+    resume_from: str | Path | None = None,
+    init_from: str | Path | None = None,
+):
+    resolved_init = init_from if init_from is not None else getattr(config.training, "init_weights", None)
+    if resume_from is not None and resolved_init is not None:
+        raise ValueError("Cannot specify both resume_from and init_from / training.init_weights")
+
     device = torch.device(config.training.device if torch.cuda.is_available() else "cpu")
     _configure_cuda_backends(device)
     seed = config.training.seed if resume_from is None else None
@@ -457,11 +579,11 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
 
     dataset = PixelartDataset(config.dataset, config.degradation)
     dataloader, pin_memory = _build_dataloader(dataset, config.dataloader, device)
-    model = build_model(config.model).to(device)
-    if seed is not None:
-        _seed_rng(seed, device)
+    model, trainable_params = _prepare_model_and_params(
+        config, device, seed, resume_from, resolved_init
+    )
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=config.training.lr)
+    optimizer = torch.optim.Adam(trainable_params, lr=config.training.lr)
     criterion, structural_criterion = _build_criterion(config, device)
     checkpoint_path = Path(config.training.save_dir) / LATEST_CHECKPOINT
     start_epoch, prior_timing, saved_training, scaler_state = _prepare_resume(
@@ -472,11 +594,7 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
 
     amp_dtype, scaler = _init_amp(config, device, resume_from, saved_training, scaler_state)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    run_config = asdict(config)
-    if config.training.lr_schedule == "constant":
-        run_config["training"]["lr"] = optimizer.param_groups[0]["lr"]
-    if amp_dtype is None and config.training.amp == "auto" and resume_from is not None:
-        run_config["training"]["amp"] = "off"
+    run_config = _finalize_run_config(config, optimizer, amp_dtype, resume_from, resolved_init)
 
     base_cumulative = float(prior_timing.get("cumulative_train_seconds", 0.0) or 0.0)
     epoch_history = _extract_prior_history(prior_timing, start_epoch)
@@ -499,6 +617,7 @@ def train_loop(config: Config, *, resume_from: str | Path | None = None):
 
         avg_loss, avg_comps = _run_epoch(
             model,
+            trainable_params,
             dataloader,
             optimizer,
             criterion,
