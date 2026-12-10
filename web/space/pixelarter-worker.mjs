@@ -28,6 +28,18 @@ function reflect(i, n) {
   return i < n ? i : p - i;
 }
 
+export function resolveSignedSpaceUrl(relPath, baseUrl) {
+  const base = new URL(baseUrl);
+  const target = new URL(relPath, base);
+  if (target.origin === base.origin) {
+    const sign = base.searchParams.get("__sign");
+    if (sign && !target.searchParams.has("__sign")) {
+      target.searchParams.set("__sign", sign);
+    }
+  }
+  return target.toString();
+}
+
 function getPasses(cfg) {
   if (cfg.pipeline === "two_pass_cascade" && Array.isArray(cfg.passes) && cfg.passes.length === 2) {
     return cfg.passes;
@@ -105,8 +117,14 @@ function gpuAdapterName() {
 }
 
 async function fetchAndVerifyModel(pass, baseUrl) {
-  const url = new URL(pass.onnx_file, baseUrl).toString();
-  const response = await fetch(url, { cache: "no-cache" });
+  const plainUrl = new URL(pass.onnx_file, baseUrl).toString();
+  let response = await fetch(plainUrl, { cache: "no-cache" });
+  if (response.status === 401 || response.status === 403) {
+    const signedUrl = resolveSignedSpaceUrl(pass.onnx_file, baseUrl);
+    if (signedUrl !== plainUrl) {
+      response = await fetch(signedUrl, { cache: "no-cache" });
+    }
+  }
   if (!response.ok) {
     throw new Error(`Exported model ${pass.onnx_file} not available (${response.status})`);
   }
@@ -131,6 +149,7 @@ async function loadRuntime(baseUrl) {
       const passes = getPasses(config);
       for (let i = 0; i < passes.length; i++) {
         const pass = passes[i];
+        if (modelBytesMap.has(pass.id)) continue;
         self.postMessage({
           type: "status",
           text: `Downloading ${pass.onnx_file} (${i + 1} / ${passes.length})…`,
@@ -140,7 +159,6 @@ async function loadRuntime(baseUrl) {
       }
     })().catch((e) => {
       runtimePromise = null;
-      modelBytesMap.clear();
       throw e;
     });
   }
@@ -377,7 +395,6 @@ async function runInference({ runId, width, height, rgba, backendChoice, baseUrl
     activeTiles: 0,
   };
 
-  // Convert input RGBA to full W*H float32 RGB canvas (HWC, [0, 1]).
   let currentCanvas = new Float32Array(width * height * 3);
   for (let idx = 0; idx < width * height; idx++) {
     const p4 = idx * 4;
@@ -397,7 +414,6 @@ async function runInference({ runId, width, height, rgba, backendChoice, baseUrl
     const totalTiles = Math.ceil(width / t) * Math.ceil(height / t);
     const isFinalPass = passIdx === totalPasses - 1;
 
-    // Next full-canvas float32 RGB buffer (initialized from currentCanvas so transparent tiles stay consistent).
     const nextCanvas = currentCanvas.slice();
     const patch = new Float32Array(3 * n * n);
     let done = 0;
@@ -410,7 +426,6 @@ async function runInference({ runId, width, height, rgba, backendChoice, baseUrl
           continue;
         }
 
-        // Reflect-pad from the FULL currentCanvas (never from a 16x16 Pass-1 tile!).
         const plane = n * n;
         for (let j = 0; j < n; j++) {
           const ry = reflect(y + j - before, height);
@@ -471,7 +486,6 @@ async function runInference({ runId, width, height, rgba, backendChoice, baseUrl
     currentCanvas = nextCanvas;
   }
 
-  // Materialize final RGBA bytes from full-canvas float RGB.
   const outRgba = new Uint8ClampedArray(width * height * 4);
   for (let idx = 0; idx < width * height; idx++) {
     const p4 = idx * 4;
@@ -485,54 +499,64 @@ async function runInference({ runId, width, height, rgba, backendChoice, baseUrl
   return { outRgba, stats, provider };
 }
 
-self.onmessage = async (event) => {
-  const msg = event.data;
-  try {
-    if (msg.type === "init") {
-      config = msg.config;
-      self.postMessage({ type: "ready", id: msg.id });
-      return;
-    }
-    if (msg.type === "cancel") {
-      cancelledRunId = activeRunId;
-      return;
-    }
-    if (msg.type === "verify_backends") {
-      const res = await verifyBackends(Boolean(msg.force), msg.baseUrl);
-      self.postMessage({ type: "verify_result", id: msg.id, ...res });
-      return;
-    }
-    if (msg.type === "infer") {
-      activeRunId = msg.id;
-      const rgba = new Uint8ClampedArray(msg.rgbaBuffer);
-      const res = await runInference({
-        runId: msg.id,
-        width: msg.width,
-        height: msg.height,
-        rgba,
-        backendChoice: msg.backendChoice,
-        baseUrl: msg.baseUrl,
-      });
-      self.postMessage(
-        {
-          type: "infer_result",
-          id: msg.id,
+if (typeof self !== "undefined") {
+  self.onmessage = async (event) => {
+    const msg = event.data;
+    try {
+      if (msg.type === "init") {
+        config = msg.config;
+        modelBytesMap.clear();
+        backendSessions.clear();
+        verifiedBackend = null;
+        if (msg.modelBuffers) {
+          for (const [k, buf] of Object.entries(msg.modelBuffers)) {
+            if (buf) modelBytesMap.set(k, buf);
+          }
+        }
+        self.postMessage({ type: "ready", id: msg.id });
+        return;
+      }
+      if (msg.type === "cancel") {
+        cancelledRunId = activeRunId;
+        return;
+      }
+      if (msg.type === "verify_backends") {
+        const res = await verifyBackends(Boolean(msg.force), msg.baseUrl);
+        self.postMessage({ type: "verify_result", id: msg.id, ...res });
+        return;
+      }
+      if (msg.type === "infer") {
+        activeRunId = msg.id;
+        const rgba = new Uint8ClampedArray(msg.rgbaBuffer);
+        const res = await runInference({
+          runId: msg.id,
           width: msg.width,
           height: msg.height,
-          rgbaBuffer: res.outRgba.buffer,
-          stats: res.stats,
-          provider: res.provider,
-        },
-        [res.outRgba.buffer]
-      );
-      return;
+          rgba,
+          backendChoice: msg.backendChoice,
+          baseUrl: msg.baseUrl,
+        });
+        self.postMessage(
+          {
+            type: "infer_result",
+            id: msg.id,
+            width: msg.width,
+            height: msg.height,
+            rgbaBuffer: res.outRgba.buffer,
+            stats: res.stats,
+            provider: res.provider,
+          },
+          [res.outRgba.buffer]
+        );
+        return;
+      }
+    } catch (e) {
+      self.postMessage({
+        type: "error",
+        id: msg.id,
+        cancelled: e?.message === "Cancelled",
+        message: e?.message || String(e),
+      });
     }
-  } catch (e) {
-    self.postMessage({
-      type: "error",
-      id: msg.id,
-      cancelled: e?.message === "Cancelled",
-      message: e?.message || String(e),
-    });
-  }
-};
+  };
+}

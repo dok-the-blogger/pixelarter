@@ -163,6 +163,10 @@ const rgbKey=(r,g,b)=>r*65536+g*256+b;
 const rgbFrom=k=>[(k>>16)&255,(k>>8)&255,k&255];
 const luma=a=>.2126*a[0]+.7152*a[1]+.0722*a[2];
 const ACCENT_DIST_SQ=48*48;
+const NUM_FINE_BUCKETS=262144;
+const NUM_COARSE_BUCKETS=32768;
+const ORT_URL="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.min.mjs";
+const ORT_WASM_PATHS="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
 
 function nearest(rgb,pal){let best=0,score=Infinity;for(let i=0;i<pal.length;i++){let d=dist(rgb,pal[i]);if(d<score){score=d;best=i;}}return best;}
 
@@ -240,6 +244,822 @@ function formatModelSummary(c){
  return "Model: "+c.model.name+" · context "+c.input_size+" · output "+c.target_size+" · epochs completed "+(c.epochs_completed??(Number.isInteger(c.epoch)?c.epoch+1:"unknown"));
 }
 
+// Carry private HF Space temporary frame authorization (__sign) strictly on same-origin requests.
+function resolveSignedSpaceUrl(relPath,pageHref){
+ if(!pageHref)return null;
+ const page=new URL(pageHref);
+ const target=new URL(relPath,page);
+ if(target.origin!==page.origin)return null;
+ const sign=page.searchParams.get("__sign");
+ if(!sign||target.searchParams.has("__sign"))return null;
+ target.searchParams.set("__sign",sign);
+ return target.toString();
+}
+
+async function fetchSpaceAsset(relPath,init={cache:"no-cache"},fetchImpl=globalThis.fetch,pageHref=globalThis.location?.href){
+ let res=await fetchImpl(relPath,init);
+ if((res.status===401||res.status===403)&&pageHref){
+  const signed=resolveSignedSpaceUrl(relPath,pageHref);
+  if(signed)res=await fetchImpl(signed,init);
+ }
+ return res;
+}
+
+// --- Self-contained deterministic 6-bit + OKLab FPS palette extractor (shared by Blob Worker & fallback) ---
+function roundHalfToEven(v){
+ const f=Math.floor(v);
+ const d=v-f;
+ if(d>0.5)return f+1;
+ if(d<0.5)return f;
+ return (f&1)===0?f:f+1;
+}
+
+function srgbToLinearScalar(c){
+ const clamped=c<=0?0:c>=1?1:c;
+ if(clamped<=0.04045)return clamped/12.92;
+ const base=(clamped+0.055)/1.055;
+ return Math.pow(base>1e-8?base:1e-8,2.4);
+}
+
+function rgbToOklabTriple(r,g,b,out,offset){
+ const lr=srgbToLinearScalar(r);
+ const lg=srgbToLinearScalar(g);
+ const lb=srgbToLinearScalar(b);
+ const lIn=0.4122214708*lr+0.5363325363*lg+0.0514459929*lb;
+ const mIn=0.2119034982*lr+0.6806995451*lg+0.1073969566*lb;
+ const sIn=0.0883024619*lr+0.2817188376*lg+0.6299787005*lb;
+ const lCh=Math.pow(lIn>1e-8?lIn:1e-8,1.0/3.0);
+ const mCh=Math.pow(mIn>1e-8?mIn:1e-8,1.0/3.0);
+ const sCh=Math.pow(sIn>1e-8?sIn:1e-8,1.0/3.0);
+ out[offset]=0.2104542553*lCh+0.7936177850*mCh-0.0040720468*sCh;
+ out[offset+1]=1.9779984951*lCh-2.4285922050*mCh+0.4505937099*sCh;
+ out[offset+2]=0.0259040371*lCh+0.7827717662*mCh-0.8086757660*sCh;
+}
+
+function createPaletteExtractor(maxPixels=64*64){
+ const weightAcc=new Float64Array(NUM_FINE_BUCKETS);
+ const sumR=new Float64Array(NUM_FINE_BUCKETS);
+ const sumG=new Float64Array(NUM_FINE_BUCKETS);
+ const sumB=new Float64Array(NUM_FINE_BUCKETS);
+ let capPixels=Math.max(1,maxPixels);
+ let usedBuckets=new Int32Array(capPixels);
+ let pixelsR=new Float32Array(capPixels);
+ let pixelsG=new Float32Array(capPixels);
+ let pixelsB=new Float32Array(capPixels);
+ let pixelsLab=new Float32Array(capPixels*3);
+ let minDist=new Float32Array(capPixels);
+
+ function ensureCapacity(nPixels){
+  if(nPixels<=capPixels)return;
+  capPixels=nPixels;
+  usedBuckets=new Int32Array(capPixels);
+  pixelsR=new Float32Array(capPixels);
+  pixelsG=new Float32Array(capPixels);
+  pixelsB=new Float32Array(capPixels);
+  pixelsLab=new Float32Array(capPixels*3);
+  minDist=new Float32Array(capPixels);
+ }
+
+ function extract(patchCHW,h=64,w=64,paletteSize=48,fineBuckets=true){
+  if(!Number.isInteger(paletteSize)||paletteSize<2)throw new Error(`paletteSize must be an integer >= 2, got ${paletteSize}`);
+  const nPixels=h*w;
+  if(patchCHW.length<3*nPixels)throw new Error(`Expected CHW buffer of at least ${3*nPixels} floats, got ${patchCHW.length}`);
+  ensureCapacity(nPixels);
+  const gOff=nPixels,bOff=2*nPixels;
+  for(let idx=0;idx<nPixels;idx++){
+   let r=patchCHW[idx],g=patchCHW[gOff+idx],b=patchCHW[bOff+idx];
+   r=r<=0?0:r>=1?1:r;
+   g=g<=0?0:g>=1?1:g;
+   b=b<=0?0:b>=1?1:b;
+   pixelsR[idx]=r;pixelsG[idx]=g;pixelsB[idx]=b;
+   rgbToOklabTriple(r,g,b,pixelsLab,idx*3);
+  }
+  const quantMax=fineBuckets?63.0:31.0;
+  const shiftR=fineBuckets?12:10;
+  const shiftG=fineBuckets?6:5;
+  const maxBucket=fineBuckets?NUM_FINE_BUCKETS-1:NUM_COARSE_BUCKETS-1;
+  let usedCount=0;
+  for(let y=0;y<h;y++){
+   const yu=y>0?y-1:0,yd=y+1<h?y+1:h-1;
+   const row=y*w,rowU=yu*w,rowD=yd*w;
+   for(let x=0;x<w;x++){
+    const idx=row+x;
+    const r=pixelsR[idx],g=pixelsG[idx],b=pixelsB[idx];
+    const iu=rowU+x,id=rowD+x,il=row+(x>0?x-1:0),ir=row+(x+1<w?x+1:w-1);
+    const du=Math.max(Math.abs(r-pixelsR[iu]),Math.abs(g-pixelsG[iu]),Math.abs(b-pixelsB[iu]));
+    const dd=Math.max(Math.abs(r-pixelsR[id]),Math.abs(g-pixelsG[id]),Math.abs(b-pixelsB[id]));
+    const dl=Math.max(Math.abs(r-pixelsR[il]),Math.abs(g-pixelsG[il]),Math.abs(b-pixelsB[il]));
+    const dr=Math.max(Math.abs(r-pixelsR[ir]),Math.abs(g-pixelsG[ir]),Math.abs(b-pixelsB[ir]));
+    const maxNbr=Math.max(Math.max(du,dd),Math.max(dl,dr));
+    const flatW=Math.fround(Math.exp(-12.0*maxNbr));
+    const pixelW=fineBuckets?Math.fround(flatW*flatW+1e-4):Math.fround(flatW+1e-4);
+    let qr=roundHalfToEven(Math.fround(r*quantMax));
+    let qg=roundHalfToEven(Math.fround(g*quantMax));
+    let qb=roundHalfToEven(Math.fround(b*quantMax));
+    qr=qr<0?0:qr>quantMax?quantMax:qr;
+    qg=qg<0?0:qg>quantMax?quantMax:qg;
+    qb=qb<0?0:qb>quantMax?quantMax:qb;
+    const bucket=(qr<<shiftR)|(qg<<shiftG)|qb;
+    if(bucket<=maxBucket){
+     if(weightAcc[bucket]===0)usedBuckets[usedCount++]=bucket;
+     weightAcc[bucket]+=pixelW;
+     sumR[bucket]+=pixelW*r;
+     sumG[bucket]+=pixelW*g;
+     sumB[bucket]+=pixelW*b;
+    }
+   }
+  }
+  const kFlat=Math.floor(paletteSize/2);
+  const kFps=paletteSize-kFlat;
+  const topBuckets=new Int32Array(kFlat);
+  const topWeights=new Float64Array(kFlat);
+  const topCount=Math.min(kFlat,usedCount);
+  let filled=0;
+  for(let u=0;u<usedCount;u++){
+   const b=usedBuckets[u],wVal=weightAcc[b];
+   if(filled<kFlat){
+    let pos=filled;
+    while(pos>0&&(wVal>topWeights[pos-1]||(wVal===topWeights[pos-1]&&b<topBuckets[pos-1]))){
+     topWeights[pos]=topWeights[pos-1];topBuckets[pos]=topBuckets[pos-1];pos--;
+    }
+    topWeights[pos]=wVal;topBuckets[pos]=b;filled++;
+   }else{
+    const lastW=topWeights[kFlat-1],lastB=topBuckets[kFlat-1];
+    if(wVal>lastW||(wVal===lastW&&b<lastB)){
+     let pos=kFlat-1;
+     while(pos>0&&(wVal>topWeights[pos-1]||(wVal===topWeights[pos-1]&&b<topBuckets[pos-1]))){
+      topWeights[pos]=topWeights[pos-1];topBuckets[pos]=topBuckets[pos-1];pos--;
+     }
+     topWeights[pos]=wVal;topBuckets[pos]=b;
+    }
+   }
+  }
+  const out=new Float32Array(paletteSize*3);
+  const anchorsLab=new Float32Array(kFlat*3);
+  let fallbackR=0,fallbackG=0,fallbackB=0;
+  if(topCount>0){
+   const b0=topBuckets[0];
+   const d0=weightAcc[b0]>1e-8?weightAcc[b0]:1e-8;
+   fallbackR=sumR[b0]/d0;fallbackG=sumG[b0]/d0;fallbackB=sumB[b0]/d0;
+  }
+  for(let k=0;k<kFlat;k++){
+   let ar,ag,ab;
+   if(k<topCount&&topWeights[k]>0){
+    const b=topBuckets[k];
+    const denom=weightAcc[b]>1e-8?weightAcc[b]:1e-8;
+    ar=sumR[b]/denom;ag=sumG[b]/denom;ab=sumB[b]/denom;
+   }else{
+    ar=fallbackR;ag=fallbackG;ab=fallbackB;
+   }
+   const off=k*3;
+   out[off]=ar<=0?0:ar>=1?1:ar;
+   out[off+1]=ag<=0?0:ag>=1?1:ag;
+   out[off+2]=ab<=0?0:ab>=1?1:ab;
+   rgbToOklabTriple(ar,ag,ab,anchorsLab,off);
+  }
+  for(let u=0;u<usedCount;u++){
+   const b=usedBuckets[u];
+   weightAcc[b]=0;sumR[b]=0;sumG[b]=0;sumB[b]=0;
+  }
+  const uniqueFlat=Math.max(1,topCount);
+  for(let idx=0;idx<nPixels;idx++){
+   const pOff=idx*3,pL=pixelsLab[pOff],pa=pixelsLab[pOff+1],pb=pixelsLab[pOff+2];
+   let bestSq=Infinity;
+   for(let k=0;k<uniqueFlat;k++){
+    const aOff=k*3;
+    const dL=pL-anchorsLab[aOff],da=pa-anchorsLab[aOff+1],db=pb-anchorsLab[aOff+2];
+    const sq=dL*dL+da*da+db*db;
+    if(sq<bestSq)bestSq=sq;
+   }
+   const d0=Math.sqrt(bestSq);
+   minDist[idx]=d0<1e-5?0:d0;
+  }
+  for(let step=0;step<kFps;step++){
+   let farthestIdx=0,farthestDist=minDist[0];
+   for(let idx=1;idx<nPixels;idx++){
+    const d=minDist[idx];
+    if(d>farthestDist){farthestDist=d;farthestIdx=idx;}
+   }
+   const outOff=(kFlat+step)*3;
+   const r=pixelsR[farthestIdx],g=pixelsG[farthestIdx],b=pixelsB[farthestIdx];
+   out[outOff]=r<=0?0:r>=1?1:r;
+   out[outOff+1]=g<=0?0:g>=1?1:g;
+   out[outOff+2]=b<=0?0:b>=1?1:b;
+   if(step+1<kFps){
+    const cOff=farthestIdx*3,cL=pixelsLab[cOff],ca=pixelsLab[cOff+1],cb=pixelsLab[cOff+2];
+    for(let idx=0;idx<nPixels;idx++){
+     const pOff=idx*3;
+     const dL=pixelsLab[pOff]-cL,da=pixelsLab[pOff+1]-ca,db=pixelsLab[pOff+2]-cb;
+     const dNew=Math.sqrt(dL*dL+da*da+db*db);
+     if(dNew<minDist[idx])minDist[idx]=dNew;
+    }
+   }
+  }
+  return out;
+ }
+ return {extract};
+}
+
+// --- Self-contained two-pass ONNX cascade engine (runs identically in Blob Worker or main thread) ---
+function createCascadeEngine(hooks={}){
+ const postStatus=hooks.postStatus||(()=>{});
+ const postBackendLog=hooks.postBackendLog||(()=>{});
+ const yieldStep=hooks.yieldStep||(()=>Promise.resolve());
+ const importOrt=hooks.importOrt||(url=>import(url));
+
+ let ort=null;
+ let cfg=null;
+ let runtimePromise=null;
+ const modelBytesMap=new Map();
+ const backendSessions=new Map();
+ let verifiedBackend=null;
+
+ function clamp01(v){return v<=0?0:v>=1?1:v;}
+ function toByte(v){return Math.round(clamp01(v)*255);}
+ function reflect(i,n){
+  if(n===1)return 0;
+  const p=2*(n-1);
+  i=((i%p)+p)%p;
+  return i<n?i:p-i;
+ }
+ function getPasses(c){
+  if(c.pipeline==="two_pass_cascade"&&Array.isArray(c.passes)&&c.passes.length===2)return c.passes;
+  return [{
+   id:"pass1",
+   label:c.model?.name||"model",
+   onnx_file:c.onnx_file||"model.onnx",
+   onnx_sha256:c.onnx_sha256||null,
+   model:c.model,
+   input_size:c.input_size,
+   target_size:c.target_size,
+   supports_polish:Boolean(c.supports_polish),
+   default_polish:typeof c.default_polish==="number"?c.default_polish:1.0,
+   requires_palette:Boolean(c.requires_palette),
+   palette_size:c.palette_size||48,
+   palette_fine_buckets:c.palette_fine_buckets!==false,
+  }];
+ }
+ function makeBackendProbe(n,kind){
+  const x=new Float32Array(3*n*n);
+  for(let c=0;c<3;c++){
+   for(let y=0;y<n;y++){
+    for(let i=0;i<n;i++){
+     const checker=(Math.floor(i/4)+Math.floor(y/4))%2;
+     const base=kind===0?(checker?0.78:0.18):(i+2*y+c*13)%31<15?0.22:0.68;
+     const noise=(((i*17+y*37+c*11+kind*23)%19)-9)/255;
+     x[c*n*n+y*n+i]=clamp01(base+(c-1)*0.07+noise);
+    }
+   }
+  }
+  return x;
+ }
+ function compareFloats(a,b){
+  if(a.length!==b.length)throw new Error("Tensor lengths differ");
+  let sum=0,max=0,changed=0;
+  for(let i=0;i<a.length;i++){
+   if(!Number.isFinite(a[i])||!Number.isFinite(b[i]))throw new Error("Non-finite inference result");
+   const d=Math.abs(a[i]-b[i])*255;
+   sum+=d;
+   if(d>max)max=d;
+   if(d>=1)changed++;
+  }
+  return {mae:sum/a.length,max,changed};
+ }
+ function centerInput(x,n,t){
+  const out=new Float32Array(3*t*t),before=Math.floor((n-t)/2);
+  for(let c=0;c<3;c++){
+   for(let y=0;y<t;y++){
+    for(let i=0;i<t;i++){
+     out[c*t*t+y*t+i]=x[c*n*n+(before+y)*n+before+i];
+    }
+   }
+  }
+  return out;
+ }
+ function formatDelta(d){return `MAE ${d.mae.toFixed(4)} /255; max ${d.max.toFixed(4)} /255`;}
+ function gpuAdapterName(){
+  const info=ort?.env?.webgpu?.adapter?.info;
+  return info?.description||[info?.vendor,info?.architecture].filter(Boolean).join(" ")||"browser adapter";
+ }
+ async function loadRuntime(){
+  if(!runtimePromise){
+   runtimePromise=(async()=>{
+    ort=await importOrt(ORT_URL);
+    if(ort?.env?.wasm){
+     ort.env.wasm.wasmPaths=ORT_WASM_PATHS;
+     ort.env.wasm.numThreads=1;
+    }
+   })().catch(e=>{runtimePromise=null;throw e;});
+  }
+  await runtimePromise;
+ }
+ async function createBackendSession(kind,passId){
+  const bytes=modelBytesMap.get(passId);
+  if(!bytes)throw new Error(`Model bytes missing for ${passId}`);
+  const candidate=await ort.InferenceSession.create(bytes.slice(0),{executionProviders:[kind]});
+  if(kind==="webgpu"&&!ort.env?.webgpu?.device){
+   await candidate.release?.();
+   throw new Error("ONNX Runtime did not initialize a WebGPU device");
+  }
+  return candidate;
+ }
+ async function getBackend(kind,passId){
+  await loadRuntime();
+  const key=`${kind}:${passId}`;
+  if(!backendSessions.has(key)){
+   const promise=createBackendSession(kind,passId);
+   backendSessions.set(key,promise);
+   try{await promise;}catch(e){backendSessions.delete(key);throw e;}
+  }
+  return await backendSessions.get(key);
+ }
+ async function runSinglePassTensor(session,pass,inputPatch,extractor){
+  const n=pass.input_size,t=pass.target_size;
+  const feeds={},disposables=[];
+  let result=null;
+  try{
+   const inputName=session.inputNames.includes("input")?"input":session.inputNames[0];
+   const inTensor=new ort.Tensor("float32",inputPatch,[1,3,n,n]);
+   feeds[inputName]=inTensor;disposables.push(inTensor);
+   if(pass.requires_palette||session.inputNames.includes("palette")){
+    const k=pass.palette_size||48;
+    const fine=pass.palette_fine_buckets!==false;
+    const pal=extractor.extract(inputPatch,n,n,k,fine);
+    const palTensor=new ort.Tensor("float32",pal,[1,k,3]);
+    feeds.palette=palTensor;disposables.push(palTensor);
+   }
+   if(session.inputNames.includes("polish")){
+    const polishVal=typeof pass.default_polish==="number"?pass.default_polish:1.0;
+    const polishTensor=new ort.Tensor("float32",Float32Array.of(polishVal),[1,1,1,1]);
+    feeds.polish=polishTensor;disposables.push(polishTensor);
+   }
+   result=await session.run(feeds);
+   const output=result[session.outputNames[0]];
+   if(output.dims.join(",")!==[1,3,t,t].join(","))throw new Error(`Unexpected ${pass.id} output shape: ${output.dims.join(",")}`);
+   return Float32Array.from(await output.getData());
+  }finally{
+   for(const d of disposables)d.dispose?.();
+   if(result)for(const v of Object.values(result))v.dispose?.();
+  }
+ }
+ async function verifyBackends(force){
+  if(verifiedBackend&&!force){
+   return {selected:verifiedBackend,provider:verifiedBackend==="webgpu"?`WebGPU · ${gpuAdapterName()}`:"WASM CPU"};
+  }
+  const passes=getPasses(cfg);
+  const extractor=createPaletteExtractor(Math.max(...passes.map(p=>p.input_size*p.input_size)));
+  const sequence=[0,1,0];
+  const lines=[];
+  function log(line){lines.push(line);postBackendLog(lines.slice());}
+  const cpuReferences=new Map();
+  for(const pass of passes){
+   const n=pass.input_size,t=pass.target_size;
+   const probes=[makeBackendProbe(n,0),makeBackendProbe(n,1)];
+   const cpu=await getBackend("wasm",pass.id);
+   const ref=[];
+   for(const idx of sequence){
+    postStatus(`Checking WASM CPU · ${pass.id} (${ref.length+1} / 3)`);
+    const out=await runSinglePassTensor(cpu,pass,probes[idx].slice(),extractor);
+    ref.push(out);
+    log(`[${pass.id}] WASM CPU ${ref.length} (input ${idx?"B":"A"}) vs input: ${formatDelta(compareFloats(out,centerInput(probes[idx],n,t)))}`);
+    await yieldStep();
+   }
+   const cpuRepeat=compareFloats(ref[0],ref[2]);
+   log(`[${pass.id}] WASM A/A repeat: ${formatDelta(cpuRepeat)}`);
+   if(cpuRepeat.max>0.1)throw new Error(`WASM CPU output not repeatable on ${pass.id}`);
+   cpuReferences.set(pass.id,{probes,ref});
+  }
+  if(!globalThis.navigator?.gpu){
+   log("WebGPU unavailable. Selected WASM CPU.");
+   verifiedBackend="wasm";
+   return {selected:"wasm",provider:"WASM CPU"};
+  }
+  let allPassed=true;
+  try{
+   let adapterLogged=false;
+   for(const pass of passes){
+    const n=pass.input_size,t=pass.target_size;
+    const {probes,ref}=cpuReferences.get(pass.id);
+    const gpu=await getBackend("webgpu",pass.id);
+    if(!adapterLogged){
+     log(`WebGPU adapter: ${gpuAdapterName()} · storage buffers per shader stage: ${ort.env.webgpu.device.limits?.maxStorageBuffersPerShaderStage??"n/a"}`);
+     adapterLogged=true;
+    }
+    const outputs=[];
+    for(let k=0;k<sequence.length;k++){
+     const idx=sequence[k];
+     postStatus(`Checking WebGPU · ${pass.id} (${k+1} / 3)`);
+     const out=await runSinglePassTensor(gpu,pass,probes[idx].slice(),extractor);
+     outputs.push(out);
+     const delta=compareFloats(out,ref[k]);
+     log(`[${pass.id}] WebGPU ${k+1} (input ${idx?"B":"A"}) vs input: ${formatDelta(compareFloats(out,centerInput(probes[idx],n,t)))}`);
+     log(`  [${pass.id}] WebGPU vs WASM: ${formatDelta(delta)}`);
+     if(delta.max>0.5||delta.mae>0.05)allPassed=false;
+     await yieldStep();
+    }
+    const repeat=compareFloats(outputs[0],outputs[2]);
+    log(`[${pass.id}] WebGPU A/A repeat: ${formatDelta(repeat)}`);
+    if(repeat.max>0.1)allPassed=false;
+   }
+   verifiedBackend=allPassed?"webgpu":"wasm";
+   log(allPassed?`PASS · WebGPU agrees with WASM on all ${passes.length} pass graph(s).`:"MISMATCH · WebGPU rejected, using WASM CPU instead.");
+  }catch(e){
+   log(`WebGPU test failed: ${e.message||String(e)}`);
+   verifiedBackend="wasm";
+   log("Selected WASM CPU.");
+  }
+  return {selected:verifiedBackend,provider:verifiedBackend==="webgpu"?`WebGPU · ${gpuAdapterName()}`:"WASM CPU"};
+ }
+ function tileHasVisiblePixels(rgba,w,h,x,y,t){
+  const bh=Math.min(t,h-y),bw=Math.min(t,w-x);
+  for(let j=0;j<bh;j++){
+   for(let i=0;i<bw;i++){
+    if(rgba[((y+j)*w+x+i)*4+3])return true;
+   }
+  }
+  return false;
+ }
+ function recordFloatDelta(stats,inputRgba,pos,r,g,b){
+  if(!Number.isFinite(r)||!Number.isFinite(g)||!Number.isFinite(b))throw new Error("Neural output contains non-finite values");
+  if(inputRgba[pos+3]){
+   const dr=Math.abs(r*255-inputRgba[pos]);
+   const dg=Math.abs(g*255-inputRgba[pos+1]);
+   const db=Math.abs(b*255-inputRgba[pos+2]);
+   const max=Math.max(dr,dg,db);
+   stats.absSum+=dr+dg+db;
+   stats.visible++;
+   if(max>stats.maxDelta)stats.maxDelta=max;
+   if(max>1e-3)stats.changed++;
+   if(max>=1)stats.changedByOne++;
+  }
+ }
+ function cancelErr(){
+  const err=new Error("Cancelled");
+  err.cancelled=true;
+  return err;
+ }
+ async function runInference({width,height,rgba,backendChoice,isCancelled=()=>false}){
+  const passes=getPasses(cfg);
+  const selectedInfo=backendChoice==="wasm"?(await loadRuntime(),{selected:"wasm",provider:"WASM CPU"}):await verifyBackends(false);
+  if(backendChoice==="webgpu"&&selectedInfo.selected!=="webgpu"){
+   throw new Error("WebGPU verification failed. See Backend verification, or choose Auto to restore on CPU.");
+  }
+  if(isCancelled())throw cancelErr();
+  const selected=selectedInfo.selected;
+  const provider=selectedInfo.provider;
+  const sessions=[];
+  for(const pass of passes)sessions.push(await getBackend(selected,pass.id));
+  const extractor=createPaletteExtractor(Math.max(...passes.map(p=>p.input_size*p.input_size)));
+  const stats={visible:0,changed:0,changedByOne:0,absSum:0,maxDelta:0,tiles:0,milliseconds:0,activeTiles:0};
+  let currentCanvas=new Float32Array(width*height*3);
+  for(let idx=0;idx<width*height;idx++){
+   const p4=idx*4,p3=idx*3;
+   currentCanvas[p3]=rgba[p4]/255;
+   currentCanvas[p3+1]=rgba[p4+1]/255;
+   currentCanvas[p3+2]=rgba[p4+2]/255;
+  }
+  const totalPasses=passes.length;
+  for(let passIdx=0;passIdx<totalPasses;passIdx++){
+   const pass=passes[passIdx],session=sessions[passIdx];
+   const n=pass.input_size,t=pass.target_size,before=Math.floor((n-t)/2);
+   const totalTiles=Math.ceil(width/t)*Math.ceil(height/t);
+   const isFinalPass=passIdx===totalPasses-1;
+   const nextCanvas=currentCanvas.slice();
+   const patch=new Float32Array(3*n*n);
+   let done=0;
+   for(let y=0;y<height;y+=t){
+    for(let x=0;x<width;x+=t){
+     if(isCancelled())throw cancelErr();
+     if(!tileHasVisiblePixels(rgba,width,height,x,y,t)){done++;continue;}
+     const plane=n*n;
+     for(let j=0;j<n;j++){
+      const ry=reflect(y+j-before,height),rowOff=ry*width,jOff=j*n;
+      for(let i=0;i<n;i++){
+       const rx=reflect(x+i-before,width),src=(rowOff+rx)*3,dst=jOff+i;
+       patch[dst]=currentCanvas[src];
+       patch[plane+dst]=currentCanvas[src+1];
+       patch[2*plane+dst]=currentCanvas[src+2];
+      }
+     }
+     const activeBefore=stats.changedByOne;
+     const started=globalThis.performance?performance.now():Date.now();
+     const outTile=await runSinglePassTensor(session,pass,patch,extractor);
+     stats.tiles++;
+     stats.milliseconds+=(globalThis.performance?performance.now():Date.now())-started;
+     const bh=Math.min(t,height-y),bw=Math.min(t,width-x),tPlane=t*t;
+     for(let j=0;j<bh;j++){
+      for(let i=0;i<bw;i++){
+       const tileIdx=j*t+i;
+       const r=clamp01(outTile[tileIdx]);
+       const g=clamp01(outTile[tPlane+tileIdx]);
+       const b=clamp01(outTile[2*tPlane+tileIdx]);
+       const pxIdx=(y+j)*width+(x+i),dst3=pxIdx*3;
+       nextCanvas[dst3]=r;nextCanvas[dst3+1]=g;nextCanvas[dst3+2]=b;
+       if(isFinalPass)recordFloatDelta(stats,rgba,pxIdx*4,r,g,b);
+      }
+     }
+     if(isFinalPass&&stats.changedByOne>activeBefore)stats.activeTiles++;
+     done++;
+     const overallPct=Math.round(((passIdx+done/totalTiles)/totalPasses)*100);
+     const stageTag=totalPasses>1?`Pass ${passIdx+1}/${totalPasses} (${pass.label}) · ${done}/${totalTiles} tiles · ${overallPct}%`:`Neural restoration · ${done} / ${totalTiles} tiles`;
+     postStatus(`${stageTag} · ${provider}`);
+     await yieldStep();
+    }
+   }
+   currentCanvas=nextCanvas;
+  }
+  const outRgba=new Uint8ClampedArray(width*height*4);
+  for(let idx=0;idx<width*height;idx++){
+   const p4=idx*4,p3=idx*3;
+   outRgba[p4]=toByte(currentCanvas[p3]);
+   outRgba[p4+1]=toByte(currentCanvas[p3+1]);
+   outRgba[p4+2]=toByte(currentCanvas[p3+2]);
+   outRgba[p4+3]=rgba[p4+3];
+  }
+  return {outRgba,stats,provider};
+ }
+ function init(newConfig,buffersObj){
+  cfg=newConfig;
+  modelBytesMap.clear();
+  backendSessions.clear();
+  verifiedBackend=null;
+  if(buffersObj){
+   for(const [k,buf] of Object.entries(buffersObj)){
+    if(buf)modelBytesMap.set(k,buf);
+   }
+  }
+ }
+ return {init,verifyBackends,runInference};
+}
+
+function workerBootstrapMain(workerSelf,customImportOrt){
+ let activeRunId=0,cancelledRunId=0;
+ const engine=createCascadeEngine({
+  postStatus:text=>workerSelf.postMessage({type:"status",text}),
+  postBackendLog:lines=>workerSelf.postMessage({type:"backend_log",lines}),
+  importOrt:customImportOrt,
+ });
+ workerSelf.onmessage=async event=>{
+  const msg=event.data;
+  try{
+   if(msg.type==="init"){
+    engine.init(msg.config,msg.modelBuffers);
+    workerSelf.postMessage({type:"ready",id:msg.id});
+    return;
+   }
+   if(msg.type==="cancel"){
+    cancelledRunId=activeRunId;
+    return;
+   }
+   if(msg.type==="verify_backends"){
+    const res=await engine.verifyBackends(Boolean(msg.force));
+    workerSelf.postMessage({type:"verify_result",id:msg.id,...res});
+    return;
+   }
+   if(msg.type==="infer"){
+    activeRunId=msg.id;
+    const runId=msg.id;
+    const rgba=new Uint8ClampedArray(msg.rgbaBuffer);
+    const res=await engine.runInference({
+     width:msg.width,
+     height:msg.height,
+     rgba,
+     backendChoice:msg.backendChoice,
+     isCancelled:()=>cancelledRunId===runId,
+    });
+    workerSelf.postMessage(
+     {type:"infer_result",id:msg.id,width:msg.width,height:msg.height,rgbaBuffer:res.outRgba.buffer,stats:res.stats,provider:res.provider},
+     [res.outRgba.buffer]
+    );
+   }
+  }catch(e){
+   workerSelf.postMessage({
+    type:"error",
+    id:msg.id,
+    cancelled:Boolean(e?.cancelled||e?.message==="Cancelled"),
+    message:e?.message||String(e),
+   });
+  }
+ };
+}
+
+function buildWorkerSource(){
+ return [
+  `const NUM_FINE_BUCKETS = ${NUM_FINE_BUCKETS};`,
+  `const NUM_COARSE_BUCKETS = ${NUM_COARSE_BUCKETS};`,
+  `const ORT_URL = ${JSON.stringify(ORT_URL)};`,
+  `const ORT_WASM_PATHS = ${JSON.stringify(ORT_WASM_PATHS)};`,
+  roundHalfToEven.toString(),
+  srgbToLinearScalar.toString(),
+  rgbToOklabTriple.toString(),
+  createPaletteExtractor.toString(),
+  createCascadeEngine.toString(),
+  workerBootstrapMain.toString(),
+  "workerBootstrapMain(self);",
+ ].join("\n\n");
+}
+
+function getConfigPasses(c){
+ if(c.pipeline==="two_pass_cascade"&&Array.isArray(c.passes)&&c.passes.length===2)return c.passes;
+ return [{id:"pass1",onnx_file:c.onnx_file||"model.onnx",onnx_sha256:c.onnx_sha256||null}];
+}
+
+function createCascadeDispatcher(options={}){
+ const onStatus=options.onStatus||(()=>{});
+ const onBackendLog=options.onBackendLog||(()=>{});
+ const yieldStep=options.yieldStep||(()=>new Promise(r=>setTimeout(r,0)));
+ const fetchAsset=options.fetchAsset||((p,init)=>fetchSpaceAsset(p,init));
+ const createWorker=options.createWorker||(source=>{
+  if(typeof Worker!=="function"||typeof Blob!=="function"||!globalThis.URL?.createObjectURL)return null;
+  const blobUrl=URL.createObjectURL(new Blob([source],{type:"text/javascript"}));
+  try{
+   const w=new Worker(blobUrl,{type:"module"});
+   w._blobUrl=blobUrl;
+   return w;
+  }catch(e){
+   URL.revokeObjectURL(blobUrl);
+   throw e;
+  }
+ });
+ const importOrt=options.importOrt;
+
+ let modelBuffersPromise=null;
+ let worker=null,workerReady=null,workerDisabled=false,nextReqId=1;
+ const pendingReqs=new Map();
+ let mainEngine=null,mainRunSeq=0,mainActiveRun=0,mainCancelledRun=0;
+
+ async function loadModelBuffers(cfg){
+  if(!modelBuffersPromise){
+   modelBuffersPromise=(async()=>{
+    const passes=getConfigPasses(cfg);
+    const buffers={};
+    for(let i=0;i<passes.length;i++){
+     const pass=passes[i];
+     onStatus(`Downloading ${pass.onnx_file} (${i+1} / ${passes.length})…`);
+     const response=await fetchAsset("./"+pass.onnx_file.replace(/^\.\//,""),{cache:"no-cache"});
+     if(!response.ok)throw new Error(`Exported model ${pass.onnx_file} not available (${response.status})`);
+     const bytes=await response.arrayBuffer();
+     if(pass.onnx_sha256&&globalThis.crypto?.subtle){
+      const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))).map(v=>v.toString(16).padStart(2,"0")).join("");
+      if(hash!==pass.onnx_sha256)throw new Error(`Downloaded ONNX checksum for ${pass.onnx_file} does not match config`);
+     }
+     buffers[pass.id]=bytes;
+    }
+    return buffers;
+   })().catch(e=>{modelBuffersPromise=null;throw e;});
+  }
+  return await modelBuffersPromise;
+ }
+
+ function teardownWorker(){
+  if(worker){
+   const blobUrl=worker._blobUrl;
+   try{worker.terminate?.();}catch{}
+   if(blobUrl&&globalThis.URL?.revokeObjectURL)URL.revokeObjectURL(blobUrl);
+  }
+  worker=null;workerReady=null;
+ }
+
+ function callWorker(payload,transfer=[]){
+  const id=nextReqId++;
+  return new Promise((resolve,reject)=>{
+   pendingReqs.set(id,{resolve,reject});
+   try{
+    worker.postMessage({...payload,id},transfer);
+   }catch(e){
+    pendingReqs.delete(id);
+    const err=new Error(e?.message||"Worker postMessage failed");
+    err.workerCrashed=true;
+    reject(err);
+   }
+  });
+ }
+
+ async function ensureWorker(cfg,buffers){
+  if(workerDisabled)return false;
+  if(!worker){
+   try{
+    worker=createWorker(buildWorkerSource());
+   }catch(e){
+    console.warn("Blob Web Worker unavailable; falling back to main-thread async inference.",e);
+    workerDisabled=true;
+    return false;
+   }
+   if(!worker){
+    workerDisabled=true;
+    return false;
+   }
+   worker.onmessage=event=>{
+    const msg=event.data;
+    if(msg.type==="status"){onStatus(msg.text);return;}
+    if(msg.type==="backend_log"){onBackendLog(msg.lines);return;}
+    const entry=pendingReqs.get(msg.id);
+    if(!entry)return;
+    pendingReqs.delete(msg.id);
+    if(msg.type==="error"){
+     const err=new Error(msg.message||"Worker error");
+     err.cancelled=Boolean(msg.cancelled);
+     entry.reject(err);
+    }else{
+     entry.resolve(msg);
+    }
+   };
+   worker.onerror=err=>{
+    console.warn("Web Worker failed; falling back to main-thread async inference.",err);
+    const crash=new Error(err?.message||"Worker crashed");
+    crash.workerCrashed=true;
+    for(const [,entry] of pendingReqs)entry.reject(crash);
+    pendingReqs.clear();
+    teardownWorker();
+    workerDisabled=true;
+   };
+  }
+  if(!workerReady){
+   const cloned={};
+   const transfers=[];
+   for(const [k,buf] of Object.entries(buffers)){
+    const copy=buf.slice(0);
+    cloned[k]=copy;
+    transfers.push(copy);
+   }
+   workerReady=callWorker({type:"init",config:cfg,modelBuffers:cloned},transfers);
+  }
+  try{
+   await workerReady;
+   return true;
+  }catch(e){
+   if(e?.workerCrashed){
+    workerDisabled=true;
+    teardownWorker();
+    return false;
+   }
+   throw e;
+  }
+ }
+
+ function ensureMainEngine(cfg,buffers){
+  if(!mainEngine){
+   mainEngine=createCascadeEngine({
+    postStatus:onStatus,
+    postBackendLog:onBackendLog,
+    yieldStep,
+    importOrt,
+   });
+   mainEngine.init(cfg,buffers);
+  }
+  return mainEngine;
+ }
+
+ async function verifyBackends(cfg,force=false){
+  const buffers=await loadModelBuffers(cfg);
+  if(await ensureWorker(cfg,buffers)){
+   try{
+    return await callWorker({type:"verify_backends",force:Boolean(force)});
+   }catch(e){
+    if(!e?.workerCrashed)throw e;
+   }
+  }
+  return await ensureMainEngine(cfg,buffers).verifyBackends(Boolean(force));
+ }
+
+ async function infer(cfg,{width,height,rgba,backendChoice}){
+  const buffers=await loadModelBuffers(cfg);
+  if(await ensureWorker(cfg,buffers)){
+   try{
+    const inputCopy=new Uint8ClampedArray(rgba);
+    return await callWorker(
+     {type:"infer",width,height,rgbaBuffer:inputCopy.buffer,backendChoice},
+     [inputCopy.buffer]
+    );
+   }catch(e){
+    if(!e?.workerCrashed)throw e;
+   }
+  }
+  const engine=ensureMainEngine(cfg,buffers);
+  const runId=++mainRunSeq;
+  mainActiveRun=runId;
+  const res=await engine.runInference({
+   width,
+   height,
+   rgba:new Uint8ClampedArray(rgba),
+   backendChoice,
+   isCancelled:()=>mainCancelledRun===runId,
+  });
+  return {width,height,rgbaBuffer:res.outRgba.buffer,stats:res.stats,provider:res.provider};
+ }
+
+ function cancel(){
+  if(worker&&!workerDisabled){
+   try{worker.postMessage({type:"cancel"});}catch{}
+  }
+  if(mainActiveRun){
+   mainCancelledRun=mainActiveRun;
+  }
+ }
+
+ return {verifyBackends,infer,cancel,isWorkerDisabled:()=>workerDisabled};
+}
+
 if(typeof document!=="undefined"){
 const $=id=>document.getElementById(id);
 const noInspector={reset(){},setSource(){},beginRun(){},markOutput(){}};
@@ -301,51 +1121,15 @@ function showComparison(baseline,neural,stats){
 const status=s=>$("status").textContent=s;
 const yieldUI=()=>new Promise(r=>setTimeout(r,0));
 let source=null, config=null, provider=null, busy=false;
-let worker=null, workerReady=null, nextReqId=1;
-const pendingReqs=new Map();
 
-function ensureWorker(){
- if(!worker){
-  worker=new Worker("./pixelarter-worker.mjs",{type:"module"});
-  worker.onmessage=(event)=>{
-   const msg=event.data;
-   if(msg.type==="status"){status(msg.text);return;}
-   if(msg.type==="backend_log"){
-    const report=$("backend-report"),out=$("backend-results");
-    if(report&&out){report.hidden=false;report.open=true;out.textContent=msg.lines.join("\n");}
-    return;
-   }
-   const entry=pendingReqs.get(msg.id);
-   if(!entry)return;
-   pendingReqs.delete(msg.id);
-   if(msg.type==="error"){
-    const err=new Error(msg.message||"Worker error");
-    err.cancelled=Boolean(msg.cancelled);
-    entry.reject(err);
-   }else{
-    entry.resolve(msg);
-   }
-  };
-  worker.onerror=(err)=>{
-   console.error("Worker error",err);
-   for(const [,entry] of pendingReqs)entry.reject(new Error(err.message||"Worker crashed"));
-   pendingReqs.clear();
-   worker=null;workerReady=null;
-  };
- }
- if(!workerReady){
-  workerReady=callWorker({type:"init",config});
- }
- return workerReady;
-}
-
-function callWorker(payload,transfer=[]){
- const id=nextReqId++;
- return new Promise((resolve,reject)=>{
-  pendingReqs.set(id,{resolve,reject});
-  worker.postMessage({...payload,id},transfer);
- });
-}
+const dispatcher=createCascadeDispatcher({
+ onStatus:status,
+ onBackendLog:lines=>{
+  const report=$("backend-report"),out=$("backend-results");
+  if(report&&out){report.hidden=false;report.open=true;out.textContent=lines.join("\n");}
+ },
+ yieldStep:yieldUI,
+});
 
 function draw(id,im){const c=$(id);c.width=im.width;c.height=im.height;c.getContext("2d").putImageData(im,0,0);inspector.markOutput(id);outputReady.add(id);syncExport();}
 function sample(im,n,method){
@@ -376,16 +1160,15 @@ $("backend-test").onclick=async()=>{
  if(busy||!config)return;busy=true;const before=toolbarIds.map(id=>$(id).disabled);
  for(const id of toolbarIds)$(id).disabled=true;
  try{
-  await ensureWorker();
-  const res=await callWorker({type:"verify_backends",force:true,baseUrl:window.location.href});
+  const res=await dispatcher.verifyBackends(config,true);
   status("Backend test complete · Auto will use "+(res.selected==="webgpu"?"WebGPU":"WASM CPU"));
  }catch(e){console.error(e);status("Backend test failed: "+e.message);}
  finally{busy=false;toolbarIds.forEach((id,i)=>$(id).disabled=before[i]);}
 };
 
 $("cancel")?.addEventListener("click",()=>{
- if(worker&&busy){
-  worker.postMessage({type:"cancel"});
+ if(busy){
+  dispatcher.cancel();
   status("Cancelling restoration…");
  }
 });
@@ -438,12 +1221,12 @@ $("run").onclick=async()=>{
   status("Loading neural cascade…");await yieldUI();
   let rgb=sampled,stats={visible:0,changed:0,changedByOne:0,absSum:0,maxDelta:0,tiles:0,milliseconds:0,activeTiles:0};
   if(visible){
-   await ensureWorker();
-   const inputCopy=sampled.data.slice();
-   const res=await callWorker(
-    {type:"infer",width:sampled.width,height:sampled.height,rgbaBuffer:inputCopy.buffer,backendChoice:$("backend").value,baseUrl:window.location.href},
-    [inputCopy.buffer]
-   );
+   const res=await dispatcher.infer(config,{
+    width:sampled.width,
+    height:sampled.height,
+    rgba:sampled.data,
+    backendChoice:$("backend").value,
+   });
    rgb=new ImageData(new Uint8ClampedArray(res.rgbaBuffer),res.width,res.height);
    stats=res.stats;
    provider=res.provider;
@@ -471,7 +1254,7 @@ $("run").onclick=async()=>{
 status("Select an image to begin.");
 (async()=>{
  try{
-  let r=await fetch("./config.json",{cache:"no-cache"});
+  let r=await fetchSpaceAsset("./config.json",{cache:"no-cache"});
   if(!r.ok)throw Error("No model configuration");
   let c=await r.json();
   if(!validateModelConfig(c))throw Error("Invalid model configuration");
