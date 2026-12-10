@@ -168,6 +168,7 @@ class DegradationConfig:
         "pseudo_pixelart_v1",
         "pseudo_pixelart_v2",
         "pass2_palette_v1",
+        "pass2_palette_v2",
     ] = "baseline"
 
     def __post_init__(self):
@@ -184,6 +185,7 @@ class DegradationConfig:
             "pseudo_pixelart_v1",
             "pseudo_pixelart_v2",
             "pass2_palette_v1",
+            "pass2_palette_v2",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 

@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 ModelRole = Literal["champion", "candidate", "baseline", "control", "archived"]
-VALID_ROLES: frozenset[str] = frozenset({"champion", "candidate", "baseline", "control", "archived"})
+VALID_ROLES: frozenset[str] = frozenset(
+    {"champion", "candidate", "baseline", "control", "archived"}
+)
 REGISTRY_SCHEMA_VERSION = 1
 
 
@@ -44,7 +46,7 @@ def atomic_write_json(path: Path, payload: Any) -> None:
 
 @dataclass
 class ModelEntry:
-    """One registered Pixelarter checkpoint inside `models.json`."""
+    """One registered Pixelarter checkpoint (standalone or two-pass cascade) inside `models.json`."""
 
     alias: str
     job_id: str
@@ -66,11 +68,14 @@ class ModelEntry:
     notes: str = ""
     added_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     polish_strength: float | None = None
+    base_model_alias: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         if payload.get("polish_strength") is None:
             payload.pop("polish_strength", None)
+        if payload.get("base_model_alias") is None:
+            payload.pop("base_model_alias", None)
         return payload
 
     @classmethod
@@ -80,6 +85,8 @@ class ModelEntry:
             raise ValueError(f"Unsupported model role: {role!r}")
         raw_polish = data.get("polish_strength")
         polish_val = None if raw_polish is None else float(raw_polish)
+        raw_base = data.get("base_model_alias")
+        base_alias = (str(raw_base).strip() or None) if raw_base is not None else None
         return cls(
             alias=str(data["alias"]),
             job_id=str(data["job_id"]),
@@ -101,6 +108,7 @@ class ModelEntry:
             notes=str(data.get("notes", "")),
             added_at=str(data.get("added_at", datetime.now(UTC).isoformat())),
             polish_strength=polish_val,
+            base_model_alias=base_alias,
         )
 
 

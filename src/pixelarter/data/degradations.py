@@ -6,7 +6,13 @@ import torch
 import torchvision.transforms.functional as F
 from PIL import Image, ImageFilter
 
-from .pass2_palette import apply_palette_drift_and_halo, apply_pass1_craft_and_dust
+from .pass2_palette import (
+    apply_palette_drift_and_halo,
+    apply_pass1_craft_and_dust,
+    apply_pass2_v2_craft,
+    apply_pass2_v2_drift_and_halo,
+    apply_pass2_v2_mild_ringing,
+)
 from .pseudo_pixelart import apply_pseudo_pixelart_defects, apply_pseudo_pixelart_v2_defects
 
 _SPARSE_REPLACEMENT_PROBS = {
@@ -229,6 +235,7 @@ class DegradationPipeline:
                 "near_pixelart_v4",
                 "pseudo_pixelart_v1",
                 "pseudo_pixelart_v2",
+                "pass2_palette_v2",
             )
         )
 
@@ -237,7 +244,13 @@ class DegradationPipeline:
         return bool(
             self.cfg.enabled
             and getattr(self.cfg, "profile", None)
-            in ("near_pixelart_v3", "near_pixelart_v4", "pseudo_pixelart_v1", "pseudo_pixelart_v2")
+            in (
+                "near_pixelart_v3",
+                "near_pixelart_v4",
+                "pseudo_pixelart_v1",
+                "pseudo_pixelart_v2",
+                "pass2_palette_v2",
+            )
         )
 
     def sample_rescale_size(self, size: tuple[int, int]) -> tuple[int, int] | None:
@@ -300,6 +313,7 @@ class DegradationPipeline:
             "pseudo_pixelart_v1": self._pseudo_pixelart_v1,
             "pseudo_pixelart_v2": self._pseudo_pixelart_v2,
             "pass2_palette_v1": self._pass2_palette_v1,
+            "pass2_palette_v2": self._pass2_palette_v2,
             "clean_weak_mix": self._clean_weak_mix,
             "restoration_v1": self._restoration_v1,
         }
@@ -420,12 +434,6 @@ class DegradationPipeline:
     def _pseudo_pixelart_v2(self, img: Image.Image) -> Image.Image:
         """
         Stage 7 anisotropic contour attractors, flat-fill near-tone dust, and craft mix (`pseudo_pixelart_v2`).
-
-        14% untouched clean ground truth (anchoring fixed-point identity across s in [0, 1]),
-        12% classic Stage 5 raster/grid degradations (`_near_pixelart_v4`),
-        and 74% Stage 7 attractor + near-tone dust + discrete craft flaws (with strict 1px lock),
-        of which 48% stay razor-sharp, 36% chain through k× upscale + drift + JPEG -> Medoid/Mean,
-        and 16% chain through mild 1x halo + JPEG.
         """
         draw = random.random()
         if draw < 0.14:
@@ -506,6 +514,25 @@ class DegradationPipeline:
         if p < 0.88:
             return self._pseudo_pixelart_v2(img)
         return self._near_pixelart_v4(img)
+
+    def _pass2_palette_v2(self, img: Image.Image) -> Image.Image:
+        """
+        Stage 8.1 idempotency-hardened Pass-2 degradation mixture (`pass2_palette_v2`):
+        - 30% untouched clean 1x identity lock (drives rectified `snap_gate -> 0.0` on clean art)
+        - 35% sub-threshold Pass-1 RGB float wobble (±1..5 RGB) + non-thin 1px edge halos
+        - 25% structural L-corner partial doubles & boundary bleed (zero interior dust speckles,
+          isolated 1px & thin 1px strokes protected)
+        - 10% mild high-quality JPEG chroma/ringing residual (isolated 1px locked)
+        """
+        p = random.random()
+        if p < 0.30:
+            return img
+        rng = np.random.default_rng(random.getrandbits(64))
+        if p < 0.65:
+            return apply_pass2_v2_drift_and_halo(img, rng)
+        if p < 0.90:
+            return apply_pass2_v2_craft(img, rng)
+        return apply_pass2_v2_mild_ringing(img, rng)
 
     def _baseline(self, img):
         scale = random.uniform(self.cfg.scale_range[0], self.cfg.scale_range[1])

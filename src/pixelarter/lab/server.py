@@ -173,7 +173,9 @@ def _decode_uploaded_rgb(raw_bytes: bytes) -> tuple[np.ndarray, str]:
             else:
                 rgb = np.ascontiguousarray(transposed.convert("RGB"), dtype=np.uint8)
     except Exception as exc:
-        raise LabRequestError("Не удалось декодировать изображение (ожидается PNG/JPEG/WebP).") from exc
+        raise LabRequestError(
+            "Не удалось декодировать изображение (ожидается PNG/JPEG/WebP)."
+        ) from exc
     h, w = rgb.shape[:2]
     if h < 4 or w < 4:
         raise LabRequestError(f"Изображение слишком маленькое ({w}×{h}, минимум 4×4).")
@@ -181,7 +183,9 @@ def _decode_uploaded_rgb(raw_bytes: bytes) -> tuple[np.ndarray, str]:
     return rgb, ext
 
 
-def _validate_grid_params(src_w: int, src_h: int, cell_size: int, sample_side: int, palette_limit: int) -> tuple[int, int]:
+def _validate_grid_params(
+    src_w: int, src_h: int, cell_size: int, sample_side: int, palette_limit: int
+) -> tuple[int, int]:
     if not 1 <= cell_size <= 32:
         raise LabRequestError("Шаг сетки (cell_size) должен быть от 1 до 32.")
     if not 1 <= sample_side <= cell_size:
@@ -245,7 +249,11 @@ class LabLiveWorkspace:
         except (OSError, json.JSONDecodeError):
             return []
         items = raw.get("uploads", []) if isinstance(raw, dict) else []
-        return [item for item in items if isinstance(item, dict) and UPLOAD_ID_RE.fullmatch(str(item.get("id", "")))]
+        return [
+            item
+            for item in items
+            if isinstance(item, dict) and UPLOAD_ID_RE.fullmatch(str(item.get("id", "")))
+        ]
 
     def _save_uploads_index(self, items: list[dict[str, Any]]) -> None:
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
@@ -326,7 +334,9 @@ class LabLiveWorkspace:
             )
             reg = self._registry()
             def_a, def_b = reg.resolve_ab()
-            ui_work = self._evaluate_record(rec, reg, model_a or def_a, model_b or def_b, auto_bookmark=True)
+            ui_work = self._evaluate_record(
+                rec, reg, model_a or def_a, model_b or def_b, auto_bookmark=True
+            )
 
             records = self._load_uploads_index()
             records.insert(0, rec)
@@ -365,7 +375,11 @@ class LabLiveWorkspace:
             new_sample = int(rec["sample_side"] if sample_side is None else sample_side)
             if cell_size is not None and sample_side is None and new_sample > new_cell:
                 new_sample = default_sample_side(new_cell)
-            new_limit = int(rec.get("palette_limit", DEFAULT_PALETTE_LIMIT) if palette_limit is None else palette_limit)
+            new_limit = int(
+                rec.get("palette_limit", DEFAULT_PALETTE_LIMIT)
+                if palette_limit is None
+                else palette_limit
+            )
 
             src_rgb = _load_rgb(src_path)
             src_h, src_w = src_rgb.shape[:2]
@@ -625,10 +639,10 @@ class LabLiveWorkspace:
             preds: dict[str, np.ndarray] = {}
             ui_models: dict[str, Any] = {}
             for entry in entries:
-                if not entry.weights_path or not Path(entry.weights_path).is_file():
+                if not self.runner.entry_is_runnable(entry, reg):
                     continue
-                _, proj = self.runner.infer_cached(entry, input_rgb, palette, None)
-                _, second = self.runner.infer_cached(entry, proj, palette, None)
+                _, proj = self.runner.infer_cached(entry, input_rgb, palette, None, registry=reg)
+                _, second = self.runner.infer_cached(entry, proj, palette, None, registry=reg)
                 metrics = wild_model_metrics(input_rgb, proj, second_pass_rgb=second)
                 preds[entry.alias] = proj
                 ui_models[entry.alias] = {"image": _png_data_uri(proj), "metrics": metrics}
@@ -689,7 +703,12 @@ def ensure_server_token_file(
         try:
             saved = json.loads(path.read_text(encoding="utf-8"))
             cand = saved.get("token") if isinstance(saved, dict) else None
-            if isinstance(cand, str) and 16 <= len(cand) <= 128 and cand.isascii() and cand.isprintable():
+            if (
+                isinstance(cand, str)
+                and 16 <= len(cand) <= 128
+                and cand.isascii()
+                and cand.isprintable()
+            ):
                 resolved_token = cand
         except (OSError, json.JSONDecodeError):
             resolved_token = None
@@ -731,7 +750,9 @@ def _is_allowed_origin(headers: Any, server_port: int) -> bool:
     )
 
 
-def _extract_token(handler: BaseHTTPRequestHandler, *, allow_query: bool) -> tuple[str | None, bool]:
+def _extract_token(
+    handler: BaseHTTPRequestHandler, *, allow_query: bool
+) -> tuple[str | None, bool]:
     header_tok = handler.headers.get("X-Local-Lab-Token")
     if header_tok:
         return header_tok.strip(), False
@@ -859,13 +880,25 @@ class _LabRequestHandler(BaseHTTPRequestHandler):
             mb = query.get("model_b", [None])[0]
             self._send_json(200, ws.state_payload(ma, mb), set_cookie=set_cookie)
         elif route in ("/", "/index.html"):
-            html = files("pixelarter.lab.templates").joinpath("lab-index.html").read_text(encoding="utf-8")
-            self._send_bytes(200, html.encode("utf-8"), "text/html; charset=utf-8", set_cookie=set_cookie)
+            html = (
+                files("pixelarter.lab.templates")
+                .joinpath("lab-index.html")
+                .read_text(encoding="utf-8")
+            )
+            self._send_bytes(
+                200, html.encode("utf-8"), "text/html; charset=utf-8", set_cookie=set_cookie
+            )
         elif route == "/lab-data.js":
             js_path = ws.lab_dir / "lab-data.js"
-            data = js_path.read_bytes() if js_path.is_file() else b"window.__PIXELARTER_LAB_DATA__ = null;\n"
+            data = (
+                js_path.read_bytes()
+                if js_path.is_file()
+                else b"window.__PIXELARTER_LAB_DATA__ = null;\n"
+            )
             self._send_bytes(200, data, "application/javascript; charset=utf-8", set_cookie=set_cookie)
-        elif route.startswith("/crops/") and self._serve_crop(route.removeprefix("/crops/"), set_cookie):
+        elif route.startswith("/crops/") and self._serve_crop(
+            route.removeprefix("/crops/"), set_cookie
+        ):
             return
         else:
             self._send_json(404, {"detail": "Not found"})
@@ -924,7 +957,9 @@ class _LabRequestHandler(BaseHTTPRequestHandler):
             raw, filename, title, ma, mb = self._parse_json_upload()
         else:
             raw = self._read_body_bytes(MAX_UPLOAD_BYTES)
-            raw_name = self.headers.get("X-Upload-Filename") or query.get("filename", ["upload.png"])[0]
+            raw_name = (
+                self.headers.get("X-Upload-Filename") or query.get("filename", ["upload.png"])[0]
+            )
             filename = unquote(raw_name)
             title = query.get("title", [None])[0]
             ma = query.get("model_a", [None])[0]

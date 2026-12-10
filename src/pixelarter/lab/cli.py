@@ -32,6 +32,7 @@ def cmd_lab_register(args: argparse.Namespace) -> None:
         weights_path=str(args.weights) if args.weights else "",
         training_metrics_path=str(args.metrics) if args.metrics else "",
         notes=args.notes or "",
+        base_model_alias=args.base_model_alias or None,
     )
     registry.upsert(entry)
     registry.save(reg_path)
@@ -105,6 +106,7 @@ def cmd_lab_build(args: argparse.Namespace) -> None:
         wild_ui=wild_ui,
         wild_digest=wild_digest,
         auto_paired=not args.skip_paired,
+        auto_quasi=not args.skip_paired,
     )
     print(json.dumps(stats.__dict__, ensure_ascii=False, indent=2))
 
@@ -129,7 +131,11 @@ def register_lab_subcommands(subparsers: argparse._SubParsersAction) -> None:
     reg.add_argument("--lab-dir", type=Path, required=True)
     reg.add_argument("--alias", required=True)
     reg.add_argument("--job-id", required=True)
-    reg.add_argument("--role", choices=("champion", "candidate", "baseline", "control", "archived"), default="candidate")
+    reg.add_argument(
+        "--role",
+        choices=("champion", "candidate", "baseline", "control", "archived"),
+        default="candidate",
+    )
     reg.add_argument("--architecture", default="residual_cnn")
     reg.add_argument("--base-channels", type=int, default=128)
     reg.add_argument("--num-blocks", type=int, default=16)
@@ -141,27 +147,36 @@ def register_lab_subcommands(subparsers: argparse._SubParsersAction) -> None:
     reg.add_argument("--weights", type=Path)
     reg.add_argument("--metrics", type=Path)
     reg.add_argument("--notes", default="")
+    reg.add_argument("--base-model-alias", default=None)
     reg.set_defaults(func=cmd_lab_register)
 
-    roles = lab_sub.add_parser("set-roles", help="Set default A/B comparison slots without rerunning models")
+    roles = lab_sub.add_parser(
+        "set-roles", help="Set default A/B comparison slots without rerunning models"
+    )
     roles.add_argument("--lab-dir", type=Path, required=True)
     roles.add_argument("--model-a", required=True)
     roles.add_argument("--model-b", required=True)
     roles.set_defaults(func=cmd_lab_set_roles)
 
-    imp = lab_sub.add_parser("import-wild", help="Import a Wild JPEG manifest with verified raw RGB hashes")
+    imp = lab_sub.add_parser(
+        "import-wild", help="Import a Wild JPEG manifest with verified raw RGB hashes"
+    )
     imp.add_argument("--lab-dir", type=Path, required=True)
     imp.add_argument("--manifest", type=Path, required=True)
     imp.set_defaults(func=cmd_lab_import_wild)
 
-    imp_p = lab_sub.add_parser("import-paired", help="Create lab/paired_suite.json pointing to a calib43/calib45 archive")
+    imp_p = lab_sub.add_parser(
+        "import-paired", help="Create lab/paired_suite.json pointing to a calib43/calib45 archive"
+    )
     imp_p.add_argument("--lab-dir", type=Path, required=True)
     imp_p.add_argument("--archive", type=Path, required=True)
     imp_p.add_argument("--benchmark", choices=("calib43", "calib45"), default="calib43")
     imp_p.add_argument("--preset", choices=("compact", "full"), default="compact")
     imp_p.set_defaults(func=cmd_lab_import_paired)
 
-    bld = lab_sub.add_parser("build", help="Incrementally evaluate missing cache entries and publish lab UI")
+    bld = lab_sub.add_parser(
+        "build", help="Incrementally evaluate missing cache entries and publish lab UI"
+    )
     bld.add_argument("--lab-dir", type=Path, required=True)
     bld.add_argument("--wild-suite", type=Path)
     bld.add_argument("--paired-suite", type=Path)
@@ -171,7 +186,9 @@ def register_lab_subcommands(subparsers: argparse._SubParsersAction) -> None:
     bld.add_argument("--skip-idempotency", action="store_true")
     bld.set_defaults(func=cmd_lab_build)
 
-    srv = lab_sub.add_parser("serve", help="Run loopback HTTP server for live Python/CUDA Wild uploads")
+    srv = lab_sub.add_parser(
+        "serve", help="Run loopback HTTP server for live Python/CUDA Wild uploads"
+    )
     srv.add_argument("--lab-dir", type=Path, required=True)
     srv.add_argument("--host", default=DEFAULT_LAB_HOST, choices=(DEFAULT_LAB_HOST,))
     srv.add_argument("--port", type=int, default=DEFAULT_LAB_PORT)
