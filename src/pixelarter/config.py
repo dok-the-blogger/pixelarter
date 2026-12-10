@@ -51,6 +51,7 @@ class ModelConfig:
             "context_residual_cnn",
             "gated_residual_cnn",
             "polished_gated_cnn",
+            "palette_refiner_cnn",
         ):
             raise ValueError(f"Unknown model name: {self.name!r}")
         if self.base_channels < 1:
@@ -73,7 +74,9 @@ def _validate_cosine_schedule(training: "TrainingConfig") -> None:
         or training.warmup_epochs < 0
         or (training.warmup_epochs > 0 and training.warmup_epochs >= training.lr_decay_end_epoch)
     ):
-        raise ValueError("Cosine warmup_epochs must satisfy 0 <= warmup_epochs < lr_decay_end_epoch")
+        raise ValueError(
+            "Cosine warmup_epochs must satisfy 0 <= warmup_epochs < lr_decay_end_epoch"
+        )
 
 
 @dataclass
@@ -83,9 +86,15 @@ class TrainingConfig:
     device: str = "cuda"
     save_dir: str = "runs/baseline"
     log_every_n_steps: int = 50
-    loss: Literal["mse", "l1", "structural_v1", "structural_v2", "structural_v3", "structural_v4"] = (
-        "mse"
-    )
+    loss: Literal[
+        "mse",
+        "l1",
+        "structural_v1",
+        "structural_v2",
+        "structural_v3",
+        "structural_v4",
+        "structural_v5",
+    ] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
     min_lr: float = 1e-5
@@ -112,6 +121,7 @@ class TrainingConfig:
             "structural_v2",
             "structural_v3",
             "structural_v4",
+            "structural_v5",
         ):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
@@ -157,6 +167,7 @@ class DegradationConfig:
         "near_pixelart_v4",
         "pseudo_pixelart_v1",
         "pseudo_pixelart_v2",
+        "pass2_palette_v1",
     ] = "baseline"
 
     def __post_init__(self):
@@ -172,6 +183,7 @@ class DegradationConfig:
             "near_pixelart_v4",
             "pseudo_pixelart_v1",
             "pseudo_pixelart_v2",
+            "pass2_palette_v1",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 

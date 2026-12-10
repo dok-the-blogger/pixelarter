@@ -20,6 +20,7 @@ from .structural_loss import (
     CraftFlatCoherentLoss,
     CraftStructuralPixelartLoss,
     HybridStructuralPixelartLoss,
+    PaletteRefinerLoss,
     StructuralPixelartLoss,
 )
 
@@ -41,7 +42,9 @@ def cosine_lr(training: TrainingConfig, epoch: int) -> float:
     if epoch >= end:
         return training.min_lr
     fraction = (epoch - start) / (end - start)
-    return training.min_lr + 0.5 * (training.lr - training.min_lr) * (1 + math.cos(math.pi * fraction))
+    return training.min_lr + 0.5 * (training.lr - training.min_lr) * (
+        1 + math.cos(math.pi * fraction)
+    )
 
 
 def _seed_rng(seed: int, device: torch.device) -> None:
@@ -181,7 +184,9 @@ def _extract_saved_sections(saved_config: object, config: Config) -> tuple[str, 
     return model_config.head_type, model_config.name, {}
 
 
-def _validate_resume_schedule(saved_training: dict, training: TrainingConfig, next_epoch_1b: int) -> None:
+def _validate_resume_schedule(
+    saved_training: dict, training: TrainingConfig, next_epoch_1b: int
+) -> None:
     if saved_training.get("lr_schedule", "constant") == "cosine":
         keys = ("lr_schedule", "lr", "min_lr", "lr_decay_start_epoch", "lr_decay_end_epoch")
         if any(saved_training.get(key) != getattr(training, key) for key in keys) or (
@@ -206,7 +211,9 @@ def _extract_model_state(checkpoint: dict, path: str | Path) -> dict[str, torch.
     state = checkpoint.get("model_state_dict")
     if isinstance(state, dict) and state:
         return state
-    if checkpoint and all(isinstance(k, str) and isinstance(v, torch.Tensor) for k, v in checkpoint.items()):
+    if checkpoint and all(
+        isinstance(k, str) and isinstance(v, torch.Tensor) for k, v in checkpoint.items()
+    ):
         return checkpoint
     raise ValueError(f"Checkpoint {path} does not contain a valid model_state_dict")
 
@@ -242,7 +249,9 @@ def _restore_training_state(
     if type(epoch) is not int or epoch < 0:
         raise ValueError(f"Cannot resume {path}: invalid completed epoch {epoch!r}")
 
-    saved_head, saved_name, saved_training = _extract_saved_sections(checkpoint.get("config", {}), config)
+    saved_head, saved_name, saved_training = _extract_saved_sections(
+        checkpoint.get("config", {}), config
+    )
     if saved_head != config.model.head_type:
         raise ValueError(f"Cannot resume {path}: model head_type differs from the checkpoint")
     if canonical_model_name(saved_name) != canonical_model_name(config.model.name):
@@ -266,7 +275,9 @@ def _restore_training_state(
     return epoch + 1
 
 
-def _build_criterion(config: Config, device: torch.device) -> tuple[nn.Module, StructuralPixelartLoss | None]:
+def _build_criterion(
+    config: Config, device: torch.device
+) -> tuple[nn.Module, StructuralPixelartLoss | None]:
     if config.model.head_type != "rgb":
         return nn.CrossEntropyLoss(), None
     if config.training.loss == "structural_v1":
@@ -280,6 +291,9 @@ def _build_criterion(config: Config, device: torch.device) -> tuple[nn.Module, S
         return structural, structural
     if config.training.loss == "structural_v4":
         structural = CraftFlatCoherentLoss().to(device)
+        return structural, structural
+    if config.training.loss == "structural_v5":
+        structural = PaletteRefinerLoss().to(device)
         return structural, structural
     if config.training.loss == "l1":
         return nn.L1Loss(), None
@@ -360,10 +374,12 @@ def _settled_idempotency_penalty(
     targets: torch.Tensor,
 ) -> torch.Tensor:
     """Anchor Pass 2 to Pass 1 on pixels where Pass 1 already landed within 1.5/255 of target."""
-    settled = (
-        (cropped_pass1_q - targets).abs().amax(dim=1, keepdim=True) < (1.5 / 255.0)
-    ).to(dtype=cropped_pass2.dtype)
-    return SELF_REFINE_IDEMPOTENCY_WEIGHT * (settled * (cropped_pass2 - cropped_pass1_q).abs()).mean()
+    settled = ((cropped_pass1_q - targets).abs().amax(dim=1, keepdim=True) < (1.5 / 255.0)).to(
+        dtype=cropped_pass2.dtype
+    )
+    return (
+        SELF_REFINE_IDEMPOTENCY_WEIGHT * (settled * (cropped_pass2 - cropped_pass1_q).abs()).mean()
+    )
 
 
 def _run_epoch(
@@ -409,7 +425,9 @@ def _run_epoch(
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             if uses_polish:
-                s_batch = _sample_batch_polish_strength(active_inputs, targets, in_hs, in_ws, th, tw)
+                s_batch = _sample_batch_polish_strength(
+                    active_inputs, targets, in_hs, in_ws, th, tw
+                )
                 outputs = model(active_inputs, polish_strength=s_batch)
             else:
                 outputs = model(active_inputs)
@@ -444,7 +462,11 @@ def _extract_prior_history(prior_timing: dict, start_epoch: int) -> list[dict]:
     raw_history = prior_timing.get("epoch_history")
     if not isinstance(raw_history, list):
         return []
-    return [dict(item) for item in raw_history if isinstance(item, dict) and int(item.get("epoch", 0)) <= start_epoch]
+    return [
+        dict(item)
+        for item in raw_history
+        if isinstance(item, dict) and int(item.get("epoch", 0)) <= start_epoch
+    ]
 
 
 def _build_timing_summary(
@@ -619,7 +641,9 @@ def train_loop(
     resume_from: str | Path | None = None,
     init_from: str | Path | None = None,
 ):
-    resolved_init = init_from if init_from is not None else getattr(config.training, "init_weights", None)
+    resolved_init = (
+        init_from if init_from is not None else getattr(config.training, "init_weights", None)
+    )
     if resume_from is not None and resolved_init is not None:
         raise ValueError("Cannot specify both resume_from and init_from / training.init_weights")
 
@@ -665,7 +689,7 @@ def train_loop(
             for group in optimizer.param_groups:
                 group["lr"] = cosine_lr(config.training, epoch + 1)
         current_lr = float(optimizer.param_groups[0]["lr"])
-        print(f"Epoch [{epoch+1}/{config.training.epochs}] lr={current_lr:.12g}")
+        print(f"Epoch [{epoch + 1}/{config.training.epochs}] lr={current_lr:.12g}")
 
         avg_loss, avg_comps = _run_epoch(
             model,
@@ -675,7 +699,7 @@ def train_loop(
             criterion,
             structural_criterion,
             device,
-            f"Epoch {epoch+1}/{config.training.epochs}",
+            f"Epoch {epoch + 1}/{config.training.epochs}",
             config.training.log_every_n_steps,
             amp_dtype=amp_dtype,
             scaler=scaler,
@@ -704,9 +728,9 @@ def train_loop(
             avg_components=avg_comps,
             epoch_history=epoch_history,
         )
-        print(f"Epoch [{epoch+1}/{config.training.epochs}] Average Loss: {avg_loss:.4f}")
+        print(f"Epoch [{epoch + 1}/{config.training.epochs}] Average Loss: {avg_loss:.4f}")
         print(
-            f"Epoch [{epoch+1}/{config.training.epochs}] Timing: "
+            f"Epoch [{epoch + 1}/{config.training.epochs}] Timing: "
             f"{epoch_sec:.2f}s ({timing['samples_per_second']:.1f} samples/s, "
             f"cumulative={cumulative_seconds:.2f}s)"
         )
@@ -721,4 +745,6 @@ def train_loop(
             timing=timing,
             scaler=scaler,
         )
-    print(f"Training complete. Session: {session_seconds:.2f}s, Cumulative: {base_cumulative + session_seconds:.2f}s.")
+    print(
+        f"Training complete. Session: {session_seconds:.2f}s, Cumulative: {base_cumulative + session_seconds:.2f}s."
+    )
