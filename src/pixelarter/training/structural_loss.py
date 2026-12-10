@@ -404,3 +404,37 @@ class CraftFlatCoherentLoss(CraftStructuralPixelartLoss):
         # while preserving the bounded {"pixel", "pair", "pal", "mse"} timing schema keys.
         l_pair_combined = l_pair_base + (self.flat_coherence_weight / self.pair_weight) * l_flat
         return l_pair_combined, l_pal
+
+
+class PaletteRefinerLoss(CraftFlatCoherentLoss):
+    """
+    Stage 8 structural_v5 loss for Pass-2 palette refinement.
+
+    Builds directly on CraftFlatCoherentLoss (structural_v4) with stronger palette-compactness
+    and flat-interior coherence weighting so palette-pointer outputs snap cleanly to the artwork's
+    palette without edge halo bleed or flat-fill dust, while preserving L(T, T) == 0,
+    grad L(T, T) == 0, and the exact {"pixel", "pair", "pal", "mse"} telemetry schema.
+    """
+
+    def __init__(
+        self,
+        *,
+        rgb_mse_weight: float = 0.75,
+        oklab_charb_weight: float = 0.10,
+        pair_weight: float = 0.15,
+        palette_weight: float = 0.12,
+        flat_coherence_weight: float = 0.10,
+        flat_eps: float = 2e-4,
+        detail_salience_boost: float = 1.5,
+        eps: float = 1e-3,
+    ) -> None:
+        super().__init__(
+            rgb_mse_weight=rgb_mse_weight,
+            oklab_charb_weight=oklab_charb_weight,
+            pair_weight=pair_weight,
+            palette_weight=palette_weight,
+            flat_coherence_weight=flat_coherence_weight,
+            flat_eps=flat_eps,
+            detail_salience_boost=detail_salience_boost,
+            eps=eps,
+        )

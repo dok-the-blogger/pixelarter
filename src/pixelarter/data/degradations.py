@@ -6,6 +6,7 @@ import torch
 import torchvision.transforms.functional as F
 from PIL import Image, ImageFilter
 
+from .pass2_palette import apply_palette_drift_and_halo, apply_pass1_craft_and_dust
 from .pseudo_pixelart import apply_pseudo_pixelart_defects, apply_pseudo_pixelart_v2_defects
 
 _SPARSE_REPLACEMENT_PROBS = {
@@ -62,9 +63,7 @@ def fast_grid_downsample(
     arr = np.asarray(img.convert("RGB"))
     h_hi, w_hi = arr.shape[:2]
     if h_hi % cell_size != 0 or w_hi % cell_size != 0:
-        raise ValueError(
-            f"Raster shape {(w_hi, h_hi)} must be divisible by cell_size={cell_size}"
-        )
+        raise ValueError(f"Raster shape {(w_hi, h_hi)} must be divisible by cell_size={cell_size}")
     if cell_size == 1:
         return img.convert("RGB")
 
@@ -291,23 +290,20 @@ class DegradationPipeline:
             return img
 
         profile = getattr(self.cfg, "profile", "baseline")
-        if profile == "near_pixelart_v1":
-            return self._near_pixelart_v1(img)
-        if profile in ("near_pixelart_hard_v1", "near_pixelart_rescale_v1", "near_pixelart_v2"):
-            return self._near_pixelart_hard_v1(img)
-        if profile == "near_pixelart_v3":
-            return self._near_pixelart_v3(img)
-        if profile == "near_pixelart_v4":
-            return self._near_pixelart_v4(img)
-        if profile == "pseudo_pixelart_v1":
-            return self._pseudo_pixelart_v1(img)
-        if profile == "pseudo_pixelart_v2":
-            return self._pseudo_pixelart_v2(img)
-        if profile == "clean_weak_mix":
-            return self._clean_weak_mix(img)
-        if profile == "restoration_v1":
-            return self._restoration_v1(img)
-        return self._baseline(img)
+        handlers = {
+            "near_pixelart_v1": self._near_pixelart_v1,
+            "near_pixelart_hard_v1": self._near_pixelart_hard_v1,
+            "near_pixelart_rescale_v1": self._near_pixelart_hard_v1,
+            "near_pixelart_v2": self._near_pixelart_hard_v1,
+            "near_pixelart_v3": self._near_pixelart_v3,
+            "near_pixelart_v4": self._near_pixelart_v4,
+            "pseudo_pixelart_v1": self._pseudo_pixelart_v1,
+            "pseudo_pixelart_v2": self._pseudo_pixelart_v2,
+            "pass2_palette_v1": self._pass2_palette_v1,
+            "clean_weak_mix": self._clean_weak_mix,
+            "restoration_v1": self._restoration_v1,
+        }
+        return handlers.get(profile, self._baseline)(img)
 
     def _clean_weak_mix(self, img: Image.Image) -> Image.Image:
         draw = random.random()
@@ -489,6 +485,27 @@ class DegradationPipeline:
             t_img = torch.clamp(t_img + torch.randn_like(t_img) * noise_std, 0.0, 1.0)
             out = F.to_pil_image(t_img)
         return out
+
+    def _pass2_palette_v1(self, img: Image.Image) -> Image.Image:
+        """
+        Stage 8 Pass-2 palette-refinement degradation mixture:
+        - 20% untouched clean 1x identity lock
+        - 25% palette-drift & 1px edge halo contamination (1px detail locked)
+        - 25% residual Stage 7 craft / attractor / dust flaws (1px detail locked)
+        - 18% quasi-pixelart round-trip (pseudo_pixelart_v2)
+        - 12% classic near_pixelart_v4
+        """
+        p = random.random()
+        if p < 0.20:
+            return img
+        rng = np.random.default_rng(random.getrandbits(64))
+        if p < 0.45:
+            return apply_palette_drift_and_halo(img, rng)
+        if p < 0.70:
+            return apply_pass1_craft_and_dust(img, rng)
+        if p < 0.88:
+            return self._pseudo_pixelart_v2(img)
+        return self._near_pixelart_v4(img)
 
     def _baseline(self, img):
         scale = random.uniform(self.cfg.scale_range[0], self.cfg.scale_range[1])
