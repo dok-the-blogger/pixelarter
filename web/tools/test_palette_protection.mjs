@@ -3,7 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
-const uiPath = path.resolve(import.meta.dirname ?? path.dirname(new URL(import.meta.url).pathname), "../space/pixelarter-ui-v6.js");
+const uiPath = path.resolve(
+  import.meta.dirname ?? path.dirname(new URL(import.meta.url).pathname),
+  "../space/pixelarter-ui-v7.js"
+);
 const sourceCode = fs.readFileSync(uiPath, "utf-8");
 const sandbox = {
   console,
@@ -20,7 +23,7 @@ const sandbox = {
   setTimeout,
 };
 vm.runInNewContext(sourceCode, sandbox, { filename: uiPath });
-const { paletteFor, floatToByte } = sandbox;
+const { paletteFor, floatToByte, validateModelConfig, formatModelSummary } = sandbox;
 
 function makeRgba(width, height) {
   return { width, height, data: new Uint8ClampedArray(width * height * 4) };
@@ -43,13 +46,12 @@ function nearestRgbDistance(target, palette) {
   return best;
 }
 
-// 1. ALLOW test: 240x240 image with 50 distinct large base blocks (high bin weight n^0.75) + 2 red eye pixels [235, 20, 30], limit=45.
+// 1. ALLOW test: 240x240 image with 50 distinct large base blocks + 2 red eye pixels [235, 20, 30], limit=45.
 {
   const w = 240;
   const h = 240;
   const im = makeRgba(w, h);
   const baseColors = [];
-  // 50 well-separated non-red base colors (5x5x2 grid in low-R / mid-G / full-B space).
   for (let ir = 0; ir < 5; ir++) {
     for (let ig = 0; ig < 5; ig++) {
       for (let ib = 0; ib < 2; ib++) {
@@ -101,4 +103,22 @@ function nearestRgbDistance(target, palette) {
   assert.equal(floatToByte(-0.1), 0);
   assert.equal(floatToByte(1.2), 255);
   console.log("PASS floatToByte rounding: zero -1 LSB bias");
+}
+
+// 4. Two-pass cascade config validation & summary formatting.
+{
+  const cascadeCfg = {
+    pipeline: "two_pass_cascade",
+    cascade_id: "stage7-plus-stage81-pass2",
+    display_name: "Stage 7 → Stage 8.1 Two-Pass Cascade",
+    passes: [
+      { onnx_file: "model_pass1.onnx", input_size: 64, target_size: 16, epochs_completed: 32, model: { name: "polished_gated_cnn" } },
+      { onnx_file: "model_pass2.onnx", input_size: 64, target_size: 16, epochs_completed: 40, model: { name: "palette_refiner_cnn" } },
+    ],
+  };
+  assert.equal(validateModelConfig(cascadeCfg), true);
+  const summary = formatModelSummary(cascadeCfg);
+  assert.ok(summary.includes("polished_gated_cnn") && summary.includes("palette_refiner_cnn"));
+  assert.equal(validateModelConfig({ pipeline: "two_pass_cascade", passes: [] }), false);
+  console.log("PASS two-pass cascade config validation");
 }

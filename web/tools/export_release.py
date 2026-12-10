@@ -14,11 +14,12 @@ import onnxruntime as ort
 import torch
 from onnx import TensorProto, helper
 from safetensors.torch import save_file
-from webgpu_graph import MAX_CONCAT_INPUTS, bound_concat_inputs, max_concat_inputs
+from webgpu_graph import bound_concat_inputs, validate_webgpu_graph
 
 from pixelarter.config import ModelConfig, load_config
 from pixelarter.inference.checkpoint import load_checkpoint
 from pixelarter.models.factory import build_model
+from pixelarter.models.palette_refiner import PaletteRefinerCNN, extract_candidate_palette
 
 
 class CenterCropModel(torch.nn.Module):
@@ -37,7 +38,7 @@ class CenterCropModel(torch.nn.Module):
 
 
 class PolishedCenterCropModel(torch.nn.Module):
-    """Wrap a Stage 6 controllable network with explicit `polish` strength tensor [1, 1, 1, 1]."""
+    """Wrap a Stage 6/7 controllable network with explicit `polish` strength tensor [1, 1, 1, 1]."""
 
     def __init__(self, model: torch.nn.Module, target_size: int) -> None:
         super().__init__()
@@ -51,8 +52,28 @@ class PolishedCenterCropModel(torch.nn.Module):
         return y[:, :, top : top + self.target_size, left : left + self.target_size].clamp(0, 1)
 
 
+class PaletteRefinerCenterCrop(torch.nn.Module):
+    """Wrap PaletteRefinerCNN with external `palette` [1, K, 3] and `polish` [1, 1, 1, 1]."""
+
+    def __init__(self, model: PaletteRefinerCNN, target_size: int) -> None:
+        super().__init__()
+        self.model = model
+        self.target_size = target_size
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        palette: torch.Tensor,
+        polish: torch.Tensor,
+    ) -> torch.Tensor:
+        y = self.model(x, polish_strength=polish, palette=palette)
+        top = (y.shape[-2] - self.target_size) // 2
+        left = (y.shape[-1] - self.target_size) // 2
+        return y[:, :, top : top + self.target_size, left : left + self.target_size].clamp(0, 1)
+
+
 def _attach_default_polish_initializer(path: Path, default_polish: float = 1.0) -> None:
-    """Attach a default [1, 1, 1, 1] initializer for `polish` so 1-input callers stay compatible."""
+    """Attach a default [1, 1, 1, 1] initializer for `polish` so callers may omit it."""
     proto = onnx.load(str(path))
     if not any(init.name == "polish" for init in proto.graph.initializer):
         proto.graph.initializer.append(
@@ -111,6 +132,51 @@ def _resolve_model_spec(
     raise ValueError("Checkpoint has no saved configuration; provide --config or --model-name")
 
 
+def _assert_onnx_close(
+    session: ort.InferenceSession, feeds: dict[str, np.ndarray], expected: np.ndarray
+) -> float:
+    actual = session.run(["output"], feeds)[0]
+    if not np.isfinite(actual).all():
+        raise ValueError("ONNX produced nonfinite values")
+    np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
+    return float(np.max(np.abs(actual - expected)))
+
+
+def _verify_sample_parity(
+    wrapper: torch.nn.Module,
+    session: ort.InferenceSession,
+    sample: torch.Tensor,
+    *,
+    supports_polish: bool,
+    default_polish: float,
+    requires_palette: bool,
+    palette_size: int,
+    fine_buckets: bool,
+) -> float:
+    if not supports_polish and not requires_palette:
+        return _assert_onnx_close(session, {"input": sample.numpy()}, wrapper(sample).numpy())
+
+    pal = (
+        extract_candidate_palette(sample, palette_size=palette_size, fine_buckets=fine_buckets)
+        if requires_palette
+        else None
+    )
+    base_feeds: dict[str, np.ndarray] = {"input": sample.numpy()}
+    if pal is not None:
+        base_feeds["palette"] = pal.numpy()
+
+    def_t = torch.full((1, 1, 1, 1), float(default_polish), dtype=torch.float32)
+    exp_def = wrapper(sample, pal, def_t).numpy() if pal is not None else wrapper(sample, def_t).numpy()
+    max_error = _assert_onnx_close(session, base_feeds, exp_def)
+
+    for s_val in (0.0, 0.5, 1.0):
+        p_t = torch.full((1, 1, 1, 1), s_val, dtype=torch.float32)
+        exp = wrapper(sample, pal, p_t).numpy() if pal is not None else wrapper(sample, p_t).numpy()
+        err = _assert_onnx_close(session, {**base_feeds, "polish": p_t.numpy()}, exp)
+        max_error = max(max_error, err)
+    return max_error
+
+
 def _verify_onnx_parity(
     wrapper: torch.nn.Module,
     path: Path,
@@ -118,47 +184,41 @@ def _verify_onnx_parity(
     *,
     supports_polish: bool = False,
     default_polish: float = 1.0,
+    requires_palette: bool = False,
+    palette_size: int = 48,
+    fine_buckets: bool = True,
 ) -> float:
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 4
     session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
     max_error = 0.0
     try:
+        n = sample_input.shape[-1]
+        grad = (
+            torch.linspace(0.0, 1.0, n, dtype=torch.float32)
+            .view(1, 1, 1, n)
+            .expand(1, 3, n, n)
+            .clone()
+        )
         samples = (
             sample_input,
             torch.zeros_like(sample_input),
             torch.ones_like(sample_input),
+            grad,
             torch.rand_like(sample_input),
         )
         for sample in samples:
-            if supports_polish:
-                # 1. Verify legacy single-input call uses default_polish initializer.
-                def_t = torch.full((1, 1, 1, 1), float(default_polish), dtype=torch.float32)
-                exp_default = wrapper(sample, def_t).numpy()
-                act_default = session.run(["output"], {"input": sample.numpy()})[0]
-                if not np.isfinite(act_default).all():
-                    raise ValueError("ONNX produced nonfinite values")
-                np.testing.assert_allclose(act_default, exp_default, rtol=1e-4, atol=1e-5)
-                max_error = max(max_error, float(np.max(np.abs(act_default - exp_default))))
-
-                # 2. Verify explicit dynamic polish values across 0.0, 0.5, 1.0.
-                for s_val in (0.0, 0.5, 1.0):
-                    p_t = torch.full((1, 1, 1, 1), s_val, dtype=torch.float32)
-                    expected = wrapper(sample, p_t).numpy()
-                    actual = session.run(
-                        ["output"], {"input": sample.numpy(), "polish": p_t.numpy()}
-                    )[0]
-                    if not np.isfinite(actual).all():
-                        raise ValueError("ONNX produced nonfinite values")
-                    np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
-                    max_error = max(max_error, float(np.max(np.abs(actual - expected))))
-            else:
-                expected = wrapper(sample).numpy()
-                actual = session.run(["output"], {"input": sample.numpy()})[0]
-                if not np.isfinite(actual).all():
-                    raise ValueError("ONNX produced nonfinite values")
-                np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
-                max_error = max(max_error, float(np.max(np.abs(actual - expected))))
+            err = _verify_sample_parity(
+                wrapper,
+                session,
+                sample,
+                supports_polish=supports_polish,
+                default_polish=default_polish,
+                requires_palette=requires_palette,
+                palette_size=palette_size,
+                fine_buckets=fine_buckets,
+            )
+            max_error = max(max_error, err)
     finally:
         del session
     return max_error
@@ -198,11 +258,24 @@ def export_checkpoint(
     del checkpoint
     model.eval()
 
+    is_palette_refiner = isinstance(model, PaletteRefinerCNN)
     supports_polish = bool(getattr(model, "supports_polish_strength", False))
     default_polish = float(getattr(model, "default_polish_strength", 1.0))
-    wrapper: torch.nn.Module = (
-        PolishedCenterCropModel(model, t).eval() if supports_polish else CenterCropModel(model, t).eval()
+    palette_size = (
+        32
+        if is_palette_refiner and getattr(model, "_legacy_v1_mode", False)
+        else int(getattr(model, "palette_size", 48))
     )
+    fine_buckets = bool(is_palette_refiner and not getattr(model, "_legacy_v1_mode", False))
+
+    wrapper: torch.nn.Module
+    if is_palette_refiner:
+        wrapper = PaletteRefinerCenterCrop(model, t).eval()
+    elif supports_polish:
+        wrapper = PolishedCenterCropModel(model, t).eval()
+    else:
+        wrapper = CenterCropModel(model, t).eval()
+
     torch.set_num_threads(min(4, torch.get_num_threads()))
     torch.manual_seed(42)
     sample_x = torch.rand(1, 3, n, n)
@@ -213,7 +286,21 @@ def export_checkpoint(
         tmp = Path(tmp_str)
         onnx_path = tmp / "model.onnx"
         with torch.no_grad():
-            if supports_polish:
+            if is_palette_refiner:
+                sample_palette = extract_candidate_palette(
+                    sample_x, palette_size=palette_size, fine_buckets=fine_buckets
+                )
+                torch.onnx.export(
+                    wrapper,
+                    (sample_x, sample_palette, sample_polish),
+                    str(onnx_path),
+                    input_names=["input", "palette", "polish"],
+                    output_names=["output"],
+                    opset_version=17,
+                    dynamo=False,
+                )
+                _attach_default_polish_initializer(onnx_path, default_polish=default_polish)
+            elif supports_polish:
                 torch.onnx.export(
                     wrapper,
                     (sample_x, sample_polish),
@@ -235,17 +322,17 @@ def export_checkpoint(
                     dynamo=False,
                 )
             rewritten = bound_concat_inputs(onnx_path)
-            observed_max_concat = max_concat_inputs(onnx_path)
-            if observed_max_concat > MAX_CONCAT_INPUTS:
-                raise ValueError(
-                    f"ONNX Concat arity {observed_max_concat} exceeds WebGPU limit {MAX_CONCAT_INPUTS}"
-                )
+            webgpu_report = validate_webgpu_graph(onnx_path)
+            observed_max_concat = int(webgpu_report["max_concat_inputs"])
             max_error = _verify_onnx_parity(
                 wrapper,
                 onnx_path,
                 sample_x,
                 supports_polish=supports_polish,
                 default_polish=default_polish,
+                requires_palette=is_palette_refiner,
+                palette_size=palette_size,
+                fine_buckets=fine_buckets,
             )
 
         save_file(
@@ -267,16 +354,104 @@ def export_checkpoint(
             "epochs_completed": resolved_epochs,
             "supports_polish": supports_polish,
             **({"default_polish": default_polish} if supports_polish else {}),
+            "requires_palette": is_palette_refiner,
+            **(
+                {
+                    "palette_size": palette_size,
+                    "palette_fine_buckets": fine_buckets,
+                }
+                if is_palette_refiner
+                else {}
+            ),
             "onnx_opset": 17,
             "onnx_sha256": hashlib.sha256(onnx_path.read_bytes()).hexdigest(),
             "webgpu_max_concat_inputs": observed_max_concat,
             "webgpu_graph_rewritten": rewritten,
+            "forbidden_webgpu_ops": webgpu_report["forbidden_ops"],
             "synthetic_cpu_check_max_abs_error": max_error,
         }
         (tmp / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         for name in ("model.onnx", "model.safetensors", "config.json"):
             (tmp / name).replace(output_dir / name)
     return config
+
+
+def build_cascade_config(
+    pass1_config: dict[str, Any],
+    pass2_config: dict[str, Any],
+    *,
+    cascade_id: str = "stage7-plus-stage81-pass2",
+    display_name: str = "Stage 7 → Stage 8.1 Two-Pass Cascade",
+    pass1_file: str = "model_pass1.onnx",
+    pass2_file: str = "model_pass2.onnx",
+    pass1_safetensors: str = "model_pass1.safetensors",
+    pass2_safetensors: str = "model_pass2.safetensors",
+    pass1_label: str = "stage7-attractor-gated128x16",
+    pass2_label: str = "stage81-pass2-refiner64x8",
+) -> dict[str, Any]:
+    """Assemble the canonical two-pass cascade config.json consumed by the browser Space."""
+    for idx, cfg in enumerate((pass1_config, pass2_config), start=1):
+        if not cfg.get("onnx_sha256"):
+            raise ValueError(f"Pass {idx} config is missing onnx_sha256")
+        if int(cfg.get("input_size", 0)) < int(cfg.get("target_size", 0)):
+            raise ValueError(f"Pass {idx} has invalid tile geometry")
+
+    return {
+        "schema_version": 2,
+        "pipeline": "two_pass_cascade",
+        "cascade_id": cascade_id,
+        "display_name": display_name,
+        "model": {
+            "name": cascade_id,
+            "pass1": pass1_config["model"],
+            "pass2": pass2_config["model"],
+        },
+        "input_size": int(pass1_config["input_size"]),
+        "target_size": int(pass1_config["target_size"]),
+        "default_polish": float(pass1_config.get("default_polish", 1.0)),
+        "passes": [
+            {
+                "id": "pass1",
+                "label": pass1_label,
+                "onnx_file": pass1_file,
+                "safetensors_file": pass1_safetensors,
+                "onnx_sha256": pass1_config["onnx_sha256"],
+                "model": pass1_config["model"],
+                "input_size": int(pass1_config["input_size"]),
+                "target_size": int(pass1_config["target_size"]),
+                "epochs_completed": pass1_config.get("epochs_completed"),
+                "supports_polish": bool(pass1_config.get("supports_polish", False)),
+                "default_polish": float(pass1_config.get("default_polish", 1.0)),
+                "requires_palette": bool(pass1_config.get("requires_palette", False)),
+                "onnx_opset": int(pass1_config.get("onnx_opset", 17)),
+                "webgpu_max_concat_inputs": int(pass1_config.get("webgpu_max_concat_inputs", 0)),
+                "synthetic_cpu_check_max_abs_error": float(
+                    pass1_config["synthetic_cpu_check_max_abs_error"]
+                ),
+            },
+            {
+                "id": "pass2",
+                "label": pass2_label,
+                "onnx_file": pass2_file,
+                "safetensors_file": pass2_safetensors,
+                "onnx_sha256": pass2_config["onnx_sha256"],
+                "model": pass2_config["model"],
+                "input_size": int(pass2_config["input_size"]),
+                "target_size": int(pass2_config["target_size"]),
+                "epochs_completed": pass2_config.get("epochs_completed"),
+                "supports_polish": bool(pass2_config.get("supports_polish", False)),
+                "default_polish": float(pass2_config.get("default_polish", 1.0)),
+                "requires_palette": bool(pass2_config.get("requires_palette", True)),
+                "palette_size": int(pass2_config.get("palette_size", 48)),
+                "palette_fine_buckets": bool(pass2_config.get("palette_fine_buckets", True)),
+                "onnx_opset": int(pass2_config.get("onnx_opset", 17)),
+                "webgpu_max_concat_inputs": int(pass2_config.get("webgpu_max_concat_inputs", 0)),
+                "synthetic_cpu_check_max_abs_error": float(
+                    pass2_config["synthetic_cpu_check_max_abs_error"]
+                ),
+            },
+        ],
+    }
 
 
 def main() -> None:

@@ -10,11 +10,15 @@ pinned: false
 
 # Pixelarter — private development preview
 
-Local, patch-based neural restoration of near-pixel-art. Not an image generator or photo stylizer.
+Local, patch-based two-pass neural restoration of near-pixel-art in your browser. Not an image generator or photo stylizer.
 
-The interface uses an accent-protected palette (fitted from the cleaned neural output by default, or optionally from the sampled input), a medoid/mean baseline, and tiled ONNX RGB inference in the browser. The preview targets our Stage 5 champion **Gated Residual CNN (`gated_residual_cnn`, 128 channels, 16 blocks, 64-pixel context, `near_pixelart_v4`, `structural_v2`)**, exported from a local 100-epoch run with synthetic PyTorch/ONNX CPU parity checks.
+The interface runs the owner-approved two-pass champion cascade **`stage7-plus-stage81-pass2`** inside a cancellable Web Worker (`64 → 16 px` tiled inference with full-canvas reflect padding between stages, `polish = 1.0`):
 
-`GatedResidualCNN` is natively WebGPU-compatible out of the box (maximum 4 inputs per `Concat`, 5 storage buffers per shader stage vs. WebGPU's 8-buffer limit); the exporter also keeps automatic 4-input `Concat` grouping for older `ContextResidualCNN` checkpoints. Use **Test backends** to inspect the active adapter and compare three raw RGB probes against WASM. **Auto (verify GPU)** selects WebGPU after parity passes and falls back to WASM otherwise.
+1. **Pass 1 (`model_pass1.onnx`, `stage7-attractor-gated128x16`)**: `PolishedGatedCNN` (128 channels, 16 blocks, 32 epochs, `pseudo_pixelart_v2`, `structural_v4`) reconstructs clean contours and flat regions across the full `W × H` float RGB canvas.
+2. **Pass 2 (`model_pass2.onnx`, `stage81-pass2-refiner64x8`)**: `PaletteRefinerCNN` (64 channels, 8 blocks, 40 epochs, `pass2_palette_v2`, `structural_v5`, rectified identity `snap_gate`) refines the Pass-1 canvas using a deterministic client-side 48-color candidate palette (24 fine 6-bit flat-fill anchors + 24 OKLab FPS outliers) extracted per `64 × 64` tile.
+3. **Palette projection**: accent-protected palette fitting (`rescueHighContrastAccents` for 1px highlights) and integer-scaled PNG export.
+
+Both ONNX graphs are verified WebGPU-safe (`Concat` arity `<= 4`, zero `Einsum`/`Softplus`/`Scatter`/`BitwiseOr` ops). Use **Test backends** to run `A/B/A` WebGPU vs. WASM parity probes across both Pass 1 and Pass 2 graphs. **Auto (verify GPU)** enables WebGPU only when both graphs pass parity and falls back to WASM CPU otherwise.
 
 Source: https://github.com/dok-the-blogger/pixelarter
 

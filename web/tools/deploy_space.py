@@ -8,6 +8,7 @@ from huggingface_hub import CommitOperationAdd, HfApi
 
 SPACE = "DOKtheblogger/Pixelarter"
 ROOT = Path(__file__).resolve().parents[1] / "space"
+SUPPORT_MODULES = ("pixelarter-worker.mjs", "palette-extractor.mjs")
 
 
 def main() -> None:
@@ -18,7 +19,7 @@ def main() -> None:
     scripts = re.findall(r'<script\b[^>]*\bsrc="\./([A-Za-z0-9_.-]+\.js)"', html)
     if len(scripts) != 1:
         raise ValueError("Expected exactly one local JavaScript bundle")
-    names = ["README.md", "index.html", scripts[0]]
+    names = ["README.md", "index.html", scripts[0], *SUPPORT_MODULES]
     for name in names:
         if not (ROOT / name).is_file():
             raise FileNotFoundError(ROOT / name)
@@ -38,7 +39,7 @@ def main() -> None:
         repo_type="space",
         operations=[CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(ROOT / name)) for name in names],
         parent_commit=info.sha,
-        commit_message="Deploy Pixelarter browser source",
+        commit_message="Deploy Pixelarter two-pass browser source",
     )
     print(result.commit_url)
 

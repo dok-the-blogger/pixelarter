@@ -112,7 +112,8 @@ def extract_candidate_palette(
     flat_anchors = torch.where(has_weight, weighted_rgb, fallback_rgb)
 
     anchors_lab = rgb_to_oklab(flat_anchors)  # (B, k_flat, 3)
-    min_dist = torch.cdist(pixels_lab, anchors_lab, p=2).amin(dim=2)  # (B, N)
+    min_dist = torch.cdist(pixels_lab, anchors_lab, p=2, compute_mode="donot_use_mm_for_euclid_dist").amin(dim=2)  # (B, N)
+    min_dist = torch.where(min_dist < 1e-5, torch.zeros_like(min_dist), min_dist)
 
     fps_colors = torch.empty((b_size, k_fps, 3), device=device, dtype=torch.float32)
     batch_arange = torch.arange(b_size, device=device)
@@ -202,12 +203,18 @@ class PalettePointerHead(nn.Module):
         keys = self.key_mlp(key_in)  # (B, K, D)
         queries = self.query_proj(features)  # (B, D, H, W)
 
-        sim = torch.einsum("bdhw,bkd->bkhw", queries.float(), keys.float()) * self.scale
+        b_size, dim, h, w = queries.shape
+        k_size = keys.shape[1]
+        q_flat = queries.float().reshape(b_size, dim, h * w)
+        sim = torch.matmul(keys.float(), q_flat).reshape(b_size, k_size, h, w) * self.scale
 
         diff = x_lab.unsqueeze(1) - palette_lab.unsqueeze(-1).unsqueeze(-1)
         dist = torch.sqrt((diff * diff).sum(dim=2) + 1e-8)
 
-        beta = F.softplus(self.log_beta.float())
+        if self.training:
+            beta = F.softplus(self.log_beta.float())
+        else:
+            beta = float(F.softplus(self.log_beta.detach().float()).item())
         if self._legacy_v1_mode:
             tau = 0.05 + 0.95 * torch.sigmoid(self.temp_proj(features).float())
             cap = 0.25
@@ -218,7 +225,9 @@ class PalettePointerHead(nn.Module):
         logits = (sim - beta * dist) / tau
         probs = torch.softmax(logits, dim=1)  # (B, K, H, W)
 
-        snapped = torch.einsum("bkhw,bkc->bchw", probs, palette_rgb.float())
+        probs_flat = probs.reshape(b_size, k_size, h * w)
+        pal_t = palette_rgb.float().transpose(1, 2)
+        snapped = torch.matmul(pal_t, probs_flat).reshape(b_size, 3, h, w)
         delta = cap * torch.tanh(self.res_proj(features).float())
         pal_target = snapped + delta
         if self._legacy_v1_mode:
