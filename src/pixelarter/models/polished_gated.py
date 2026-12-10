@@ -1,4 +1,4 @@
-"""Stage 6 PolishedGatedCNN: frozen Stage 5 base + controllable s in [0, 1] craft polish branch."""
+"""Stage 6/7 PolishedGatedCNN: frozen Stage 5 base + controllable s in [0, 1] craft polish branch."""
 
 from __future__ import annotations
 
@@ -8,8 +8,37 @@ import torch.nn.functional as F
 
 
 def is_polish_param_name(name: str) -> bool:
-    """Return True if a state_dict key belongs to the trainable Stage 6 polish pathway."""
+    """Return True if a state_dict key belongs to the trainable Stage 6/7 polish pathway."""
     return "polish_" in name
+
+
+def _validate_param_group(
+    provided_keys: set[str],
+    expected_keys: set[str],
+    src_state: dict[str, torch.Tensor],
+    dst_state: dict[str, torch.Tensor],
+    *,
+    kind: str,
+    header: str,
+) -> None:
+    missing = sorted(expected_keys - provided_keys)
+    unexpected = sorted(provided_keys - expected_keys)
+    if missing or unexpected:
+        details: list[str] = []
+        if missing:
+            details.append(f"missing {kind} keys ({len(missing)}): {missing[:5]}")
+        if unexpected:
+            details.append(f"unexpected {kind} keys ({len(unexpected)}): {unexpected[:5]}")
+        raise ValueError(f"{header}: " + "; ".join(details))
+
+    for key in expected_keys:
+        src = src_state[key]
+        dst = dst_state[key]
+        if tuple(src.shape) != tuple(dst.shape):
+            raise ValueError(
+                f"Shape mismatch on {kind} parameter {key!r}: "
+                f"checkpoint {tuple(src.shape)} != model {tuple(dst.shape)}"
+            )
 
 
 class PolishedGatedResidualBlock(nn.Module):
@@ -46,7 +75,7 @@ class PolishedGatedResidualBlock(nn.Module):
         nn.init.zeros_(self.gate_expand.weight)
         nn.init.zeros_(self.gate_expand.bias)
 
-        # Stage 6 parallel craft-polishing adapter (zero-initialized output projection)
+        # Stage 6/7 parallel craft-polishing adapter (zero-initialized output projection)
         self.polish_conv1 = nn.Conv2d(channels, p_ch, kernel_size=3, padding=1)
         self.polish_ctx = nn.Conv2d(channels, p_ch, kernel_size=1)
         self.polish_conv2 = nn.Conv2d(p_ch, channels, kernel_size=3, padding=1)
@@ -69,14 +98,14 @@ class PolishedGatedResidualBlock(nn.Module):
 
 
 class PolishedGatedCNN(nn.Module):
-    """Stage 6 controllable pseudo-pixel-art polisher built over frozen Stage 5 weights.
+    """Controllable pseudo-pixel-art polisher built over frozen Stage 5 weights.
 
     At `polish_strength = 0.0`, all `polish_*` terms vanish and the model reproduces Stage 5
     (`GatedResidualCNN`) bit-for-bit. At `polish_strength = 1.0`, the parallel `polish_stem`,
     16 context-coupled `PolishedGatedResidualBlock` adapters, `polish_body_conv`, and
-    `polish_head` actively repair sharp discrete pseudo-pixel-art flaws (L-doubles, jaggies,
-    1-2px cluster encroachments, muddy AA/banding, broken dithering) while preserving 0 Concat
-    nodes for native WebGPU execution.
+    `polish_head` actively repair sharp discrete pseudo-pixel-art flaws (anisotropic contour
+    attractors, near-tone flat dust, L-doubles, jaggies, cluster encroachments, muddy banding,
+    broken dithering) while preserving 0 Concat nodes for native WebGPU execution.
     """
 
     supports_polish_strength: bool = True
@@ -124,7 +153,7 @@ class PolishedGatedCNN(nn.Module):
             nn.init.zeros_(self.head.weight)
             nn.init.zeros_(self.head.bias)
 
-        # Stage 6 parallel polish stem, body projection, and residual RGB head (zero-init outputs)
+        # Stage 6/7 parallel polish stem, body projection, and residual RGB head (zero-init outputs)
         polish_stem_out = nn.Conv2d(polish_channels, base_channels, kernel_size=1)
         nn.init.zeros_(polish_stem_out.weight)
         nn.init.zeros_(polish_stem_out.bias)
@@ -153,33 +182,36 @@ class PolishedGatedCNN(nn.Module):
         *,
         freeze: bool = True,
     ) -> None:
-        """Load verified Stage 5 GatedResidualCNN weights into the base trunk and freeze them."""
+        """Load Stage 5 GatedResidualCNN or Stage 6 PolishedGatedCNN weights and freeze base."""
         own_state = self.state_dict()
-        expected_base_keys = {k for k in own_state if not is_polish_param_name(k)}
-        provided_base_keys = {k for k in base_state if not is_polish_param_name(k)}
+        expected_base = {k for k in own_state if not is_polish_param_name(k)}
+        expected_polish = {k for k in own_state if is_polish_param_name(k)}
+        provided_base = {k for k in base_state if not is_polish_param_name(k)}
+        provided_polish = {k for k in base_state if is_polish_param_name(k)}
 
-        missing = sorted(expected_base_keys - provided_base_keys)
-        unexpected = sorted(provided_base_keys - expected_base_keys)
-        if missing or unexpected:
-            details: list[str] = []
-            if missing:
-                details.append(f"missing base keys ({len(missing)}): {missing[:5]}")
-            if unexpected:
-                details.append(f"unexpected base keys ({len(unexpected)}): {unexpected[:5]}")
-            raise ValueError(
-                "Incompatible Stage 5 base checkpoint for PolishedGatedCNN: " + "; ".join(details)
+        _validate_param_group(
+            provided_base,
+            expected_base,
+            base_state,
+            own_state,
+            kind="base",
+            header="Incompatible Stage 5 base checkpoint for PolishedGatedCNN",
+        )
+        carry_polish = bool(provided_polish)
+        if carry_polish:
+            _validate_param_group(
+                provided_polish,
+                expected_polish,
+                base_state,
+                own_state,
+                kind="polish",
+                header="Incompatible PolishedGatedCNN checkpoint for warm-start",
             )
 
-        for key in expected_base_keys:
-            src = base_state[key]
-            dst = own_state[key]
-            if tuple(src.shape) != tuple(dst.shape):
-                raise ValueError(
-                    f"Shape mismatch on base parameter {key!r}: "
-                    f"checkpoint {tuple(src.shape)} != model {tuple(dst.shape)}"
-                )
-
-        merged = {k: base_state[k] if k in expected_base_keys else v for k, v in own_state.items()}
+        merged = {
+            k: base_state[k] if (k in expected_base or carry_polish) else v
+            for k, v in own_state.items()
+        }
         self.load_state_dict(merged, strict=True)
         if freeze:
             self.freeze_base()

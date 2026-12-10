@@ -83,7 +83,9 @@ class TrainingConfig:
     device: str = "cuda"
     save_dir: str = "runs/baseline"
     log_every_n_steps: int = 50
-    loss: Literal["mse", "l1", "structural_v1", "structural_v2", "structural_v3"] = "mse"
+    loss: Literal["mse", "l1", "structural_v1", "structural_v2", "structural_v3", "structural_v4"] = (
+        "mse"
+    )
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
     min_lr: float = 1e-5
@@ -103,7 +105,14 @@ class TrainingConfig:
             )
         if self.lr_schedule == "cosine":
             _validate_cosine_schedule(self)
-        if self.loss not in ("mse", "l1", "structural_v1", "structural_v2", "structural_v3"):
+        if self.loss not in (
+            "mse",
+            "l1",
+            "structural_v1",
+            "structural_v2",
+            "structural_v3",
+            "structural_v4",
+        ):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
             raise ValueError(
@@ -147,6 +156,7 @@ class DegradationConfig:
         "near_pixelart_v3",
         "near_pixelart_v4",
         "pseudo_pixelart_v1",
+        "pseudo_pixelart_v2",
     ] = "baseline"
 
     def __post_init__(self):
@@ -161,6 +171,7 @@ class DegradationConfig:
             "near_pixelart_v3",
             "near_pixelart_v4",
             "pseudo_pixelart_v1",
+            "pseudo_pixelart_v2",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 

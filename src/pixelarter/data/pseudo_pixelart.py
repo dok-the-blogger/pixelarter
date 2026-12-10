@@ -1,7 +1,8 @@
-"""Discrete craft defect synthesis (`pseudo_pixelart_v1`) for pseudo-to-idiomatic pixel art."""
+"""Discrete craft defect synthesis (`pseudo_pixelart_v1` and `pseudo_pixelart_v2`)."""
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Callable
 
@@ -293,6 +294,225 @@ def apply_broken_dither_and_chatter(arr: np.ndarray) -> np.ndarray:
     return out
 
 
+def _pick_neartone_or_subtle_rgb(
+    base_rgb: np.ndarray,
+    unique_colors: np.ndarray,
+    *,
+    max_l1: int = 38,
+) -> np.ndarray:
+    """Pick an existing ultra-close palette slot (1 <= L1 <= max_l1) or subtle +-2..7 RGB step."""
+    base_i = base_rgb.astype(np.int16)
+    if len(unique_colors) >= 2:
+        dists = np.abs(unique_colors - base_i).sum(axis=1)
+        near_mask = (dists >= 1) & (dists <= max_l1)
+        if np.any(near_mask):
+            candidates = unique_colors[near_mask]
+            chosen = candidates[random.randrange(len(candidates))]
+            return chosen.astype(np.uint8)
+    delta = np.array(
+        [random.choice((-1, 1)) * random.randint(2, 6) for _ in range(3)], dtype=np.int16
+    )
+    jittered = np.clip(base_i + delta, 0, 255).astype(np.uint8)
+    if np.array_equal(jittered, base_rgb):
+        jittered[0] = np.uint8(254 if base_rgb[0] == 255 else base_rgb[0] + 1)
+    return jittered
+
+
+def _slump_attractor_contour(
+    arr: np.ndarray,
+    out: np.ndarray,
+    orig_packed: np.ndarray,
+    orig_same8: np.ndarray,
+    locked_1px: np.ndarray,
+    ell_d2: np.ndarray,
+    proj_u: np.ndarray,
+    y0: int,
+    x0: int,
+    step_y: int,
+    step_x: int,
+) -> None:
+    h, w, _ = arr.shape
+    for ly_raw, lx_raw in np.argwhere((ell_d2 <= 1.0) & (proj_u >= -0.35)):
+        cy, cx = y0 + int(ly_raw), x0 + int(lx_raw)
+        if locked_1px[cy, cx] or orig_same8[cy, cx] < 1:
+            continue
+        d2_val = float(ell_d2[ly_raw, lx_raw])
+        mul = 2 if (d2_val < 0.28 and random.random() < 0.45) else 1
+        sy = min(h - 1, max(0, cy + step_y * mul))
+        sx = min(w - 1, max(0, cx + step_x * mul))
+        if locked_1px[sy, sx] or orig_same8[sy, sx] < 2 or orig_packed[sy, sx] == orig_packed[cy, cx]:
+            continue
+        if random.random() < 0.86 * (1.0 - 0.62 * d2_val):
+            out[cy, cx] = arr[sy, sx]
+
+
+def _scatter_leeward_wake(
+    arr: np.ndarray,
+    out: np.ndarray,
+    orig_same8: np.ndarray,
+    locked_1px: np.ndarray,
+    unique_colors: np.ndarray,
+    wake_pts: np.ndarray,
+    y0: int,
+    x0: int,
+    step_y: int,
+    step_x: int,
+) -> None:
+    if len(wake_pts) == 0:
+        return
+    h, w, _ = arr.shape
+    wake_budget = min(len(wake_pts), random.randint(3, 11))
+    for ly_raw, lx_raw in wake_pts[random.sample(range(len(wake_pts)), k=wake_budget)]:
+        cy, cx = y0 + int(ly_raw), x0 + int(lx_raw)
+        if random.random() < 0.78:
+            out[cy, cx] = _pick_neartone_or_subtle_rgb(out[cy, cx], unique_colors, max_l1=40)
+            continue
+        mul = random.randint(1, 2)
+        sy = min(h - 1, max(0, cy + step_y * mul))
+        sx = min(w - 1, max(0, cx + step_x * mul))
+        if not locked_1px[sy, sx] and orig_same8[sy, sx] >= 2:
+            out[cy, cx] = arr[sy, sx]
+
+
+def _apply_one_contour_attractor(
+    arr: np.ndarray,
+    out: np.ndarray,
+    orig_packed: np.ndarray,
+    orig_same8: np.ndarray,
+    locked_1px: np.ndarray,
+    unique_colors: np.ndarray,
+    ay: int,
+    ax: int,
+) -> None:
+    h, w, _ = arr.shape
+    theta = random.uniform(0.0, 2.0 * math.pi)
+    uy, ux = math.sin(theta), math.cos(theta)
+    r_along = random.uniform(4.5, 10.0)
+    r_lee = random.uniform(2.4, 5.2)
+
+    pad_r = int(math.ceil(max(r_along, r_lee + 2.0))) + 1
+    y0, y1 = max(1, ay - pad_r), min(h - 1, ay + pad_r + 1)
+    x0, x1 = max(1, ax - pad_r), min(w - 1, ax + pad_r + 1)
+    if y0 >= y1 or x0 >= x1:
+        return
+
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    dy_f, dx_f = (yy - ay).astype(np.float32), (xx - ax).astype(np.float32)
+    proj_u = dy_f * uy + dx_f * ux
+    proj_t = -dy_f * ux + dx_f * uy
+    r_side = np.where(proj_u >= 0.0, r_lee, 1.15)
+    ell_d2 = (proj_t / r_along) ** 2 + (proj_u / r_side) ** 2
+
+    step_y, step_x = int(round(-uy)), int(round(-ux))
+    if step_y == 0 and step_x == 0:
+        step_x = -1 if ux >= 0 else 1
+
+    _slump_attractor_contour(
+        arr, out, orig_packed, orig_same8, locked_1px, ell_d2, proj_u, y0, x0, step_y, step_x
+    )
+    wake_mask = (
+        (proj_u >= 0.35)
+        & (proj_u <= r_lee + 1.8)
+        & (np.abs(proj_t) <= r_along * 0.95)
+        & (~locked_1px[y0:y1, x0:x1])
+        & (orig_same8[y0:y1, x0:x1] >= 2)
+    )
+    _scatter_leeward_wake(
+        arr,
+        out,
+        orig_same8,
+        locked_1px,
+        unique_colors,
+        np.argwhere(wake_mask),
+        y0,
+        x0,
+        step_y,
+        step_x,
+    )
+
+
+def apply_anisotropic_contour_attractor(arr: np.ndarray) -> np.ndarray:
+    """Warp a 5..11px contour arc asymmetrically toward an attractor with leeward wake chatter."""
+    h, w, _ = arr.shape
+    if h < 6 or w < 6:
+        return arr.copy()
+    out = arr.copy()
+    orig_packed = _pack_rgb(arr)
+    orig_same8 = _same_8_neighbor_counts(orig_packed)
+    locked_1px = orig_same8 == 0
+
+    diff4 = np.zeros((h, w), dtype=bool)
+    for dy, dx in _NEIGHBOR4:
+        shifted = np.roll(orig_packed, shift=(-dy, -dx), axis=(0, 1))
+        diff4 |= shifted != orig_packed
+    diff4[:2, :] = diff4[-2:, :] = diff4[:, :2] = diff4[:, -2:] = False
+    seeds = np.argwhere(diff4 & (orig_same8 >= 2) & (~locked_1px))
+    if len(seeds) == 0:
+        return out
+
+    unique_colors = np.unique(arr.reshape(-1, 3), axis=0).astype(np.int16)
+    count = min(len(seeds), min(3, _scaled_seed_budget(h, w, 0.55, 1.25)))
+    for ay_raw, ax_raw in seeds[random.sample(range(len(seeds)), k=count)]:
+        _apply_one_contour_attractor(
+            arr,
+            out,
+            orig_packed,
+            orig_same8,
+            locked_1px,
+            unique_colors,
+            int(ay_raw),
+            int(ax_raw),
+        )
+    out[locked_1px] = arr[locked_1px]
+    return out
+
+
+def apply_flat_fill_neartone_dust(arr: np.ndarray) -> np.ndarray:
+    """Inject asymmetric near-tone palette-slot speckles (Delta RGB <= 36) inside flat fills."""
+    h, w, _ = arr.shape
+    if h < 4 or w < 4:
+        return arr.copy()
+    out = arr.copy()
+    orig_packed = _pack_rgb(arr)
+    orig_same8 = _same_8_neighbor_counts(orig_packed)
+    locked_1px = orig_same8 == 0
+
+    flat_coords = np.argwhere((orig_same8 >= 5) & (~locked_1px))
+    if len(flat_coords) == 0:
+        return out
+
+    unique_colors = np.unique(arr.reshape(-1, 3), axis=0).astype(np.int16)
+    attractor_count = min(len(flat_coords), min(2, _scaled_seed_budget(h, w, 0.5, 1.15)))
+    for ay_raw, ax_raw in flat_coords[random.sample(range(len(flat_coords)), k=attractor_count)]:
+        ay, ax = int(ay_raw), int(ax_raw)
+        theta = random.uniform(0.0, 2.0 * math.pi)
+        uy, ux = math.sin(theta), math.cos(theta)
+        dust_color = _pick_neartone_or_subtle_rgb(arr[ay, ax], unique_colors, max_l1=36)
+        base_pack = int(orig_packed[ay, ax])
+
+        for _ in range(random.randint(4, 12)):
+            along = random.gauss(1.8, 2.4)
+            across = random.gauss(0.0, 1.6)
+            cy = int(round(ay + along * uy - across * ux))
+            cx = int(round(ax + along * ux + across * uy))
+            if (
+                0 <= cy < h
+                and 0 <= cx < w
+                and not locked_1px[cy, cx]
+                and orig_same8[cy, cx] >= 5
+                and int(orig_packed[cy, cx]) == base_pack
+            ):
+                out[cy, cx] = dust_color
+
+    sparse_k = min(len(flat_coords), random.randint(1, 4))
+    for sy_raw, sx_raw in flat_coords[random.sample(range(len(flat_coords)), k=sparse_k)]:
+        sy, sx = int(sy_raw), int(sx_raw)
+        out[sy, sx] = _pick_neartone_or_subtle_rgb(arr[sy, sx], unique_colors, max_l1=32)
+
+    out[locked_1px] = arr[locked_1px]
+    return out
+
+
 _OPERATORS: tuple[tuple[float, Callable[[np.ndarray], np.ndarray]], ...] = (
     (0.31, apply_cluster_encroach),
     (0.28, apply_l_doubles_and_jaggies),
@@ -300,13 +520,21 @@ _OPERATORS: tuple[tuple[float, Callable[[np.ndarray], np.ndarray]], ...] = (
     (0.18, apply_broken_dither_and_chatter),
 )
 
+_OPERATORS_V2: tuple[tuple[float, Callable[[np.ndarray], np.ndarray]], ...] = (
+    (0.28, apply_anisotropic_contour_attractor),
+    (0.22, apply_flat_fill_neartone_dust),
+    (0.16, apply_cluster_encroach),
+    (0.14, apply_l_doubles_and_jaggies),
+    (0.11, apply_muddy_banding),
+    (0.09, apply_broken_dither_and_chatter),
+)
 
-def _pick_operator(exclude_idx: int | None = None) -> tuple[int, Callable[[np.ndarray], np.ndarray]]:
-    choices = [
-        (idx, weight, fn)
-        for idx, (weight, fn) in enumerate(_OPERATORS)
-        if idx != exclude_idx
-    ]
+
+def _pick_from_table(
+    table: tuple[tuple[float, Callable[[np.ndarray], np.ndarray]], ...],
+    exclude_idx: int | None = None,
+) -> tuple[int, Callable[[np.ndarray], np.ndarray]]:
+    choices = [(idx, weight, fn) for idx, (weight, fn) in enumerate(table) if idx != exclude_idx]
     total = sum(w for _, w, _ in choices)
     draw = random.random() * total
     acc = 0.0
@@ -318,12 +546,29 @@ def _pick_operator(exclude_idx: int | None = None) -> tuple[int, Callable[[np.nd
     return idx, fn
 
 
+def _pick_operator(exclude_idx: int | None = None) -> tuple[int, Callable[[np.ndarray], np.ndarray]]:
+    return _pick_from_table(_OPERATORS, exclude_idx=exclude_idx)
+
+
 def apply_pseudo_pixelart_defects(img: Image.Image) -> Image.Image:
-    """Synthesize discrete sharp pseudo-pixel-art craft flaws on a clean RGB work or subwindow."""
+    """Synthesize discrete sharp Stage 6 pseudo-pixel-art craft flaws on a clean RGB work."""
     arr = np.asarray(img.convert("RGB"))
     idx1, fn1 = _pick_operator()
     corrupted = fn1(arr)
     if random.random() < 0.42:
         _, fn2 = _pick_operator(exclude_idx=idx1)
         corrupted = fn2(corrupted)
+    return Image.fromarray(corrupted, mode="RGB")
+
+
+def apply_pseudo_pixelart_v2_defects(img: Image.Image) -> Image.Image:
+    """Synthesize Stage 7 anisotropic contour attractors, near-tone dust, and craft flaws."""
+    arr = np.asarray(img.convert("RGB"))
+    locked_1px = _same_8_neighbor_counts(_pack_rgb(arr)) == 0
+    idx1, fn1 = _pick_from_table(_OPERATORS_V2)
+    corrupted = fn1(arr)
+    if random.random() < 0.48:
+        _, fn2 = _pick_from_table(_OPERATORS_V2, exclude_idx=idx1)
+        corrupted = fn2(corrupted)
+    corrupted[locked_1px] = arr[locked_1px]
     return Image.fromarray(corrupted, mode="RGB")
