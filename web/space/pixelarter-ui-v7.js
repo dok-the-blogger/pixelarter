@@ -221,6 +221,25 @@ function paletteFor(original,rgbSource,limit,protectAccents=true){
 
 function floatToByte(v){return Math.round(clamp(v,0,1)*255);}
 
+function validateModelConfig(c){
+ if(!c||typeof c!=="object")return false;
+ if(c.pipeline==="two_pass_cascade"&&Array.isArray(c.passes)&&c.passes.length===2){
+  return c.passes.every(p=>p&&typeof p.onnx_file==="string"&&Number.isInteger(p.input_size)&&Number.isInteger(p.target_size)&&p.target_size>=1&&p.input_size>=p.target_size&&p.input_size<=128&&p.model?.name);
+ }
+ return Number.isInteger(c.input_size)&&Number.isInteger(c.target_size)&&c.target_size>=1&&c.input_size>=c.target_size&&c.input_size<=128&&Boolean(c.model?.name);
+}
+
+function formatModelSummary(c){
+ if(c.pipeline==="two_pass_cascade"&&Array.isArray(c.passes)&&c.passes.length===2){
+  const [p1,p2]=c.passes;
+  const ep1=p1.epochs_completed??"unknown";
+  const ep2=p2.epochs_completed??"unknown";
+  const title=c.display_name||c.cascade_id||"Two-pass cascade";
+  return `${title} · Pass 1: ${p1.model.name} (${ep1} ep) → Pass 2: ${p2.model.name} (${ep2} ep) · context ${p1.input_size} → ${p1.target_size}`;
+ }
+ return "Model: "+c.model.name+" · context "+c.input_size+" · output "+c.target_size+" · epochs completed "+(c.epochs_completed??(Number.isInteger(c.epoch)?c.epoch+1:"unknown"));
+}
+
 if(typeof document!=="undefined"){
 const $=id=>document.getElementById(id);
 const noInspector={reset(){},setSource(){},beginRun(){},markOutput(){}};
@@ -239,6 +258,7 @@ function syncExport(){
 }
 function resetExport(cell=null){processedCell=cell;outputReady.clear();syncExport();}
 $("export-size")?.addEventListener("change",syncExport);
+
 function compareVisible(before,after){
  if(before.width!==after.width||before.height!==after.height||before.data.length!==after.data.length)throw Error("Cannot compare different dimensions");
  let visible=0,changed=0,absSum=0,maxDelta=0;
@@ -259,24 +279,6 @@ function compareVisible(before,after){
  return {visible,changed,mae:visible?absSum/(visible*3):0,maxDelta,mask};
 }
 
-function recordFloatDelta(stats,input,pos,values){
- let max=0;
- for(let c=0;c<3;c++){
-  const v=values[c];
-  if(!Number.isFinite(v))throw Error("Neural output contains non-finite values");
-  if(input[pos+3]){
-   const d=Math.abs(v*255-input[pos+c]);
-   stats.absSum+=d;max=Math.max(max,d);
-  }
- }
- if(input[pos+3]){
-  stats.visible++;stats.maxDelta=Math.max(stats.maxDelta,max);
-  if(max>1e-3)stats.changed++;
-  if(max>=1)stats.changedByOne++;
- }
-}
-
-function newInferenceStats(){return {visible:0,changed:0,changedByOne:0,absSum:0,maxDelta:0,tiles:0,milliseconds:0,activeTiles:0};}
 function resetComparison(){
  const p=$("diff-panel");if(p){p.hidden=true;p.open=false;}
 }
@@ -295,9 +297,56 @@ function showComparison(baseline,neural,stats){
  c.getContext("2d").putImageData(new ImageData(d.mask,c.width,c.height),0,0);
  panel.hidden=false;
 }
+
 const status=s=>$("status").textContent=s;
-let source=null, config=null, session=null, ort=null, provider=null, busy=false;
 const yieldUI=()=>new Promise(r=>setTimeout(r,0));
+let source=null, config=null, provider=null, busy=false;
+let worker=null, workerReady=null, nextReqId=1;
+const pendingReqs=new Map();
+
+function ensureWorker(){
+ if(!worker){
+  worker=new Worker("./pixelarter-worker.mjs",{type:"module"});
+  worker.onmessage=(event)=>{
+   const msg=event.data;
+   if(msg.type==="status"){status(msg.text);return;}
+   if(msg.type==="backend_log"){
+    const report=$("backend-report"),out=$("backend-results");
+    if(report&&out){report.hidden=false;report.open=true;out.textContent=msg.lines.join("\n");}
+    return;
+   }
+   const entry=pendingReqs.get(msg.id);
+   if(!entry)return;
+   pendingReqs.delete(msg.id);
+   if(msg.type==="error"){
+    const err=new Error(msg.message||"Worker error");
+    err.cancelled=Boolean(msg.cancelled);
+    entry.reject(err);
+   }else{
+    entry.resolve(msg);
+   }
+  };
+  worker.onerror=(err)=>{
+   console.error("Worker error",err);
+   for(const [,entry] of pendingReqs)entry.reject(new Error(err.message||"Worker crashed"));
+   pendingReqs.clear();
+   worker=null;workerReady=null;
+  };
+ }
+ if(!workerReady){
+  workerReady=callWorker({type:"init",config});
+ }
+ return workerReady;
+}
+
+function callWorker(payload,transfer=[]){
+ const id=nextReqId++;
+ return new Promise((resolve,reject)=>{
+  pendingReqs.set(id,{resolve,reject});
+  worker.postMessage({...payload,id},transfer);
+ });
+}
+
 function draw(id,im){const c=$(id);c.width=im.width;c.height=im.height;c.getContext("2d").putImageData(im,0,0);inspector.markOutput(id);outputReady.add(id);syncExport();}
 function sample(im,n,method){
  const w=Math.ceil(im.width/n),h=Math.ceil(im.height/n),data=new Uint8ClampedArray(w*h*4),means=new Uint8ClampedArray(w*h*4);
@@ -321,158 +370,26 @@ function sample(im,n,method){
  return {sampled:new ImageData(data,w,h),means:new ImageData(means,w,h)};
 }
 function project(rgb,mask,pal){let data=new Uint8ClampedArray(mask.data.length);for(let i=0;i<data.length;i+=4){if(!mask.data[i+3])continue;if(!pal.length)throw Error("No visible palette");let j=nearest([rgb.data[i],rgb.data[i+1],rgb.data[i+2]],pal);data.set([...pal[j],255],i);}return new ImageData(data,mask.width,mask.height);}
-function reflect(i,n){if(n===1)return 0;let p=2*(n-1);i=((i%p)+p)%p;return i<n?i:p-i;}
-function makeBackendProbe(n,kind){
- const x=new Float32Array(3*n*n);
- for(let c=0;c<3;c++)for(let y=0;y<n;y++)for(let i=0;i<n;i++){
-  const checker=((Math.floor(i/4)+Math.floor(y/4))%2);
-  const base=kind===0?(checker?.78:.18):((i+2*y+c*13)%31<15?.22:.68);
-  const noise=(((i*17+y*37+c*11+kind*23)%19)-9)/255;
-  x[c*n*n+y*n+i]=Math.max(0,Math.min(1,base+(c-1)*.07+noise));
- }
- return x;
-}
 
-function compareFloats(a,b){
- if(a.length!==b.length)throw Error("Tensor lengths differ");
- let sum=0,max=0,changed=0;
- for(let i=0;i<a.length;i++){if(!Number.isFinite(a[i])||!Number.isFinite(b[i]))throw Error("Non-finite inference result");const d=Math.abs(a[i]-b[i])*255;sum+=d;max=Math.max(max,d);if(d>=1)changed++;}
- return {mae:sum/a.length,max,changed};
-}
-
-function centerInput(x,n,t){
- const out=new Float32Array(3*t*t),before=Math.floor((n-t)/2);
- for(let c=0;c<3;c++)for(let y=0;y<t;y++)for(let i=0;i<t;i++)out[c*t*t+y*t+i]=x[c*n*n+(before+y)*n+before+i];
- return out;
-}
-let modelBytes=null;
-let runtimePromise=null;
-const backendSessions=new Map();
-let verifiedBackend=null;
-async function loadRuntime(){
- if(!runtimePromise)runtimePromise=(async()=>{
-  ort=await import("https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.min.mjs");
-  ort.env.wasm.wasmPaths="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
-  ort.env.wasm.numThreads=1;
-  const response=await fetch("./model.onnx",{cache:"no-cache"});if(!response.ok)throw Error("Exported model not available ("+response.status+")");
-  modelBytes=await response.arrayBuffer();
-  if(config.onnx_sha256&&globalThis.crypto?.subtle){
-   const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",modelBytes))).map(v=>v.toString(16).padStart(2,"0")).join("");
-   if(hash!==config.onnx_sha256)throw Error("Downloaded ONNX checksum does not match config");
-  }
- })().catch(e=>{runtimePromise=null;throw e;});
- await runtimePromise;
-}
-async function createBackendSession(kind){
- const candidate=await ort.InferenceSession.create(modelBytes.slice(0),{executionProviders:[kind]});
- if(kind==="webgpu"&&!ort.env.webgpu.device){
-  await candidate.release();
-  throw Error("ONNX Runtime did not initialize a WebGPU device");
- }
- return candidate;
-}
-function gpuAdapterName(){
- const info=ort.env.webgpu.adapter?.info;
- return info?.description||[info?.vendor,info?.architecture].filter(Boolean).join(" ")||"browser adapter";
-}
-async function getBackend(kind){
- await loadRuntime();
- if(!backendSessions.has(kind)){
-  const promise=createBackendSession(kind);
-  backendSessions.set(kind,promise);
-  try{await promise;}catch(e){backendSessions.delete(kind);throw e;}
- }
- return await backendSessions.get(kind);
-}
-async function runProbe(s,input){
- const n=config.input_size,t=config.target_size;
- const tensor=new ort.Tensor("float32",input.slice(),[1,3,n,n]);let result;
- try{
-  result=await s.run({[s.inputNames[0]]:tensor});
-  const output=result[s.outputNames[0]];
-  if(output.dims.join(",")!==[1,3,t,t].join(","))throw Error("Unexpected probe output shape");
-  return Float32Array.from(await output.getData());
- }finally{tensor.dispose();if(result)for(const v of Object.values(result))v.dispose();}
-}
-function formatDelta(d){return "MAE "+d.mae.toFixed(4)+" /255; max "+d.max.toFixed(4)+" /255";}
-async function verifyBackends(force=false){
- if(verifiedBackend&&!force)return verifiedBackend;
- const report=$("backend-report"),out=$("backend-results");
- report.hidden=false;report.open=true;
- let lines=[];function log(line){lines.push(line);out.textContent=lines.join("\n");}
- const n=config.input_size,t=config.target_size;
- const probes=[makeBackendProbe(n,0),makeBackendProbe(n,1)];
- // A/B/A checks both input sensitivity and repeated calls on one session.
- const sequence=[0,1,0];
- const cpu=await getBackend("wasm");
- let reference=[];
- for(const i of sequence){
-  status("Checking WASM CPU · "+(reference.length+1)+" / 3");
-  const result=await runProbe(cpu,probes[i]);reference.push(result);
-  log("WASM CPU "+(reference.length)+" (input "+(i?"B":"A")+") vs input: "+formatDelta(compareFloats(result,centerInput(probes[i],n,t))));
-  await yieldUI();
- }
- const cpuRepeat=compareFloats(reference[0],reference[2]);log("WASM A/A repeat: "+formatDelta(cpuRepeat));
- if(cpuRepeat.max>0.1)throw Error("WASM CPU output not repeatable");
- if(!navigator.gpu){log("WebGPU unavailable. Selected WASM CPU.");verifiedBackend="wasm";return verifiedBackend;}
- try{
-  const gpu=await getBackend("webgpu");let outputs=[],pass=true;
-  log("WebGPU adapter: "+gpuAdapterName()+" · storage buffers per shader stage: "+ort.env.webgpu.device.limits.maxStorageBuffersPerShaderStage);
-  for(let k=0;k<sequence.length;k++){
-   const i=sequence[k];status("Checking WebGPU · "+(k+1)+" / 3");
-   const result=await runProbe(gpu,probes[i]);outputs.push(result);
-   const delta=compareFloats(result,reference[k]);
-   log("WebGPU "+(k+1)+" (input "+(i?"B":"A")+") vs input: "+formatDelta(compareFloats(result,centerInput(probes[i],n,t))));
-   log("  WebGPU vs WASM: "+formatDelta(delta));
-   if(delta.max>0.5||delta.mae>0.05)pass=false;
-   await yieldUI();
-  }
-  const repeat=compareFloats(outputs[0],outputs[2]);log("WebGPU A/A repeat: "+formatDelta(repeat));
-  if(repeat.max>0.1)pass=false;
-  verifiedBackend=pass?"webgpu":"wasm";
-  log(pass?"PASS · WebGPU agrees with WASM on all three probes.":"MISMATCH · WebGPU rejected, using WASM CPU instead.");
- }catch(e){log("WebGPU test failed: "+(e.message||String(e)));verifiedBackend="wasm";log("Selected WASM CPU.");}
- return verifiedBackend;
-}
-async function loadSession(){
- const choice=$("backend").value;
- const selected=choice==="wasm"?"wasm":await verifyBackends();
- if(choice==="webgpu"&&selected!=="webgpu"){
-  throw Error("WebGPU verification failed. See Backend verification, or choose Auto to restore on CPU.");
- }
- session=await getBackend(selected);provider=selected==="webgpu"?"WebGPU · "+gpuAdapterName():"WASM CPU";
- return session;
-}
 const toolbarIds=["run","image","cell","colors","method","palette-source","backend","backend-test"];
 $("backend-test").onclick=async()=>{
  if(busy||!config)return;busy=true;const before=toolbarIds.map(id=>$(id).disabled);
  for(const id of toolbarIds)$(id).disabled=true;
- try{const selected=await verifyBackends(true);status("Backend test complete · Auto will use "+(selected==="webgpu"?"WebGPU":"WASM CPU"));}
- catch(e){console.error(e);status("Backend test failed: "+e.message);}
+ try{
+  await ensureWorker();
+  const res=await callWorker({type:"verify_backends",force:true,baseUrl:window.location.href});
+  status("Backend test complete · Auto will use "+(res.selected==="webgpu"?"WebGPU":"WASM CPU"));
+ }catch(e){console.error(e);status("Backend test failed: "+e.message);}
  finally{busy=false;toolbarIds.forEach((id,i)=>$(id).disabled=before[i]);}
 };
-function tileHasVisiblePixels(im,x,y,t){
- const w=im.width,h=im.height;
- for(let j=0;j<Math.min(t,h-y);j++)for(let i=0;i<Math.min(t,w-x);i++){
-  if(im.data[((y+j)*w+x+i)*4+3])return true;
+
+$("cancel")?.addEventListener("click",()=>{
+ if(worker&&busy){
+  worker.postMessage({type:"cancel"});
+  status("Cancelling restoration…");
  }
- return false;
-}
-async function infer(im,stats){
- let s=await loadSession(),n=config.input_size,t=config.target_size,w=im.width,h=im.height,before=Math.floor((n-t)/2),data=new Uint8ClampedArray(im.data.length),total=Math.ceil(w/t)*Math.ceil(h/t),done=0;
- for(let y=0;y<h;y+=t)for(let x=0;x<w;x+=t){
-  if(!tileHasVisiblePixels(im,x,y,t)){done++;continue;}
-  let patch=new Float32Array(3*n*n);
-  for(let j=0;j<n;j++)for(let i=0;i<n;i++){let pos=(reflect(y+j-before,h)*w+reflect(x+i-before,w))*4;for(let c=0;c<3;c++)patch[c*n*n+j*n+i]=im.data[pos+c]/255;}
-  const tensor=new ort.Tensor("float32",patch,[1,3,n,n]);let result=null;
-  try{const activeBefore=stats.changedByOne;const started=performance.now();result=await s.run({[s.inputNames[0]]:tensor});let output=result[s.outputNames[0]],v=await output.getData();if(output.dims.join(",")!==[1,3,t,t].join(","))throw Error("Unexpected model output shape");stats.tiles++;stats.milliseconds+=performance.now()-started;
-   for(let j=0;j<Math.min(t,h-y);j++)for(let i=0;i<Math.min(t,w-x);i++){let pos=((y+j)*w+x+i)*4;const values=[v[j*t+i],v[t*t+j*t+i],v[2*t*t+j*t+i]];recordFloatDelta(stats,im.data,pos,values);for(let c=0;c<3;c++)data[pos+c]=floatToByte(values[c]);data[pos+3]=im.data[pos+3];}
-   if(stats.changedByOne>activeBefore)stats.activeTiles++;
-  }finally{tensor.dispose();if(result)for(const out of Object.values(result))out.dispose();}
-  done++;status("Neural restoration · "+done+" / "+total+" tiles · "+provider);await yieldUI();
- }
- return new ImageData(data,w,h);
-}
+});
+
 function save(id,name){
  try{
   if(!outputReady.has(id)||processedCell===null)return;
@@ -488,33 +405,81 @@ function save(id,name){
 }
 $("savebase").onclick=()=>save("baseline","pixelarter-baseline");
 $("savenn").onclick=()=>save("restored","pixelarter-restored");
+
 $("image").onchange=async()=>{if(busy)return;source=null;inspector.reset();resetExport();resetComparison();$("run").disabled=true;$("savebase").disabled=true;$("savenn").disabled=true;let file=$("image").files[0];if(!file)return;status("Opening image…");let bmp;try{if(file.size>20*1024*1024)throw Error("File exceeds 20 MiB preview limit");try{bmp=await createImageBitmap(file,{colorSpaceConversion:"none",premultiplyAlpha:"none"});}catch{bmp=await createImageBitmap(file);}if(bmp.width*bmp.height>4000000)throw Error("Image exceeds 4 megapixels");let c=$("original");c.width=bmp.width;c.height=bmp.height;let ctx=c.getContext("2d",{willReadFrequently:true});ctx.drawImage(bmp,0,0);source=ctx.getImageData(0,0,c.width,c.height);inspector.setSource();$("sourceinfo").textContent=c.width+" × "+c.height+" px";for(let id of ["baseline","restored"]){$(id).width=1;$(id).height=1;}$("run").disabled=false;status("Choose the logical cell size and restore.");}catch(e){console.error("Image decode failed",e);status("Image load failed: "+(e.message||String(e)));}finally{bmp?.close();}};
-$("run").onclick=async()=>{if(!source||busy)return;busy=true;for(let id of [...toolbarIds,"savebase","savenn"])$(id).disabled=true;try{
- let n=Number($("cell").value),limit=Number($("colors").value);if(!Number.isInteger(n)||n<1||n>16||!Number.isInteger(limit)||limit<2||limit>256)throw Error("Invalid cell size or palette limit");
- let w=Math.ceil(source.width/n),h=Math.ceil(source.height/n);if(w*h>131072)throw Error("Preview limit: 131,072 logical pixels. Increase cell size.");
- inspector.beginRun(n);resetExport(n);resetComparison();$("baseline").width=1;$("baseline").height=1;$("restored").width=1;$("restored").height=1;
- status("Sampling grid…");await yieldUI();let {sampled,means}=sample(source,n,$("method").value),visible=false,transparent=false;for(let i=3;i<means.data.length;i+=4){if(means.data[i])visible=true;else transparent=true;}
- const palSlots=limit-Number(transparent);
- const useNeuralPalette=Boolean(config)&&($("palette-source")?.value!=="input");
- if(!config){
-  let pal=visible?paletteFor(source,means,palSlots,true):[];
-  const baselineResult=project(sampled,means,pal);draw("baseline",baselineResult);$("savebase").disabled=false;
-  status("Baseline ready · "+w+" × "+h+" · model not installed yet.");return;
+
+$("run").onclick=async()=>{
+ if(!source||busy)return;
+ busy=true;
+ for(let id of [...toolbarIds,"savebase","savenn"])$(id).disabled=true;
+ const cancelBtn=$("cancel");if(cancelBtn)cancelBtn.hidden=false;
+ try{
+  let n=Number($("cell").value),limit=Number($("colors").value);
+  if(!Number.isInteger(n)||n<1||n>16||!Number.isInteger(limit)||limit<2||limit>256)throw Error("Invalid cell size or palette limit");
+  let w=Math.ceil(source.width/n),h=Math.ceil(source.height/n);
+  if(w*h>131072)throw Error("Preview limit: 131,072 logical pixels. Increase cell size.");
+  inspector.beginRun(n);resetExport(n);resetComparison();$("baseline").width=1;$("baseline").height=1;$("restored").width=1;$("restored").height=1;
+  status("Sampling grid…");await yieldUI();
+  let {sampled,means}=sample(source,n,$("method").value),visible=false,transparent=false;
+  for(let i=3;i<means.data.length;i+=4){if(means.data[i])visible=true;else transparent=true;}
+  const palSlots=limit-Number(transparent);
+  const useNeuralPalette=Boolean(config)&&($("palette-source")?.value!=="input");
+  if(!config){
+   let pal=visible?paletteFor(source,means,palSlots,true):[];
+   const baselineResult=project(sampled,means,pal);draw("baseline",baselineResult);$("savebase").disabled=false;
+   status("Baseline ready · "+w+" × "+h+" · model not installed yet.");return;
+  }
+  let pal=null,baselineResult=null;
+  if(!useNeuralPalette){
+   status("Fitting input palette (1px accent protection)…");await yieldUI();
+   pal=visible?paletteFor(source,means,palSlots,true):[];
+   baselineResult=project(sampled,means,pal);draw("baseline",baselineResult);$("savebase").disabled=false;
+  }
+  status("Loading neural cascade…");await yieldUI();
+  let rgb=sampled,stats={visible:0,changed:0,changedByOne:0,absSum:0,maxDelta:0,tiles:0,milliseconds:0,activeTiles:0};
+  if(visible){
+   await ensureWorker();
+   const inputCopy=sampled.data.slice();
+   const res=await callWorker(
+    {type:"infer",width:sampled.width,height:sampled.height,rgbaBuffer:inputCopy.buffer,backendChoice:$("backend").value,baseUrl:window.location.href},
+    [inputCopy.buffer]
+   );
+   rgb=new ImageData(new Uint8ClampedArray(res.rgbaBuffer),res.width,res.height);
+   stats=res.stats;
+   provider=res.provider;
+  }
+  if(useNeuralPalette){
+   status("Fitting palette from neural output (1px accent protection)…");await yieldUI();
+   pal=visible?paletteFor(source,rgb,palSlots,true):[];
+   baselineResult=project(sampled,means,pal);draw("baseline",baselineResult);$("savebase").disabled=false;
+  }
+  const neuralResult=project(rgb,means,pal);draw("restored",neuralResult);$("savenn").disabled=false;
+  const modelTag=config.cascade_id||config.model.name;
+  $("engine").textContent=(provider||"No visible pixels")+" · "+modelTag;
+  status("Done · "+w+" × "+h+" logical pixels · "+(pal.length+Number(transparent))+" palette slots");
+  try{showComparison(baselineResult,neuralResult,stats);}catch(e){console.error("Comparison display failed",e);}
+ }catch(e){
+  if(e.cancelled){status("Restoration cancelled.");}
+  else{console.error(e);status("Error: "+e.message);}
+ }finally{
+  busy=false;
+  if(cancelBtn)cancelBtn.hidden=true;
+  for(let id of toolbarIds)$(id).disabled=false;
  }
- let pal=null,baselineResult=null;
- if(!useNeuralPalette){
-  status("Fitting input palette (1px accent protection)…");await yieldUI();
-  pal=visible?paletteFor(source,means,palSlots,true):[];
-  baselineResult=project(sampled,means,pal);draw("baseline",baselineResult);$("savebase").disabled=false;
- }
- status("Loading neural model…");await yieldUI();const stats=newInferenceStats();let rgb=visible?await infer(sampled,stats):sampled;
- if(useNeuralPalette){
-  status("Fitting palette from neural output (1px accent protection)…");await yieldUI();
-  pal=visible?paletteFor(source,rgb,palSlots,true):[];
-  baselineResult=project(sampled,means,pal);draw("baseline",baselineResult);$("savebase").disabled=false;
- }
- const neuralResult=project(rgb,means,pal);draw("restored",neuralResult);$("savenn").disabled=false;$("engine").textContent=(provider||"No visible pixels")+" · "+config.model.name;status("Done · "+w+" × "+h+" logical pixels · "+(pal.length+Number(transparent))+" palette slots");try{showComparison(baselineResult,neuralResult,stats);}catch(e){console.error("Comparison display failed",e);}
-}catch(e){console.error(e);status("Error: "+e.message);}finally{busy=false;for(let id of toolbarIds)$(id).disabled=false;}};
+};
+
 status("Select an image to begin.");
-(async()=>{try{let r=await fetch("./config.json",{cache:"no-cache"});if(!r.ok)throw Error("No model configuration");let c=await r.json();if(!Number.isInteger(c.input_size)||!Number.isInteger(c.target_size)||c.target_size<1||c.input_size<c.target_size||c.input_size>128||!c.model?.name)throw Error("Invalid model configuration");config=c;$("backend-test").disabled=false;$("modelstate").textContent="Model: "+c.model.name+" · context "+c.input_size+" · output "+c.target_size+" · epochs completed "+(c.epochs_completed??(Number.isInteger(c.epoch)?c.epoch+1:"unknown"));}catch(e){$("modelstate").textContent="Model not installed · classical baseline only."}})();
+(async()=>{
+ try{
+  let r=await fetch("./config.json",{cache:"no-cache"});
+  if(!r.ok)throw Error("No model configuration");
+  let c=await r.json();
+  if(!validateModelConfig(c))throw Error("Invalid model configuration");
+  config=c;
+  $("backend-test").disabled=false;
+  $("modelstate").textContent=formatModelSummary(c);
+ }catch(e){
+  $("modelstate").textContent="Model not installed · classical baseline only.";
+ }
+})();
 }
