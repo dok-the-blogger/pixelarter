@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { createPaletteExtractor as createModulePaletteExtractor } from "../space/palette-extractor.mjs";
 
 const uiPath = path.resolve(
   import.meta.dirname ?? path.dirname(new URL(import.meta.url).pathname),
@@ -14,16 +15,31 @@ const sandbox = {
   Number,
   Set,
   Map,
+  Object,
   Array,
+  Int32Array,
   Float64Array,
   Float32Array,
+  Uint8Array,
   Uint8ClampedArray,
+  ArrayBuffer,
   Error,
   Promise,
+  URL,
   setTimeout,
 };
 vm.runInNewContext(sourceCode, sandbox, { filename: uiPath });
-const { paletteFor, floatToByte, validateModelConfig, formatModelSummary } = sandbox;
+const {
+  paletteFor,
+  floatToByte,
+  validateModelConfig,
+  formatModelSummary,
+  resolveSignedSpaceUrl,
+  fetchSpaceAsset,
+  createPaletteExtractor,
+  buildWorkerSource,
+  createCascadeDispatcher,
+} = sandbox;
 
 function makeRgba(width, height) {
   return { width, height, data: new Uint8ClampedArray(width * height * 4) };
@@ -106,19 +122,221 @@ function nearestRgbDistance(target, palette) {
 }
 
 // 4. Two-pass cascade config validation & summary formatting.
+const cascadeCfg = {
+  pipeline: "two_pass_cascade",
+  cascade_id: "stage7-plus-stage81-pass2",
+  display_name: "Stage 7 → Stage 8.1 Two-Pass Cascade",
+  passes: [
+    {
+      id: "pass1",
+      label: "stage7-attractor-gated128x16",
+      onnx_file: "model_pass1.onnx",
+      input_size: 64,
+      target_size: 16,
+      epochs_completed: 32,
+      supports_polish: true,
+      default_polish: 1.0,
+      requires_palette: false,
+      model: { name: "polished_gated_cnn" },
+    },
+    {
+      id: "pass2",
+      label: "stage81-pass2-refiner64x8",
+      onnx_file: "model_pass2.onnx",
+      input_size: 64,
+      target_size: 16,
+      epochs_completed: 40,
+      supports_polish: true,
+      default_polish: 1.0,
+      requires_palette: true,
+      palette_size: 48,
+      palette_fine_buckets: true,
+      model: { name: "palette_refiner_cnn" },
+    },
+  ],
+};
 {
-  const cascadeCfg = {
-    pipeline: "two_pass_cascade",
-    cascade_id: "stage7-plus-stage81-pass2",
-    display_name: "Stage 7 → Stage 8.1 Two-Pass Cascade",
-    passes: [
-      { onnx_file: "model_pass1.onnx", input_size: 64, target_size: 16, epochs_completed: 32, model: { name: "polished_gated_cnn" } },
-      { onnx_file: "model_pass2.onnx", input_size: 64, target_size: 16, epochs_completed: 40, model: { name: "palette_refiner_cnn" } },
-    ],
-  };
   assert.equal(validateModelConfig(cascadeCfg), true);
   const summary = formatModelSummary(cascadeCfg);
   assert.ok(summary.includes("polished_gated_cnn") && summary.includes("palette_refiner_cnn"));
   assert.equal(validateModelConfig({ pipeline: "two_pass_cascade", passes: [] }), false);
   console.log("PASS two-pass cascade config validation");
+}
+
+// 5. Private HF Space __sign authorization: ALLOW same-origin retry on 401, DENY cross-origin leakage.
+{
+  const pageHref = "https://doktheblogger-pixelarter.static.hf.space/index.html?__sign=secret_jwt_token";
+  assert.equal(
+    resolveSignedSpaceUrl("./model_pass1.onnx", pageHref),
+    "https://doktheblogger-pixelarter.static.hf.space/model_pass1.onnx?__sign=secret_jwt_token"
+  );
+  // DENY cross-origin token leakage.
+  assert.equal(resolveSignedSpaceUrl("https://cdn.jsdelivr.net/npm/ort.mjs", pageHref), null);
+  assert.equal(resolveSignedSpaceUrl("https://evil.example/model.onnx", pageHref), null);
+
+  const seenUrls = [];
+  const fakeFetch = async (u) => {
+    seenUrls.push(String(u));
+    if (String(u).includes("__sign=secret_jwt_token")) {
+      return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer };
+    }
+    return { ok: false, status: 401 };
+  };
+  const okRes = await fetchSpaceAsset("./model_pass1.onnx", { cache: "no-cache" }, fakeFetch, pageHref);
+  assert.equal(okRes.status, 200);
+  assert.equal(seenUrls.length, 2);
+
+  const crossUrls = [];
+  const crossRes = await fetchSpaceAsset(
+    "https://evil.example/steal.onnx",
+    { cache: "no-cache" },
+    async (u) => {
+      crossUrls.push(String(u));
+      return { ok: false, status: 401 };
+    },
+    pageHref
+  );
+  assert.equal(crossRes.status, 401);
+  assert.equal(crossUrls.length, 1);
+  assert.ok(!crossUrls[0].includes("__sign"));
+  console.log("PASS private HF Space __sign auth (ALLOW same-origin 401 retry, DENY cross-origin leakage)");
+}
+
+// 6. Bit-for-bit parity between embedded UI createPaletteExtractor and standalone palette-extractor.mjs.
+{
+  const uiExt = createPaletteExtractor(64 * 64);
+  const modExt = createModulePaletteExtractor(64 * 64);
+  const patch = new Float32Array(3 * 64 * 64);
+  for (let i = 0; i < patch.length; i++) {
+    patch[i] = ((i * 73 + 19) % 257) / 256;
+  }
+  const a = uiExt.extract(patch, 64, 64, 48, true);
+  const b = modExt.extract(patch, 64, 64, 48, true);
+  assert.deepEqual(Array.from(a), Array.from(b));
+  console.log("PASS bit-for-bit parity between embedded UI extractor and palette-extractor.mjs");
+}
+
+// 7. Self-contained Blob Worker source evaluates in isolated VM and resiliently falls back on Worker crash.
+{
+  const workerCode = buildWorkerSource();
+  const posted = [];
+  const workerSelf = {
+    postMessage(msg) {
+      posted.push(msg);
+    },
+  };
+  const isolated = {
+    self: workerSelf,
+    Math,
+    Number,
+    Object,
+    Array,
+    Map,
+    Set,
+    Int32Array,
+    Float32Array,
+    Float64Array,
+    Uint8ClampedArray,
+    Error,
+    Promise,
+    Date,
+  };
+  vm.runInNewContext(workerCode, isolated, { filename: "blob-worker.mjs" });
+  assert.equal(typeof workerSelf.onmessage, "function");
+  await workerSelf.onmessage({ data: { type: "init", id: 1, config: cascadeCfg, modelBuffers: {} } });
+  assert.equal(posted[0].type, "ready");
+  assert.equal(posted[0].id, 1);
+
+  // Simulate exact HF private Space Worker crash (onerror firing plain Event with undefined message)
+  // and verify seamless fallback to non-blocking main-thread two-pass cascade execution!
+  function makeMockOrt() {
+    class Tensor {
+      constructor(type, data, dims) {
+        this.type = type;
+        this.data = Float32Array.from(data);
+        this.dims = dims;
+      }
+      async getData() {
+        return this.data;
+      }
+      dispose() {}
+    }
+    return {
+      env: { wasm: {} },
+      Tensor,
+      InferenceSession: {
+        async create(bytes) {
+          const tag = new Uint8Array(bytes)[0];
+          const isPass2 = tag === 2;
+          return {
+            inputNames: isPass2 ? ["input", "palette", "polish"] : ["input", "polish"],
+            outputNames: ["output"],
+            async run(feeds) {
+              const x = feeds.input.data;
+              const n = 64;
+              const t = 16;
+              const before = 24;
+              const out = new Float32Array(3 * t * t);
+              const shift = isPass2 ? (feeds.palette.data[0] * 0.0 + 2 / 255) : 4 / 255;
+              for (let c = 0; c < 3; c++) {
+                for (let y = 0; y < t; y++) {
+                  for (let i = 0; i < t; i++) {
+                    const v = x[c * n * n + (before + y) * n + before + i];
+                    out[c * t * t + y * t + i] = Math.min(1, v + shift);
+                  }
+                }
+              }
+              return { output: new Tensor("float32", out, [1, 3, t, t]) };
+            },
+            async release() {},
+          };
+        },
+      },
+    };
+  }
+
+  let workerAttempts = 0;
+  const dispatcher = createCascadeDispatcher({
+    yieldStep: () => Promise.resolve(),
+    fetchAsset: async (relPath) => {
+      const tag = relPath.includes("pass2") ? 2 : 1;
+      return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([tag, 0, 0, 0]).buffer };
+    },
+    createWorker: () => {
+      workerAttempts++;
+      const fakeWorker = {
+        onmessage: null,
+        onerror: null,
+        postMessage() {
+          // Simulate browser firing worker.onerror(Event) with no message (exact user bug report!)
+          setTimeout(() => fakeWorker.onerror?.({ type: "error" }), 0);
+        },
+        terminate() {},
+      };
+      return fakeWorker;
+    },
+    importOrt: async () => makeMockOrt(),
+  });
+
+  const im = makeRgba(16, 16);
+  for (let y = 0; y < 16; y++) {
+    for (let x = 0; x < 16; x++) {
+      setPx(im, x, y, 100, 120, 140, 255);
+    }
+  }
+  const inferRes = await dispatcher.infer(cascadeCfg, {
+    width: 16,
+    height: 16,
+    rgba: im.data,
+    backendChoice: "auto",
+  });
+  assert.equal(workerAttempts, 1);
+  assert.equal(dispatcher.isWorkerDisabled(), true);
+  assert.equal(inferRes.stats.tiles, 2); // 1 tile in Pass 1 + 1 tile in Pass 2
+  const outPx = new Uint8ClampedArray(inferRes.rgbaBuffer);
+  // 100 + 4 (pass1) + 2 (pass2) = 106
+  assert.equal(outPx[0], 106);
+  assert.equal(outPx[1], 126);
+  assert.equal(outPx[2], 146);
+  console.log("PASS isolated Blob Worker source + seamless fallback when Worker fires onerror(Event)");
 }
