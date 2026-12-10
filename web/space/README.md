@@ -6,9 +6,10 @@ colorTo: purple
 sdk: static
 app_file: index.html
 pinned: false
+license: mit
 ---
 
-# Pixelarter — private development preview
+# Pixelarter — browser preview
 
 Local, patch-based two-pass neural restoration of near-pixel-art in your browser. Not an image generator or photo stylizer.
 
