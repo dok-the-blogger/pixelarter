@@ -9,6 +9,7 @@ from pathlib import Path
 from pixelarter.lab.paired import load_paired_suite, write_paired_suite_manifest
 from pixelarter.lab.registry import ModelEntry, ModelRegistry
 from pixelarter.lab.runner import LabRunner
+from pixelarter.lab.server import DEFAULT_LAB_HOST, DEFAULT_LAB_PORT, serve_lab
 from pixelarter.lab.wild import import_wild_manifest
 
 
@@ -108,6 +109,18 @@ def cmd_lab_build(args: argparse.Namespace) -> None:
     print(json.dumps(stats.__dict__, ensure_ascii=False, indent=2))
 
 
+def cmd_lab_serve(args: argparse.Namespace) -> None:
+    serve_lab(
+        Path(args.lab_dir),
+        host=args.host,
+        port=args.port,
+        device=args.device,
+        batch_size=args.batch_size,
+        token_file=Path(args.token_file) if args.token_file else None,
+        open_browser=args.open_browser,
+    )
+
+
 def register_lab_subcommands(subparsers: argparse._SubParsersAction) -> None:
     lab_parser = subparsers.add_parser("lab", help="Persistent Pixelarter Lab bench commands")
     lab_sub = lab_parser.add_subparsers(dest="lab_command", required=True)
@@ -157,3 +170,13 @@ def register_lab_subcommands(subparsers: argparse._SubParsersAction) -> None:
     bld.add_argument("--batch-size", type=int, default=16)
     bld.add_argument("--skip-idempotency", action="store_true")
     bld.set_defaults(func=cmd_lab_build)
+
+    srv = lab_sub.add_parser("serve", help="Run loopback HTTP server for live Python/CUDA Wild uploads")
+    srv.add_argument("--lab-dir", type=Path, required=True)
+    srv.add_argument("--host", default=DEFAULT_LAB_HOST, choices=(DEFAULT_LAB_HOST,))
+    srv.add_argument("--port", type=int, default=DEFAULT_LAB_PORT)
+    srv.add_argument("--device", choices=("cuda", "cpu"))
+    srv.add_argument("--batch-size", type=int, default=16)
+    srv.add_argument("--token-file", type=Path)
+    srv.add_argument("--open-browser", action="store_true")
+    srv.set_defaults(func=cmd_lab_serve)

@@ -29,12 +29,29 @@ from pixelarter.lab.paired import (
 )
 from pixelarter.lab.registry import ModelEntry, ModelRegistry
 from pixelarter.lab.runner import BuildStats, LabRunner
+from pixelarter.lab.server import (
+    CHALLENGE_DETAIL,
+    DEFAULT_LAB_HOST,
+    DEFAULT_LAB_PORT,
+    LabLiveWorkspace,
+    LabRequestError,
+    create_lab_http_server,
+    detect_wild_cell_size,
+    ensure_server_token_file,
+    fit_wild_palette,
+    serve_lab,
+)
 from pixelarter.lab.wild import import_wild_manifest, sample_grid_from_source
 
 __all__ = [
     "BuildStats",
+    "CHALLENGE_DETAIL",
     "DEFAULT_COMPACT_CALIB43_WORKS",
     "DEFAULT_COMPACT_CASES",
+    "DEFAULT_LAB_HOST",
+    "DEFAULT_LAB_PORT",
+    "LabLiveWorkspace",
+    "LabRequestError",
     "LabRunner",
     "ModelEntry",
     "ModelRegistry",
@@ -45,6 +62,10 @@ __all__ = [
     "RawPredKey",
     "TagRegion",
     "TwoLevelCache",
+    "create_lab_http_server",
+    "detect_wild_cell_size",
+    "ensure_server_token_file",
+    "fit_wild_palette",
     "hash_mask",
     "hash_palette_ordered",
     "hash_rgb_bytes",
@@ -55,6 +76,7 @@ __all__ = [
     "paired_vs_nearest_palette",
     "project_to_palette",
     "sample_grid_from_source",
+    "serve_lab",
     "wild_ab_diff",
     "wild_model_metrics",
     "worst_window_hotspot",

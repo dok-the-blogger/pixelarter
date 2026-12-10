@@ -25,9 +25,20 @@ h1{font-size:1.1rem;margin:0;letter-spacing:.01em;display:flex;align-items:cente
 .badge-a{background:rgba(78,161,255,.18);color:#7cc0ff;border:1px solid rgba(78,161,255,.4)}
 .badge-b{background:rgba(63,209,133,.18);color:#6be6a4;border:1px solid rgba(63,209,133,.4)}
 .badge-role{background:#232a33;color:var(--muted);border:1px solid var(--border);font-weight:500;text-transform:none}
-select,button{font:inherit;background:#212832;color:var(--text);border:1px solid var(--border);border-radius:.42rem;padding:.34rem .62rem;cursor:pointer}
-button:hover,select:hover{border-color:var(--border2)}
-button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.badge-live{background:rgba(63,209,133,.16);color:#6be6a4;border:1px solid rgba(63,209,133,.42);font-size:.73rem;font-weight:600;text-transform:none;padding:.12rem .5rem;border-radius:999px;gap:.35rem}
+.live-dot{width:7px;height:7px;border-radius:50%;background:var(--good);display:inline-block;box-shadow:0 0 6px var(--good)}
+select,button,input[type="number"]{font:inherit;background:#212832;color:var(--text);border:1px solid var(--border);border-radius:.42rem;padding:.34rem .62rem}
+select,button{cursor:pointer}
+input[type="number"]{width:66px;padding:.28rem .45rem;cursor:text}
+button:hover,select:hover,input[type="number"]:hover{border-color:var(--border2)}
+button:focus-visible,select:focus-visible,input[type="number"]:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+button:disabled{opacity:.55;cursor:wait}
+.btn-accent{background:rgba(78,161,255,.18);border-color:rgba(78,161,255,.48);color:#9ad0ff;font-weight:600}
+.btn-accent:hover{background:rgba(78,161,255,.28);border-color:var(--accent)}
+.btn-good{background:rgba(63,209,133,.16);border-color:rgba(63,209,133,.45);color:#7cebb0;font-weight:600}
+.btn-good:hover{background:rgba(63,209,133,.26);border-color:var(--good)}
+.btn-danger{background:rgba(255,91,110,.13);border-color:rgba(255,91,110,.38);color:#ff8f9c}
+.btn-danger:hover{background:rgba(255,91,110,.24);border-color:var(--bad)}
 .seg{display:inline-flex;background:var(--bg);border:1px solid var(--border);border-radius:.45rem;padding:.15rem;gap:.15rem}
 .seg button{background:transparent;border:none;padding:.26rem .6rem;border-radius:.32rem;color:var(--muted);font-size:.82rem;font-weight:500}
 .seg button:hover{color:var(--text)}
@@ -37,6 +48,8 @@ button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outlin
 main{max-width:1760px;margin:0 auto;padding:.9rem 1.25rem 2.5rem}
 .view{display:none}.view.active{display:block}
 .bar{display:flex;gap:.65rem;flex-wrap:wrap;align-items:center;background:var(--panel);border:1px solid var(--border);border-radius:.55rem;padding:.55rem .8rem;margin-bottom:.8rem}
+.bar-live{background:#15202b;border-color:#2a4158}
+.drop-active{outline:2px dashed var(--accent);outline-offset:4px;border-radius:.6rem}
 .pill{display:inline-flex;align-items:center;gap:.35rem;font-size:.81rem;padding:.2rem .58rem;border-radius:999px;background:#202730;border:1px solid var(--border);color:var(--muted)}
 .pill strong{color:var(--text)}
 .good{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}.muted{color:var(--muted)}
@@ -90,7 +103,7 @@ svg.chart{width:100%;height:320px;background:#0e1217;border:1px solid var(--bord
 <body>
 <header>
   <div>
-    <h1>Pixelarter Lab</h1>
+    <h1>Pixelarter Lab <span id="live-badge" class="badge badge-live" style="display:none"><i class="live-dot"></i><span id="live-badge-text">Live Python</span></span></h1>
     <div class="hint" id="meta-line">Загрузка данных стенда…</div>
   </div>
   <div class="tabs">
@@ -111,6 +124,8 @@ svg.chart{width:100%;height:320px;background:#0e1217;border:1px solid var(--bord
   <section id="tab-wild" class="view active">
     <div class="bar">
       <label>Работа: <select id="wild-work"></select></label>
+      <input type="file" id="wild-file-input" accept="image/png,image/jpeg,image/webp,image/bmp" style="display:none">
+      <button id="btn-wild-upload" class="btn-accent" style="display:none" title="Загрузить файл, перетащить мышкой или вставить Ctrl+V для прогона через Python-модели">+ Загрузить арт</button>
       <div class="seg" id="wild-mode-seg" title="Способ сэмплирования сетки">
         <button data-mode="medoid" class="active">medoid</button>
         <button data-mode="mean">mean</button>
@@ -124,6 +139,21 @@ svg.chart{width:100%;height:320px;background:#0e1217;border:1px solid var(--bord
       <label><input type="checkbox" id="wild-show-input"> Вход на сетке</label>
       <span class="pill" id="wild-coord-pill">Фрагмент: <strong>0, 0</strong></span>
       <span class="pill" id="wild-diff-pill">A ≠ B в кропе: <strong>—</strong></span>
+      <button id="btn-wild-dl-b" title="Скачать PNG выхода Кандидата B (1×1)">⬇ PNG (B)</button>
+      <span class="hint" id="live-status-msg"></span>
+    </div>
+
+    <div class="bar bar-live" id="wild-live-bar" style="display:none">
+      <span class="pill" id="live-geom-pill">Исходник: <strong>—</strong></span>
+      <label title="Размер клетки в пикселях исходника (1..32)">Шаг сетки (cell_size): <input type="number" id="live-cell-size" min="1" max="32" value="1"></label>
+      <label title="Центральное окно выборки внутри клетки (1..cell_size), отсекает краевой блюр/JPEG">Выборка (sample_side): <input type="number" id="live-sample-side" min="1" max="32" value="1"></label>
+      <label title="Максимальное число цветов автопалитры (2..256)">Автопалитра (цветов): <input type="number" id="live-palette-limit" min="2" max="256" value="48"></label>
+      <button id="btn-live-recompute" class="btn-accent">Применить (Python)</button>
+      <button id="btn-live-dl-a" title="Скачать PNG выхода Базы A (1×1)">⬇ PNG (A)</button>
+      <div style="margin-left:auto;display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
+        <button id="btn-live-promote" class="btn-good" title="Сохранить изображение, параметры сетки и текущую закладку в постоянный wild_suite.json">★ Закрепить в Wild-стенде</button>
+        <button id="btn-live-delete" class="btn-danger" title="Удалить из «Моих загрузок»">✕ Удалить</button>
+      </div>
     </div>
 
     <div class="wild-split">
@@ -132,14 +162,14 @@ svg.chart{width:100%;height:320px;background:#0e1217;border:1px solid var(--bord
         <div class="card-head">
           <strong>Навигатор по работе</strong>
           <div class="seg" id="wild-nav-seg">
-            <button data-nav="SRC" class="active">JPEG</button>
+            <button data-nav="SRC" class="active">Исходник</button>
             <button data-nav="A">База A</button>
             <button data-nav="B">Канд. B</button>
           </div>
         </div>
         <div class="frame bg-dark" style="min-height:220px"><canvas id="wild-nav-canvas"></canvas></div>
         <div class="bookmarks" id="wild-bookmarks" style="margin-top:.55rem"></div>
-        <div class="hint" style="margin-top:.4rem">Клик по картинке перемещает окно лупы 32×32.</div>
+        <div class="hint" id="wild-nav-hint" style="margin-top:.4rem">Клик по картинке перемещает окно лупы 32×32.</div>
       </div>
 
       <!-- Right loupe + verdicts -->
@@ -318,12 +348,12 @@ svg.chart{width:100%;height:320px;background:#0e1217;border:1px solid var(--bord
 <script>
 const LAB = window.__PIXELARTER_LAB_DATA__ || {models:[], wild:[], paired:null, training_curves:{}};
 const VERDICT_KEY = "pixelarter_lab_verdicts_v1";
+const TOKEN_STORAGE_KEY = "pixelarter_lab_live_token";
 
 function resolveInitialAB() {
   const models = LAB.models || [];
   let a = LAB.default_a || (models[0] && models[0].alias) || "";
   let b = LAB.default_b || (models[1] && models[1].alias) || "";
-  // Prefer natural convention: A = Champion (Base), B = Candidate when default_a is candidate & default_b is champion
   const mA = models.find((m) => m.alias === a);
   const mB = models.find((m) => m.alias === b);
   if (mA && mB && mA.role === "candidate" && mB.role === "champion") {
@@ -339,8 +369,13 @@ const state = {
   a: initA,
   b: initB,
   blind: false,
-  // Wild state
-  wildIdx: 0,
+  // Live Python server state
+  liveConnected: false,
+  liveBusy: false,
+  liveToken: "",
+  liveUploads: [],
+  // Wild state: wildSelKey is "u:<id>" for uploads or "w:<idx>" for benchmark works
+  wildSelKey: LAB.wild && LAB.wild.length ? "w:0" : "",
   wildMode: "medoid",
   wildLayout: "flip",
   wildNav: "SRC",
@@ -401,6 +436,71 @@ function fmtDate(iso) {
   return d.toLocaleString("ru-RU", {day:"2-digit", month:"2-digit", year:"numeric", hour:"2-digit", minute:"2-digit"});
 }
 
+function getActiveWildWork() {
+  if (state.wildSelKey.startsWith("u:")) {
+    const uid = state.wildSelKey.slice(2);
+    const found = state.liveUploads.find((w) => w.id === uid);
+    if (found) return found;
+  }
+  if (state.wildSelKey.startsWith("w:")) {
+    const idx = Number(state.wildSelKey.slice(2));
+    if (LAB.wild[idx]) return LAB.wild[idx];
+  }
+  if (state.liveUploads.length) {
+    state.wildSelKey = "u:" + state.liveUploads[0].id;
+    return state.liveUploads[0];
+  }
+  if (LAB.wild.length) {
+    state.wildSelKey = "w:0";
+    return LAB.wild[0];
+  }
+  return null;
+}
+
+function selectWildWorkByKey(key) {
+  state.wildSelKey = key;
+  const w = getActiveWildWork();
+  if (w) {
+    const bm = w.bookmarks && w.bookmarks[0];
+    const sz = Math.min(32, w.grid_width || 32, w.grid_height || 32);
+    state.wildSize = bm ? Math.min(bm.size || 32, w.grid_width, w.grid_height) : sz;
+    state.wildX = bm ? Math.min(bm.x, Math.max(0, w.grid_width - state.wildSize)) : 0;
+    state.wildY = bm ? Math.min(bm.y, Math.max(0, w.grid_height - state.wildSize)) : 0;
+  }
+}
+
+function syncWildSelector() {
+  const totalCount = (LAB.wild ? LAB.wild.length : 0) + state.liveUploads.length;
+  document.getElementById("cnt-wild").textContent = totalCount ? ` (${totalCount})` : "";
+  const wSel = document.getElementById("wild-work");
+  wSel.innerHTML = "";
+
+  if (state.liveUploads.length) {
+    const grpUp = document.createElement("optgroup");
+    grpUp.label = "Мои загрузки (Live Python)";
+    state.liveUploads.forEach((w) => {
+      grpUp.append(new Option(`★ ${w.title} (${w.grid_width}×${w.grid_height})`, "u:" + w.id));
+    });
+    wSel.append(grpUp);
+
+    if (LAB.wild && LAB.wild.length) {
+      const grpBench = document.createElement("optgroup");
+      grpBench.label = "Эталонный стенд (Wild)";
+      LAB.wild.forEach((w, i) => {
+        grpBench.append(new Option(`${w.id}. ${w.title} (${w.grid_width}×${w.grid_height})`, "w:" + i));
+      });
+      wSel.append(grpBench);
+    }
+  } else if (LAB.wild) {
+    LAB.wild.forEach((w, i) => {
+      wSel.add(new Option(`${w.id}. ${w.title} (${w.grid_width}×${w.grid_height})`, "w:" + i));
+    });
+  }
+
+  getActiveWildWork();
+  if (state.wildSelKey) wSel.value = state.wildSelKey;
+}
+
 function syncModelSelectors() {
   const selA = document.getElementById("sel-a");
   const selB = document.getElementById("sel-b");
@@ -430,13 +530,9 @@ function initSelectors() {
   document.getElementById("meta-line").textContent =
     `Обновлено: ${fmtDate(LAB.generated_at)} · Моделей: ${LAB.models.length} · Кэш: ${cs.raw_hits ?? 0} хитов / ${cs.model_forward_calls ?? 0} прогонов`;
 
-  document.getElementById("cnt-wild").textContent = LAB.wild.length ? ` (${LAB.wild.length})` : "";
-  const wSel = document.getElementById("wild-work");
-  wSel.innerHTML = "";
-  LAB.wild.forEach((w, i) => wSel.add(new Option(`${w.id}. ${w.title} (${w.grid_width}×${w.grid_height})`, i)));
-  if (LAB.wild.length) {
-    const bms = LAB.wild[0].bookmarks || [];
-    if (bms.length) { state.wildX = bms[0].x; state.wildY = bms[0].y; state.wildSize = bms[0].size || 32; }
+  syncWildSelector();
+  if (LAB.wild && LAB.wild.length && state.wildSelKey === "w:0") {
+    selectWildWorkByKey("w:0");
   }
 
   if (LAB.paired && LAB.paired.works && LAB.paired.works.length) {
@@ -459,6 +555,175 @@ function initSelectors() {
   } else {
     document.getElementById("cnt-paired").textContent = " (нет)";
   }
+}
+
+function setLiveStatus(msg, cls = "") {
+  const el = document.getElementById("live-status-msg");
+  el.className = "hint" + (cls ? " " + cls : "");
+  el.textContent = msg;
+}
+
+function liveHeaders(extra = {}) {
+  const h = {"X-Requested-With": "PixelarterLab", ...extra};
+  if (state.liveToken) h["X-Local-Lab-Token"] = state.liveToken;
+  return h;
+}
+
+async function apiFetchJson(url, opts = {}) {
+  const res = await fetch(url, {
+    ...opts,
+    headers: liveHeaders(opts.headers || {}),
+    credentials: "same-origin",
+  });
+  let payload = {};
+  try { payload = await res.json(); } catch (_) {}
+  if (!res.ok) {
+    throw new Error(payload.detail || `HTTP ${res.status}`);
+  }
+  return payload;
+}
+
+async function connectLiveServerIfAvailable() {
+  if (location.protocol !== "http:" && location.protocol !== "https:") return;
+  const params = new URLSearchParams(location.search);
+  const urlTok = params.get("token");
+  if (urlTok) {
+    state.liveToken = urlTok;
+    try { sessionStorage.setItem(TOKEN_STORAGE_KEY, urlTok); } catch (_) {}
+  } else {
+    try { state.liveToken = sessionStorage.getItem(TOKEN_STORAGE_KEY) || ""; } catch (_) {}
+  }
+
+  try {
+    const qs = new URLSearchParams({model_a: state.a || "", model_b: state.b || ""});
+    const data = await apiFetchJson(`/api/lab/state?${qs.toString()}`);
+    if (urlTok) {
+      params.delete("token");
+      const cleanSearch = params.toString();
+      history.replaceState(null, "", location.pathname + (cleanSearch ? "?" + cleanSearch : "") + location.hash);
+    }
+    state.liveConnected = true;
+    if (Array.isArray(data.models) && data.models.length) {
+      LAB.models = data.models;
+      if (!state.a || !LAB.models.some((m) => m.alias === state.a)) state.a = data.default_a || LAB.models[0].alias;
+      if (!state.b || !LAB.models.some((m) => m.alias === state.b)) state.b = data.default_b || (LAB.models[1] || LAB.models[0]).alias;
+    }
+    state.liveUploads = Array.isArray(data.uploads) ? data.uploads : [];
+    const st = data.status || {};
+    const devLabel = st.cuda_name ? `CUDA · ${st.cuda_name}` : (st.device || "Python").toUpperCase();
+    document.getElementById("live-badge-text").textContent = `Live Python · ${devLabel}`;
+    document.getElementById("live-badge").style.display = "inline-flex";
+    document.getElementById("btn-wild-upload").style.display = "inline-block";
+    document.getElementById("wild-nav-hint").textContent =
+      "Клик перемещает лупу · Перетащите файл сюда или нажмите Ctrl+V для живого прогона в Python.";
+    syncWildSelector();
+    renderAll();
+  } catch (_) {
+    state.liveConnected = false;
+  }
+}
+
+async function handleLiveFileUpload(file) {
+  if (!state.liveConnected || !file || state.liveBusy) return;
+  state.liveBusy = true;
+  const upBtn = document.getElementById("btn-wild-upload");
+  upBtn.disabled = true;
+  setLiveStatus(`Прогон «${file.name}» в Python…`, "warn");
+  try {
+    const qs = new URLSearchParams({
+      filename: file.name || "upload.png",
+      model_a: state.a || "",
+      model_b: state.b || "",
+    });
+    const res = await apiFetchJson(`/api/lab/upload?${qs.toString()}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Upload-Filename": encodeURIComponent(file.name || "upload.png"),
+      },
+      body: file,
+    });
+    const work = res.work;
+    state.liveUploads = [work, ...state.liveUploads.filter((w) => w.id !== work.id)];
+    state.tab = "wild";
+    document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === "wild"));
+    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "tab-wild"));
+    syncWildSelector();
+    selectWildWorkByKey("u:" + work.id);
+    document.getElementById("wild-work").value = state.wildSelKey;
+    setLiveStatus(`Готово за ${res.elapsed_ms} мс (${res.device})`, "good");
+    renderWild();
+  } catch (err) {
+    setLiveStatus(`Ошибка: ${err.message}`, "bad");
+  } finally {
+    state.liveBusy = false;
+    upBtn.disabled = false;
+    document.getElementById("wild-file-input").value = "";
+  }
+}
+
+async function recomputeCurrentUpload(customParams = null) {
+  const work = getActiveWildWork();
+  if (!state.liveConnected || !work || !work.is_upload || state.liveBusy) return;
+  state.liveBusy = true;
+  const recBtn = document.getElementById("btn-live-recompute");
+  recBtn.disabled = true;
+  const cellSize = customParams ? customParams.cell_size : Number(document.getElementById("live-cell-size").value);
+  const sampleSide = customParams ? customParams.sample_side : Number(document.getElementById("live-sample-side").value);
+  const paletteLimit = customParams ? customParams.palette_limit : Number(document.getElementById("live-palette-limit").value);
+  setLiveStatus("Пересчёт в Python…", "warn");
+  try {
+    const res = await apiFetchJson("/api/lab/recompute", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        upload_id: work.id,
+        cell_size: cellSize,
+        sample_side: sampleSide,
+        palette_limit: paletteLimit,
+        model_a: state.a,
+        model_b: state.b,
+      }),
+    });
+    const updated = res.work;
+    const prevCell = work.cell_size;
+    const idx = state.liveUploads.findIndex((w) => w.id === updated.id);
+    if (idx >= 0) state.liveUploads[idx] = updated;
+    syncWildSelector();
+    if (updated.cell_size !== prevCell) {
+      selectWildWorkByKey("u:" + updated.id);
+    }
+    setLiveStatus(`Обновлено за ${res.elapsed_ms} мс (${res.device})`, "good");
+    renderWild();
+  } catch (err) {
+    setLiveStatus(`Ошибка: ${err.message}`, "bad");
+  } finally {
+    state.liveBusy = false;
+    recBtn.disabled = false;
+  }
+}
+
+async function ensureUploadModels(work) {
+  if (!state.liveConnected || !work || !work.is_upload || state.liveBusy) return false;
+  const mode = work.modes[state.wildMode] || Object.values(work.modes)[0];
+  if (!mode) return false;
+  const needA = state.a && !mode.models[state.a];
+  const needB = state.b && !mode.models[state.b];
+  if (!needA && !needB) return false;
+  await recomputeCurrentUpload({
+    cell_size: work.cell_size,
+    sample_side: work.sample_side,
+    palette_limit: work.palette_limit,
+  });
+  return true;
+}
+
+function downloadDataUriPng(dataUri, filename) {
+  if (!dataUri) return;
+  const a = document.createElement("a");
+  a.href = dataUri;
+  a.download = filename;
+  a.click();
 }
 
 function drawGridLines(ctx, w, h, zoom) {
@@ -497,10 +762,33 @@ function setSegActive(containerId, attr, val) {
 }
 
 async function renderWild() {
-  const work = LAB.wild[state.wildIdx];
+  const work = getActiveWildWork();
   if (!work) return;
+  if (await ensureUploadModels(work)) return;
+
+  const liveBar = document.getElementById("wild-live-bar");
+  if (state.liveConnected && work.is_upload) {
+    liveBar.style.display = "flex";
+    document.getElementById("live-geom-pill").innerHTML =
+      `Исходник: <strong>${work.source_width}×${work.source_height}</strong> → Сетка: <strong>${work.grid_width}×${work.grid_height}</strong> (${work.palette_size} цв.)`;
+    if (document.activeElement !== document.getElementById("live-cell-size")) {
+      document.getElementById("live-cell-size").value = work.cell_size;
+    }
+    if (document.activeElement !== document.getElementById("live-sample-side")) {
+      document.getElementById("live-sample-side").value = work.sample_side;
+    }
+    if (document.activeElement !== document.getElementById("live-palette-limit")) {
+      document.getElementById("live-palette-limit").value = work.palette_limit || 48;
+    }
+  } else {
+    liveBar.style.display = "none";
+  }
+
   const mode = work.modes[state.wildMode] || Object.values(work.modes)[0];
   const mA = mode.models[state.a], mB = mode.models[state.b];
+  const sz = Math.min(state.wildSize || 32, work.grid_width, work.grid_height);
+  state.wildX = Math.max(0, Math.min(work.grid_width - sz, state.wildX));
+  state.wildY = Math.max(0, Math.min(work.grid_height - sz, state.wildY));
 
   setSegActive("wild-mode-seg", "mode", state.wildMode);
   setSegActive("wild-layout-seg", "layout", state.wildLayout);
@@ -509,7 +797,7 @@ async function renderWild() {
 
   document.getElementById("wild-head-a").textContent = `База A · ${displayName(state.a, "A")}`;
   document.getElementById("wild-head-b").textContent = `Кандидат B · ${displayName(state.b, "B")}`;
-  document.getElementById("wild-coord-pill").innerHTML = `Фрагмент: <strong>${state.wildX}, ${state.wildY} (${state.wildSize}×${state.wildSize})</strong>`;
+  document.getElementById("wild-coord-pill").innerHTML = `Фрагмент: <strong>${state.wildX}, ${state.wildY} (${sz}×${sz})</strong>`;
   document.getElementById("wild-input-card").style.display = state.wildShowInput ? "flex" : "none";
   document.getElementById("wild-flip-box").style.display = state.wildLayout === "flip" ? "flex" : "none";
   document.getElementById("wild-a-loupe-box").style.display = state.wildLayout === "side" ? "flex" : "none";
@@ -533,26 +821,26 @@ async function renderWild() {
     loadImg(mode.input_grid),
   ]);
 
-  const previewW = Math.min(390, work.grid_width * 2);
+  const previewW = Math.min(390, Math.max(180, work.grid_width * 2));
   const scaleGrid = previewW / work.grid_width;
-  const previewH = Math.round(work.grid_height * scaleGrid);
+  const previewH = Math.max(1, Math.round(work.grid_height * scaleGrid));
   const navCanvas = document.getElementById("wild-nav-canvas");
   navCanvas.width = previewW; navCanvas.height = previewH;
   const nctx = navCanvas.getContext("2d");
   const navImg = state.wildNav === "A" ? imA : (state.wildNav === "B" ? imB : srcIm);
   nctx.imageSmoothingEnabled = state.wildNav === "SRC";
   if (navImg) nctx.drawImage(navImg, 0, 0, previewW, previewH);
-  drawBox(nctx, state.wildX, state.wildY, state.wildSize, scaleGrid, scaleGrid);
+  drawBox(nctx, state.wildX, state.wildY, sz, scaleGrid, scaleGrid);
   navCanvas.onclick = (ev) => {
     const r = navCanvas.getBoundingClientRect();
-    const gx = Math.floor(((ev.clientX - r.left) / r.width) * work.grid_width - state.wildSize / 2);
-    const gy = Math.floor(((ev.clientY - r.top) / r.height) * work.grid_height - state.wildSize / 2);
-    state.wildX = Math.max(0, Math.min(work.grid_width - state.wildSize, gx));
-    state.wildY = Math.max(0, Math.min(work.grid_height - state.wildSize, gy));
+    const gx = Math.floor(((ev.clientX - r.left) / r.width) * work.grid_width - sz / 2);
+    const gy = Math.floor(((ev.clientY - r.top) / r.height) * work.grid_height - sz / 2);
+    state.wildX = Math.max(0, Math.min(work.grid_width - sz, gx));
+    state.wildY = Math.max(0, Math.min(work.grid_height - sz, gy));
     renderWild();
   };
 
-  const z = state.wildZoom, sz = state.wildSize;
+  const z = state.wildZoom;
   function paintLoupe(canvasId, im) {
     const c = document.getElementById(canvasId);
     c.width = sz * z; c.height = sz * z;
@@ -623,7 +911,7 @@ async function renderWild() {
 }
 
 function currentVerdictKey() {
-  const work = LAB.wild[state.wildIdx];
+  const work = getActiveWildWork();
   return work ? `${work.id}:${state.wildMode}:${state.wildX},${state.wildY}:${state.a}_vs_${state.b}` : "";
 }
 
@@ -723,7 +1011,7 @@ async function renderPaired() {
   const dT = readPixels(imT), dA = readPixels(imA), dB = readPixels(imB);
   pairedPixelCache = {w: work.width, h: work.height, dT, dA, dB};
 
-  let broken = 0, fixed = 0, bothDiff = 0;
+  let broken = 0, fixed = 0;
   for (let y = 0; y < work.height; y++) {
     for (let x = 0; x < work.width; x++) {
       const o = (y * work.width + x) * 4;
@@ -732,7 +1020,6 @@ async function renderPaired() {
       const okB = dB[o] === dT[o] && dB[o+1] === dT[o+1] && dB[o+2] === dT[o+2];
       if (okA && !okB) broken++;
       else if (!okA && okB) fixed++;
-      else if (!okA && !okB && (dA[o] !== dB[o] || dA[o+1] !== dB[o+1] || dA[o+2] !== dB[o+2])) bothDiff++;
     }
   }
   const net = fixed - broken;
@@ -762,7 +1049,6 @@ async function renderPaired() {
   document.getElementById("paired-layer-seg").style.display = isQuad ? "none" : "inline-flex";
 
   const z = computePairedZoom(work, isQuad);
-  const labelMap = {IN: "Вход", A: `База A (${displayName(state.a,"A")})`, B: `Кандидат B (${displayName(state.b,"B")})`, T: "Эталон"};
   document.getElementById("paired-stage-title").textContent = `${work.title} · ${state.pairedCase} (${z}×)`;
 
   const attachHover = (canvas) => {
@@ -820,7 +1106,6 @@ async function renderPaired() {
   }
   updatePairedInspector();
 
-  // Regressions / Wins list
   const regBody = document.getElementById("paired-reg-body");
   regBody.innerHTML = "";
   const regList = getPairedRegList(P);
@@ -1067,10 +1352,7 @@ document.getElementById("chk-blind").onchange = (e) => { state.blind = e.target.
 
 // Wild listeners
 document.getElementById("wild-work").onchange = (e) => {
-  state.wildIdx = Number(e.target.value);
-  const w = LAB.wild[state.wildIdx];
-  const bm = w && w.bookmarks && w.bookmarks[0];
-  state.wildX = bm ? bm.x : 0; state.wildY = bm ? bm.y : 0; state.wildSize = bm ? (bm.size || 32) : 32;
+  selectWildWorkByKey(e.target.value);
   renderWild();
 };
 document.querySelectorAll("#wild-mode-seg button").forEach((b) => { b.onclick = () => { state.wildMode = b.dataset.mode; renderWild(); }; });
@@ -1080,6 +1362,127 @@ document.querySelectorAll("#wild-layer-seg button").forEach((b) => { b.onclick =
 document.getElementById("wild-zoom").onchange = (e) => { state.wildZoom = Number(e.target.value); renderWild(); };
 document.getElementById("wild-grid").onchange = (e) => { state.wildGrid = e.target.checked; renderWild(); };
 document.getElementById("wild-show-input").onchange = (e) => { state.wildShowInput = e.target.checked; renderWild(); };
+
+// Live Wild upload / recompute / promote / delete / download listeners
+document.getElementById("btn-wild-upload").onclick = () => {
+  if (!state.liveBusy) document.getElementById("wild-file-input").click();
+};
+document.getElementById("wild-file-input").onchange = (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (f) handleLiveFileUpload(f);
+};
+document.getElementById("btn-wild-dl-b").onclick = () => {
+  const w = getActiveWildWork();
+  if (!w) return;
+  const mode = w.modes[state.wildMode] || Object.values(w.modes)[0];
+  const m = mode && mode.models[state.b];
+  if (m && m.image) downloadDataUriPng(m.image, `${w.id}_${state.b}_${state.wildMode}.png`);
+};
+document.getElementById("btn-live-dl-a").onclick = () => {
+  const w = getActiveWildWork();
+  if (!w) return;
+  const mode = w.modes[state.wildMode] || Object.values(w.modes)[0];
+  const m = mode && mode.models[state.a];
+  if (m && m.image) downloadDataUriPng(m.image, `${w.id}_${state.a}_${state.wildMode}.png`);
+};
+document.getElementById("live-cell-size").onchange = (e) => {
+  const cs = Math.max(1, Math.min(32, Number(e.target.value) || 1));
+  const ssEl = document.getElementById("live-sample-side");
+  if (Number(ssEl.value) > cs) ssEl.value = cs >= 4 ? Math.max(2, Math.floor(cs / 2)) : cs;
+};
+document.getElementById("btn-live-recompute").onclick = () => recomputeCurrentUpload();
+["live-cell-size", "live-sample-side", "live-palette-limit"].forEach((id) => {
+  document.getElementById(id).addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); recomputeCurrentUpload(); }
+  });
+});
+document.getElementById("btn-live-delete").onclick = async () => {
+  const work = getActiveWildWork();
+  if (!state.liveConnected || !work || !work.is_upload || state.liveBusy) return;
+  state.liveBusy = true;
+  try {
+    await apiFetchJson("/api/lab/delete", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({upload_id: work.id}),
+    });
+    state.liveUploads = state.liveUploads.filter((w) => w.id !== work.id);
+    syncWildSelector();
+    selectWildWorkByKey(state.wildSelKey);
+    setLiveStatus(`Удалено: ${work.title}`);
+    renderWild();
+  } catch (err) {
+    setLiveStatus(`Ошибка удаления: ${err.message}`, "bad");
+  } finally {
+    state.liveBusy = false;
+  }
+};
+document.getElementById("btn-live-promote").onclick = async () => {
+  const work = getActiveWildWork();
+  if (!state.liveConnected || !work || !work.is_upload || state.liveBusy) return;
+  const title = window.prompt("Название работы для постоянного эталонного стенда (wild_suite.json):", work.title);
+  if (title === null) return;
+  state.liveBusy = true;
+  const btn = document.getElementById("btn-live-promote");
+  btn.disabled = true;
+  setLiveStatus("Закрепление в wild_suite.json и прогон по всем моделям…", "warn");
+  try {
+    const res = await apiFetchJson("/api/lab/promote", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        upload_id: work.id,
+        title: title.trim() || work.title,
+        bookmark: {
+          label: "Закреплённый фрагмент",
+          x: state.wildX,
+          y: state.wildY,
+          size: state.wildSize || 32,
+        },
+      }),
+    });
+    state.liveUploads = state.liveUploads.filter((w) => w.id !== res.deleted_upload_id);
+    LAB.wild.push(res.promoted_work);
+    const newKey = "w:" + (LAB.wild.length - 1);
+    syncWildSelector();
+    selectWildWorkByKey(newKey);
+    document.getElementById("wild-work").value = newKey;
+    setLiveStatus(`Закреплено в wild_suite.json (#${res.promoted_work.id} «${res.promoted_work.title}»)`, "good");
+    renderWild();
+  } catch (err) {
+    setLiveStatus(`Ошибка закрепления: ${err.message}`, "bad");
+  } finally {
+    state.liveBusy = false;
+    btn.disabled = false;
+  }
+};
+
+// Drag & Drop + Clipboard Ctrl+V upload support
+const wildSection = document.getElementById("tab-wild");
+wildSection.addEventListener("dragover", (ev) => {
+  if (!state.liveConnected) return;
+  ev.preventDefault();
+  wildSection.classList.add("drop-active");
+});
+wildSection.addEventListener("dragleave", () => wildSection.classList.remove("drop-active"));
+wildSection.addEventListener("drop", (ev) => {
+  if (!state.liveConnected) return;
+  ev.preventDefault();
+  wildSection.classList.remove("drop-active");
+  const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+  if (file) handleLiveFileUpload(file);
+});
+window.addEventListener("paste", (ev) => {
+  if (!state.liveConnected || state.liveBusy) return;
+  const items = (ev.clipboardData && ev.clipboardData.items) || [];
+  for (const item of items) {
+    if (item.type && item.type.startsWith("image/")) {
+      const f = item.getAsFile();
+      if (f) { ev.preventDefault(); handleLiveFileUpload(f); break; }
+    }
+  }
+});
+
 document.querySelectorAll(".v-btn").forEach((btn) => {
   btn.onclick = () => {
     const key = currentVerdictKey();
@@ -1114,6 +1517,7 @@ document.getElementById("curve-skip1").onchange = (e) => { state.curveSkip1 = e.
 // Keyboard shortcuts
 window.addEventListener("keydown", (e) => {
   if (["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.code === "Space") {
     e.preventDefault();
     if (state.tab === "wild") { state.wildFlip = state.wildFlip === "A" ? "B" : "A"; renderWild(); }
@@ -1150,6 +1554,7 @@ window.addEventListener("keydown", (e) => {
 
 initSelectors();
 renderAll();
+connectLiveServerIfAvailable();
 </script>
 </body>
 </html>
