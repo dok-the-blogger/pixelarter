@@ -1,0 +1,44 @@
+dataset:
+  data_dir: "datasets"
+  manifest_path: "datasets/merged/corpus-v2-v3-v4-clean1x.jsonl"
+  input_size: 64
+  target_size: 16
+  epoch_length: 5000
+  source_format: "pixelart"
+  pixelart_cache_mib: 512
+
+dataloader:
+  batch_size: 32
+  num_workers: 4
+  shuffle: true
+  persistent_workers: true
+  pin_memory: true
+  prefetch_factor: 4
+
+model:
+  name: "palette_refiner_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 64
+  num_blocks: 8
+
+training:
+  epochs: 40
+  lr: 0.0002
+  min_lr: 0.00001
+  lr_schedule: "cosine"
+  warmup_epochs: 2
+  lr_decay_start_epoch: 3
+  lr_decay_end_epoch: 40
+  loss: "structural_v5"
+  amp: "auto"
+  max_grad_norm: 1.0
+  device: "cuda"
+  save_dir: "runs/palette_refiner_stage81"
+  log_every_n_steps: 50
+  seed: 42
+
+degradation:
+  enabled: true
+  profile: "pass2_palette_v2"

@@ -408,12 +408,13 @@ class CraftFlatCoherentLoss(CraftStructuralPixelartLoss):
 
 class PaletteRefinerLoss(CraftFlatCoherentLoss):
     """
-    Stage 8 structural_v5 loss for Pass-2 palette refinement.
+    Stage 8 / 8.1 structural_v5 loss for Pass-2 palette refinement.
 
     Builds directly on CraftFlatCoherentLoss (structural_v4) with stronger palette-compactness
-    and flat-interior coherence weighting so palette-pointer outputs snap cleanly to the artwork's
-    palette without edge halo bleed or flat-fill dust, while preserving L(T, T) == 0,
-    grad L(T, T) == 0, and the exact {"pixel", "pair", "pal", "mse"} telemetry schema.
+    and flat-interior coherence weighting plus sharpened low-contrast 1px authorial detail
+    protection (`contrast_ref = 0.06`, `detail_salience_boost = 3.5`) so palette-pointer outputs
+    snap cleanly to the artwork's palette without erasing subtle 1px details, while preserving
+    L(T, T) == 0, grad L(T, T) == 0, and the exact {"pixel", "pair", "pal", "mse"} telemetry schema.
     """
 
     def __init__(
@@ -425,7 +426,8 @@ class PaletteRefinerLoss(CraftFlatCoherentLoss):
         palette_weight: float = 0.12,
         flat_coherence_weight: float = 0.10,
         flat_eps: float = 2e-4,
-        detail_salience_boost: float = 1.5,
+        detail_salience_boost: float = 3.5,
+        isolation_contrast_ref: float = 0.06,
         eps: float = 1e-3,
     ) -> None:
         super().__init__(
@@ -438,3 +440,7 @@ class PaletteRefinerLoss(CraftFlatCoherentLoss):
             detail_salience_boost=detail_salience_boost,
             eps=eps,
         )
+        self.isolation_contrast_ref = float(isolation_contrast_ref)
+
+    def _isolation_map(self, t_ok: torch.Tensor) -> torch.Tensor:
+        return true_single_pixel_isolation_map(t_ok, contrast_ref=self.isolation_contrast_ref)

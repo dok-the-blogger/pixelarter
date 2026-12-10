@@ -49,13 +49,19 @@ def rgb_to_oklab(rgb: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def extract_candidate_palette(x: torch.Tensor, palette_size: int = 32) -> torch.Tensor:
+def extract_candidate_palette(
+    x: torch.Tensor,
+    palette_size: int = 48,
+    *,
+    fine_buckets: bool = True,
+) -> torch.Tensor:
     """
     Extract a dynamic candidate RGB palette (B, K, 3) from input image/tile x (B, 3, H, W).
 
     Combines two complementary halves:
-    - First K // 2 entries: flatness-weighted dominant flat-fill anchors from 5-bit RGB buckets,
-      so clean interior fills dominate over anti-aliased edge halos.
+    - First K // 2 entries: flatness-weighted dominant flat-fill anchors (6-bit 64^3 buckets by
+      default in Stage 8.1 so adjacent subtle ramp shades never average together, or 5-bit 32^3
+      buckets when fine_buckets=False for legacy Stage 8.0 checkpoints).
     - Remaining K - K // 2 entries: iterative OKLab Farthest-Point Sampling (FPS) over all pixels,
       guaranteeing that isolated 1px specular highlights, eye glints, and rare accents are captured.
     """
@@ -67,7 +73,6 @@ def extract_candidate_palette(x: torch.Tensor, palette_size: int = 32) -> torch.
     n_pixels = h * w
     device = x_f.device
 
-    # 1. Local flatness score: exp(-12 * max_4nbr_L1_diff)
     padded = F.pad(x_f, (1, 1, 1, 1), mode="replicate")
     diff_u = (x_f - padded[:, :, :-2, 1:-1]).abs().amax(dim=1)
     diff_d = (x_f - padded[:, :, 2:, 1:-1]).abs().amax(dim=1)
@@ -79,36 +84,34 @@ def extract_candidate_palette(x: torch.Tensor, palette_size: int = 32) -> torch.
     pixels_rgb = x_f.permute(0, 2, 3, 1).reshape(b_size, n_pixels, 3)  # (B, N, 3)
     pixels_lab = rgb_to_oklab(pixels_rgb)  # (B, N, 3)
 
-    # 2. Coarse 5-bit bucket (32^3 = 32768 buckets) weighted by flatness
     k_flat = palette_size // 2
     k_fps = palette_size - k_flat
-    q = (pixels_rgb * 31.0).round().long().clamp(0, 31)
-    bucket_idx = (q[:, :, 0] << 10) | (q[:, :, 1] << 5) | q[:, :, 2]  # (B, N)
+    if fine_buckets:
+        q = (pixels_rgb * 63.0).round().long().clamp(0, 63)
+        bucket_idx = (q[:, :, 0] << 12) | (q[:, :, 1] << 6) | q[:, :, 2]
+        num_buckets = 262144
+        pixel_w = flat_w * flat_w + 1e-4
+    else:
+        q = (pixels_rgb * 31.0).round().long().clamp(0, 31)
+        bucket_idx = (q[:, :, 0] << 10) | (q[:, :, 1] << 5) | q[:, :, 2]
+        num_buckets = 32768
+        pixel_w = flat_w + 1e-4
 
-    num_buckets = 32768
     weight_acc = torch.zeros((b_size, num_buckets), device=device, dtype=torch.float32)
-    weight_acc.scatter_add_(1, bucket_idx, flat_w + 1e-4)
+    weight_acc.scatter_add_(1, bucket_idx, pixel_w)
 
     top_w, top_buckets = torch.topk(weight_acc, k=k_flat, dim=1, largest=True, sorted=True)
 
-    # Compute flatness-weighted RGB mean for each selected bucket
-    flat_anchors = torch.zeros((b_size, k_flat, 3), device=device, dtype=torch.float32)
-    # Vectorized via bucket match: (B, N, 1) == (B, 1, k_flat)
-    # Memory: B * N * 16 * 1 byte (for B=16, N=4096 -> 1 MB)
     matches = bucket_idx.unsqueeze(2) == top_buckets.unsqueeze(1)  # (B, N, k_flat)
-    w_match = matches.float() * (flat_w + 1e-4).unsqueeze(2)  # (B, N, k_flat)
+    w_match = matches.float() * pixel_w.unsqueeze(2)  # (B, N, k_flat)
     denom = w_match.sum(dim=1, keepdim=True).clamp_min(1e-8)  # (B, 1, k_flat)
     weighted_rgb = torch.einsum("bnk,bnc->bkc", w_match, pixels_rgb) / denom.transpose(1, 2)
 
-    # Fallback for empty buckets (when artwork has fewer than k_flat distinct buckets)
     fallback_rgb = weighted_rgb[:, 0:1, :].expand(-1, k_flat, -1)
     has_weight = (top_w > 0.0).unsqueeze(-1)
     flat_anchors = torch.where(has_weight, weighted_rgb, fallback_rgb)
 
-    # 3. Iterative OKLab Farthest-Point Sampling for the remaining k_fps slots
     anchors_lab = rgb_to_oklab(flat_anchors)  # (B, k_flat, 3)
-    # Initial min squared distance from every pixel to the flat anchors
-    # cdist: (B, N, k_flat)
     min_dist = torch.cdist(pixels_lab, anchors_lab, p=2).amin(dim=2)  # (B, N)
 
     fps_colors = torch.empty((b_size, k_fps, 3), device=device, dtype=torch.float32)
@@ -127,23 +130,28 @@ def extract_candidate_palette(x: torch.Tensor, palette_size: int = 32) -> torch.
 
 class PalettePointerHead(nn.Module):
     """
-    Differentiable OKLab palette pointer head with bounded residual fallback.
+    Differentiable OKLab palette pointer head with direct identity snap_gate and micro-residual.
 
-    At initialization (step 0), query_proj and residual_proj are zero-initialized and log_beta
-    is positive, so attention logits are dominated by negative OKLab distance to candidate colors.
-    This anchors step 0 near exact nearest-palette identity before spatial refinement kicks in.
+    Stage 8.1 adds a per-pixel identity bypass gate (`snap_gate_proj`) with a small rectified
+    deadzone (`relu(sigmoid(z) - 0.03) / 0.97`): already-clean plateau pixels and intentional
+    isolated 1px details close `snap_gate -> 0.0` (exact bit-for-bit identity `x_rgb`), while
+    edge halos, L-doubles, and flat-fill drift open `snap_gate -> 1.0` toward the OKLab palette.
+    Legacy Stage 8.0 checkpoints without `snap_gate_proj` run in exact v1 mode via pre-hook.
     """
 
     def __init__(
         self,
         in_channels: int,
         pointer_dim: int = 32,
-        residual_cap: float = 0.25,
+        residual_cap: float = 0.08,
+        gate_deadzone: float = 0.03,
     ):
         super().__init__()
         self.pointer_dim = pointer_dim
         self.residual_cap = float(residual_cap)
+        self.gate_deadzone = float(gate_deadzone)
         self.scale = 1.0 / math.sqrt(pointer_dim)
+        self._legacy_v1_mode = False
 
         self.query_proj = nn.Conv2d(in_channels, pointer_dim, kernel_size=1)
         nn.init.zeros_(self.query_proj.weight)
@@ -151,19 +159,35 @@ class PalettePointerHead(nn.Module):
 
         self.temp_proj = nn.Conv2d(in_channels, 1, kernel_size=1)
         nn.init.zeros_(self.temp_proj.weight)
-        nn.init.constant_(self.temp_proj.bias, -2.2)  # initial tau ~ 0.145
+        nn.init.constant_(self.temp_proj.bias, -2.2)
 
         self.res_proj = nn.Conv2d(in_channels, 3, kernel_size=1)
         nn.init.zeros_(self.res_proj.weight)
         nn.init.zeros_(self.res_proj.bias)
+
+        self.snap_gate_proj = nn.Conv2d(in_channels, 1, kernel_size=1)
+        nn.init.zeros_(self.snap_gate_proj.weight)
+        nn.init.constant_(self.snap_gate_proj.bias, -1.8)  # initial gate ~0.115 after deadzone
 
         self.key_mlp = nn.Sequential(
             nn.Linear(6, pointer_dim),
             nn.GELU(),
             nn.Linear(pointer_dim, pointer_dim),
         )
-        # softplus(3.0) ~ 3.05 -> strong initial OKLab nearest-color bias
         self.log_beta = nn.Parameter(torch.tensor(3.0, dtype=torch.float32))
+
+    def compute_snap_gate(self, features: torch.Tensor) -> torch.Tensor:
+        if self._legacy_v1_mode:
+            return torch.ones(
+                (features.shape[0], 1, features.shape[2], features.shape[3]),
+                device=features.device,
+                dtype=torch.float32,
+            )
+        raw_gate = torch.sigmoid(self.snap_gate_proj(features).float())
+        dz = self.gate_deadzone
+        if dz <= 0.0:
+            return raw_gate
+        return F.relu(raw_gate - dz) / (1.0 - dz)
 
     def forward(
         self,
@@ -171,7 +195,6 @@ class PalettePointerHead(nn.Module):
         x_rgb: torch.Tensor,
         palette_rgb: torch.Tensor,
     ) -> torch.Tensor:
-        # features: (B, C, H, W), x_rgb: (B, 3, H, W), palette_rgb: (B, K, 3)
         palette_lab = rgb_to_oklab(palette_rgb.float())  # (B, K, 3)
         x_lab = rgb_to_oklab(x_rgb.float())  # (B, 3, H, W)
 
@@ -181,28 +204,39 @@ class PalettePointerHead(nn.Module):
 
         sim = torch.einsum("bdhw,bkd->bkhw", queries.float(), keys.float()) * self.scale
 
-        # Exact OKLab L2 distance: (B, K, H, W)
         diff = x_lab.unsqueeze(1) - palette_lab.unsqueeze(-1).unsqueeze(-1)
         dist = torch.sqrt((diff * diff).sum(dim=2) + 1e-8)
 
         beta = F.softplus(self.log_beta.float())
-        tau = 0.05 + 0.95 * torch.sigmoid(self.temp_proj(features).float())
+        if self._legacy_v1_mode:
+            tau = 0.05 + 0.95 * torch.sigmoid(self.temp_proj(features).float())
+            cap = 0.25
+        else:
+            tau = 0.02 + 0.48 * torch.sigmoid(self.temp_proj(features).float())
+            cap = self.residual_cap
+
         logits = (sim - beta * dist) / tau
         probs = torch.softmax(logits, dim=1)  # (B, K, H, W)
 
         snapped = torch.einsum("bkhw,bkc->bchw", probs, palette_rgb.float())
-        delta = self.residual_cap * torch.tanh(self.res_proj(features).float())
-        return (snapped + delta).to(features.dtype)
+        delta = cap * torch.tanh(self.res_proj(features).float())
+        pal_target = snapped + delta
+        if self._legacy_v1_mode:
+            return pal_target.to(features.dtype)
+
+        snap_gate = self.compute_snap_gate(features)
+        out = x_rgb.float() + snap_gate * (pal_target - x_rgb.float())
+        return out.to(features.dtype)
 
 
 class PaletteRefinerCNN(nn.Module):
     """
-    Stage 8 Pass-2 palette-aware pixel-art refiner (palette_refiner_cnn).
+    Stage 8 / 8.1 Pass-2 palette-aware pixel-art refiner (palette_refiner_cnn).
 
-    Takes a 1x RGB image or Pass-1 output, extracts a dynamic K=32 OKLab candidate palette
-    (16 flatness-weighted flat fills + 16 OKLab FPS outliers) unless an explicit palette tensor
-    is supplied, refines spatial context with a gated residual trunk, and outputs palette-snapped
-    RGB modulated by polish_strength in [0, 1].
+    Stage 8.1 extracts a K=48 dynamic OKLab candidate palette (24 fine 6-bit flat-fill anchors +
+    24 OKLab FPS outliers) and blends its OKLab pointer target with the input pixel via a direct
+    rectified `snap_gate`, preserving clean pixels and isolated 1px accents bit-for-bit while
+    retaining `strict=True` backwards compatibility with Stage 8.0 checkpoints.
     """
 
     supports_polish_strength = True
@@ -214,9 +248,10 @@ class PaletteRefinerCNN(nn.Module):
         out_channels: int = 3,
         num_blocks: int = 16,
         head_type: str = "rgb",
-        palette_size: int = 32,
+        palette_size: int = 48,
         pointer_dim: int = 32,
-        residual_cap: float = 0.25,
+        residual_cap: float = 0.08,
+        default_polish_strength: float = 1.0,
     ):
         super().__init__()
         if num_blocks < 1:
@@ -230,6 +265,8 @@ class PaletteRefinerCNN(nn.Module):
         self.num_blocks = num_blocks
         self.head_type = head_type
         self.palette_size = palette_size
+        self.default_polish_strength = float(default_polish_strength)
+        self._legacy_v1_mode = False
 
         self.stem = nn.Sequential(
             nn.Conv2d(in_channels, base_channels, kernel_size=3, padding=1),
@@ -245,10 +282,36 @@ class PaletteRefinerCNN(nn.Module):
             pointer_dim=pointer_dim,
             residual_cap=residual_cap,
         )
+        self._register_load_state_dict_pre_hook(self._upgrade_legacy_v1_state_dict)
+
+    def _upgrade_legacy_v1_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        del local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        w_key = f"{prefix}pointer_head.snap_gate_proj.weight"
+        b_key = f"{prefix}pointer_head.snap_gate_proj.bias"
+        query_key = f"{prefix}pointer_head.query_proj.weight"
+        if query_key in state_dict and w_key not in state_dict:
+            self._legacy_v1_mode = True
+            self.pointer_head._legacy_v1_mode = True
+            state_dict[w_key] = torch.zeros_like(self.pointer_head.snap_gate_proj.weight)
+            state_dict[b_key] = torch.full_like(self.pointer_head.snap_gate_proj.bias, 20.0)
+        elif w_key in state_dict:
+            self._legacy_v1_mode = False
+            self.pointer_head._legacy_v1_mode = False
 
     def _resolve_strength(
-        self, polish_strength: float | torch.Tensor, x: torch.Tensor
+        self, polish_strength: float | torch.Tensor | None, x: torch.Tensor
     ) -> torch.Tensor:
+        if polish_strength is None:
+            polish_strength = self.default_polish_strength
         if isinstance(polish_strength, torch.Tensor):
             s = polish_strength.to(device=x.device, dtype=x.dtype)
             while s.ndim < 4:
@@ -259,12 +322,17 @@ class PaletteRefinerCNN(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        polish_strength: float | torch.Tensor = 1.0,
+        polish_strength: float | torch.Tensor | None = None,
         palette: torch.Tensor | None = None,
     ) -> torch.Tensor:
         s = self._resolve_strength(polish_strength, x)
         if palette is None:
-            cand_palette = extract_candidate_palette(x, palette_size=self.palette_size)
+            if self._legacy_v1_mode:
+                cand_palette = extract_candidate_palette(x, palette_size=32, fine_buckets=False)
+            else:
+                cand_palette = extract_candidate_palette(
+                    x, palette_size=self.palette_size, fine_buckets=True
+                )
         else:
             cand_palette = palette.to(device=x.device, dtype=torch.float32).clamp(0.0, 1.0)
             if cand_palette.ndim == 2:
@@ -276,4 +344,7 @@ class PaletteRefinerCNN(nn.Module):
         feat = self.fuse(feat)
 
         refined = self.pointer_head(feat, x, cand_palette)
-        return x + s * (refined - x)
+        out = x + s * (refined - x)
+        if not self.training and not self._legacy_v1_mode:
+            out = out.clamp(0.0, 1.0)
+        return out
