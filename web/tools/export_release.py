@@ -19,7 +19,11 @@ from webgpu_graph import bound_concat_inputs, validate_webgpu_graph
 from pixelarter.config import ModelConfig, load_config
 from pixelarter.inference.checkpoint import load_checkpoint
 from pixelarter.models.factory import build_model
-from pixelarter.models.palette_refiner import PaletteRefinerCNN, extract_candidate_palette
+from pixelarter.models.palette_refiner import (
+    PaletteRefinerCNN,
+    extract_candidate_palette,
+    extract_stage82_candidate_palette,
+)
 
 
 class CenterCropModel(torch.nn.Module):
@@ -53,7 +57,7 @@ class PolishedCenterCropModel(torch.nn.Module):
 
 
 class PaletteRefinerCenterCrop(torch.nn.Module):
-    """Wrap PaletteRefinerCNN with external `palette` [1, K, 3] and `polish` [1, 1, 1, 1]."""
+    """Wrap PaletteRefinerCNN with external `palette` [1, K, C] and `polish` [1, 1, 1, 1]."""
 
     def __init__(self, model: PaletteRefinerCNN, target_size: int) -> None:
         super().__init__()
@@ -132,6 +136,18 @@ def _resolve_model_spec(
     raise ValueError("Checkpoint has no saved configuration; provide --config or --model-name")
 
 
+def _build_sample_palette(
+    sample: torch.Tensor,
+    *,
+    palette_version: int,
+    palette_size: int,
+    fine_buckets: bool,
+) -> torch.Tensor:
+    if palette_version >= 2:
+        return extract_stage82_candidate_palette(sample, palette_size=palette_size)
+    return extract_candidate_palette(sample, palette_size=palette_size, fine_buckets=fine_buckets)
+
+
 def _assert_onnx_close(
     session: ort.InferenceSession, feeds: dict[str, np.ndarray], expected: np.ndarray
 ) -> float:
@@ -150,6 +166,7 @@ def _verify_sample_parity(
     supports_polish: bool,
     default_polish: float,
     requires_palette: bool,
+    palette_version: int,
     palette_size: int,
     fine_buckets: bool,
 ) -> float:
@@ -157,7 +174,12 @@ def _verify_sample_parity(
         return _assert_onnx_close(session, {"input": sample.numpy()}, wrapper(sample).numpy())
 
     pal = (
-        extract_candidate_palette(sample, palette_size=palette_size, fine_buckets=fine_buckets)
+        _build_sample_palette(
+            sample,
+            palette_version=palette_version,
+            palette_size=palette_size,
+            fine_buckets=fine_buckets,
+        )
         if requires_palette
         else None
     )
@@ -185,6 +207,7 @@ def _verify_onnx_parity(
     supports_polish: bool = False,
     default_polish: float = 1.0,
     requires_palette: bool = False,
+    palette_version: int = 1,
     palette_size: int = 48,
     fine_buckets: bool = True,
 ) -> float:
@@ -215,6 +238,7 @@ def _verify_onnx_parity(
                 supports_polish=supports_polish,
                 default_polish=default_polish,
                 requires_palette=requires_palette,
+                palette_version=palette_version,
                 palette_size=palette_size,
                 fine_buckets=fine_buckets,
             )
@@ -261,12 +285,19 @@ def export_checkpoint(
     is_palette_refiner = isinstance(model, PaletteRefinerCNN)
     supports_polish = bool(getattr(model, "supports_polish_strength", False))
     default_polish = float(getattr(model, "default_polish_strength", 1.0))
+    palette_version = int(getattr(model, "_palette_version", 1)) if is_palette_refiner else 0
+    palette_channels = int(getattr(model, "palette_channels", 3)) if is_palette_refiner else 0
     palette_size = (
         32
         if is_palette_refiner and getattr(model, "_legacy_v1_mode", False)
         else int(getattr(model, "palette_size", 48))
     )
     fine_buckets = bool(is_palette_refiner and not getattr(model, "_legacy_v1_mode", False))
+    palette_mode = (
+        "global_exact_v2"
+        if palette_version >= 2
+        else ("local_bucket_v1" if fine_buckets else "local_bucket_v0")
+    )
 
     wrapper: torch.nn.Module
     if is_palette_refiner:
@@ -287,8 +318,11 @@ def export_checkpoint(
         onnx_path = tmp / "model.onnx"
         with torch.no_grad():
             if is_palette_refiner:
-                sample_palette = extract_candidate_palette(
-                    sample_x, palette_size=palette_size, fine_buckets=fine_buckets
+                sample_palette = _build_sample_palette(
+                    sample_x,
+                    palette_version=palette_version,
+                    palette_size=palette_size,
+                    fine_buckets=fine_buckets,
                 )
                 torch.onnx.export(
                     wrapper,
@@ -331,6 +365,7 @@ def export_checkpoint(
                 supports_polish=supports_polish,
                 default_polish=default_polish,
                 requires_palette=is_palette_refiner,
+                palette_version=palette_version,
                 palette_size=palette_size,
                 fine_buckets=fine_buckets,
             )
@@ -358,6 +393,8 @@ def export_checkpoint(
             **(
                 {
                     "palette_size": palette_size,
+                    "palette_channels": palette_channels,
+                    "palette_mode": palette_mode,
                     "palette_fine_buckets": fine_buckets,
                 }
                 if is_palette_refiner
@@ -443,6 +480,8 @@ def build_cascade_config(
                 "default_polish": float(pass2_config.get("default_polish", 1.0)),
                 "requires_palette": bool(pass2_config.get("requires_palette", True)),
                 "palette_size": int(pass2_config.get("palette_size", 48)),
+                "palette_channels": int(pass2_config.get("palette_channels", 3)),
+                "palette_mode": str(pass2_config.get("palette_mode", "local_bucket_v1")),
                 "palette_fine_buckets": bool(pass2_config.get("palette_fine_buckets", True)),
                 "onnx_opset": int(pass2_config.get("onnx_opset", 17)),
                 "webgpu_max_concat_inputs": int(pass2_config.get("webgpu_max_concat_inputs", 0)),

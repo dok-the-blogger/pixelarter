@@ -20,9 +20,23 @@ from webgpu_graph import (
 from pixelarter.config import ModelConfig
 from pixelarter.models import is_polish_param_name
 from pixelarter.models.factory import build_model
-from pixelarter.models.palette_refiner import extract_candidate_palette
+from pixelarter.models.palette_refiner import (
+    extract_candidate_palette,
+    extract_global_canvas_palette,
+    extract_stage82_candidate_palette,
+)
 
 PALETTE_EXTRACTOR_JS = Path(__file__).resolve().parents[1] / "space" / "palette-extractor.mjs"
+
+
+def _strip_stage82_meta_keys(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Build a Stage 8.1 (v1, K=48, 3-channel) state_dict by omitting Stage 8.2 meta_*_proj keys."""
+    return {
+        k: v.clone()
+        for k, v in state_dict.items()
+        if not k.startswith("pointer_head.meta_key_proj.")
+        and not k.startswith("pointer_head.meta_logit_proj.")
+    }
 
 
 @pytest.mark.parametrize("count", [4, 16, 17])
@@ -158,7 +172,7 @@ def test_polished_gated_cnn_exports_optional_polish_input_for_webgpu(tmp_path: P
     assert not np.allclose(out_s0, out_s1, atol=1e-3)
 
 
-def test_palette_refiner_cnn_exports_webgpu_safe_with_external_palette(tmp_path: Path) -> None:
+def test_palette_refiner_cnn_stage82_and_stage81_export_webgpu_safe(tmp_path: Path) -> None:
     torch.manual_seed(17)
     cfg = ModelConfig(name="palette_refiner_cnn", base_channels=16, num_blocks=2)
     model = build_model(cfg).eval()
@@ -166,12 +180,13 @@ def test_palette_refiner_cnn_exports_webgpu_safe_with_external_palette(tmp_path:
         for p in model.parameters():
             p.normal_(0.0, 0.15)
 
-    ckpt_path = tmp_path / "stage81_weights.pth"
-    torch.save(model.state_dict(), ckpt_path)
-    out_dir = tmp_path / "export_stage81"
-    result = export_checkpoint(
-        ckpt_path,
-        out_dir,
+    # 1. Stage 8.2 (v2, K=64, 5-channel [R, G, B, global_conf, local_conf])
+    ckpt_v2 = tmp_path / "stage82_weights.pth"
+    torch.save(model.state_dict(), ckpt_v2)
+    out_v2 = tmp_path / "export_stage82"
+    res_v2 = export_checkpoint(
+        ckpt_v2,
+        out_v2,
         model_name="palette_refiner_cnn",
         base_channels=16,
         num_blocks=2,
@@ -179,13 +194,46 @@ def test_palette_refiner_cnn_exports_webgpu_safe_with_external_palette(tmp_path:
         target_size=16,
         epochs_completed=40,
     )
-    assert result["model"]["name"] == "palette_refiner_cnn"
-    assert result["requires_palette"] is True
-    assert result["palette_size"] == 48
-    assert result["palette_fine_buckets"] is True
-    assert result["webgpu_max_concat_inputs"] <= MAX_CONCAT_INPUTS
-    assert result["forbidden_webgpu_ops"] == []
-    assert result["synthetic_cpu_check_max_abs_error"] <= 1e-5
+    assert res_v2["model"]["name"] == "palette_refiner_cnn"
+    assert res_v2["requires_palette"] is True
+    assert res_v2["palette_size"] == 64
+    assert res_v2["palette_channels"] == 5
+    assert res_v2["palette_mode"] == "global_exact_v2"
+    assert res_v2["webgpu_max_concat_inputs"] <= MAX_CONCAT_INPUTS
+    assert res_v2["forbidden_webgpu_ops"] == []
+    assert res_v2["synthetic_cpu_check_max_abs_error"] <= 1e-5
+
+    sess_v2 = ort.InferenceSession(str(out_v2 / "model.onnx"), providers=["CPUExecutionProvider"])
+    canvas_f = _build_parity_canvases(24, 28)["gradient"]
+    gp = extract_global_canvas_palette(canvas_f)
+    tile = torch.from_numpy(_extract_reflect_tile(canvas_f, 0, 0, 64, 16)[None])
+    with torch.no_grad():
+        pal_v2 = extract_stage82_candidate_palette(tile, palette_size=64, global_palette=gp)
+        pt_out = model(tile, polish_strength=1.0, palette=pal_v2)[:, :, 24:40, 24:40].clamp(0, 1).numpy()
+    (ort_out,) = sess_v2.run(["output"], {"input": tile.numpy(), "palette": pal_v2.numpy()})
+    np.testing.assert_allclose(ort_out, pt_out, rtol=1e-5, atol=1e-5)
+
+    # 2. Legacy Stage 8.1 (v1, K=48, 3-channel [R, G, B])
+    ckpt_v1 = tmp_path / "stage81_weights.pth"
+    torch.save(_strip_stage82_meta_keys(model.state_dict()), ckpt_v1)
+    out_v1 = tmp_path / "export_stage81"
+    res_v1 = export_checkpoint(
+        ckpt_v1,
+        out_v1,
+        model_name="palette_refiner_cnn",
+        base_channels=16,
+        num_blocks=2,
+        input_size=64,
+        target_size=16,
+        epochs_completed=40,
+    )
+    assert res_v1["palette_size"] == 48
+    assert res_v1["palette_channels"] == 3
+    assert res_v1["palette_mode"] == "local_bucket_v1"
+    assert res_v1["palette_fine_buckets"] is True
+    assert res_v1["webgpu_max_concat_inputs"] <= MAX_CONCAT_INPUTS
+    assert res_v1["forbidden_webgpu_ops"] == []
+    assert res_v1["synthetic_cpu_check_max_abs_error"] <= 1e-5
 
     cascade_cfg = build_cascade_config(
         {
@@ -199,11 +247,17 @@ def test_palette_refiner_cnn_exports_webgpu_safe_with_external_palette(tmp_path:
             "webgpu_max_concat_inputs": 0,
             "synthetic_cpu_check_max_abs_error": 1e-7,
         },
-        result,
+        res_v2,
+        cascade_id="stage7-plus-stage82-pass2",
+        display_name="Stage 7 → Stage 8.2 Two-Pass Cascade",
+        pass2_label="stage82-pass2-refiner64x8",
     )
     assert cascade_cfg["pipeline"] == "two_pass_cascade"
     assert len(cascade_cfg["passes"]) == 2
     assert cascade_cfg["passes"][1]["requires_palette"] is True
+    assert cascade_cfg["passes"][1]["palette_size"] == 64
+    assert cascade_cfg["passes"][1]["palette_channels"] == 5
+    assert cascade_cfg["passes"][1]["palette_mode"] == "global_exact_v2"
 
 
 def _run_js_palette_batch(patches: list[np.ndarray], tmp_path: Path) -> list[np.ndarray]:
@@ -316,7 +370,7 @@ def _run_stage2_pair(
 
 
 def test_two_pass_cascade_pytorch_vs_js_onnx_end_to_end_parity(tmp_path: Path) -> None:
-    """Golden parity test: full-canvas 2-pass PyTorch cascade vs JS extractCandidatePalette + ONNX."""
+    """Golden Stage 8.1 parity test: full-canvas 2-pass PyTorch cascade vs JS extractCandidatePalette + ONNX."""
     torch.manual_seed(2026)
     pass1 = build_model(ModelConfig(name="polished_gated_cnn", base_channels=16, num_blocks=2)).eval()
     pass2 = build_model(ModelConfig(name="palette_refiner_cnn", base_channels=16, num_blocks=2)).eval()
@@ -327,9 +381,12 @@ def test_two_pass_cascade_pytorch_vs_js_onnx_end_to_end_parity(tmp_path: Path) -
         for p in pass2.parameters():
             p.normal_(0.0, 0.15)
 
+    v1_state = _strip_stage82_meta_keys(pass2.state_dict())
+    pass2.load_state_dict(v1_state, strict=True)
+
     p1_ckpt, p2_ckpt = tmp_path / "p1.pth", tmp_path / "p2.pth"
     torch.save(pass1.state_dict(), p1_ckpt)
-    torch.save(pass2.state_dict(), p2_ckpt)
+    torch.save(v1_state, p2_ckpt)
 
     p1_dir, p2_dir = tmp_path / "export_p1", tmp_path / "export_p2"
     export_checkpoint(

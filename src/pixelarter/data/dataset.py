@@ -1,13 +1,21 @@
 import random
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import torch
 import torchvision.transforms.functional as F
 from PIL import Image
 from torch.utils.data import Dataset
 
+from pixelarter.models.palette_refiner import (
+    build_single_tile_stage82_palette,
+    extract_global_canvas_palette,
+)
+
 from .degradations import DegradationPipeline, bilinear_round_trip, reflect_coords
 from .indexed import (
+    GLOBAL_PALETTE_DROPOUT_PROB,
     SPARSE_REPLACEMENT_ANCHOR_PROB,
     IndexedPixelartDataset,
     _hwc_uint8_to_tensor,
@@ -68,6 +76,11 @@ class PixelartDataset(Dataset):
         self.input_size = self.cfg.input_size
         self.target_size = self.cfg.target_size
         self.epoch_length = self.cfg.epoch_length
+        self._return_candidate_palette = False
+        self._candidate_palette_size = 64
+        self._teacher_cache: Any = None
+        self._teacher_mix_prob = 0.38
+
         source_format = getattr(config, "source_format", "auto")
         if source_format not in {"auto", "pixelart", "raster"}:
             raise ValueError(f"Unknown dataset source_format: {source_format!r}")
@@ -79,7 +92,10 @@ class PixelartDataset(Dataset):
             source_format == "auto"
             and (
                 has_manifest
-                or (self.data_dir.is_dir() and next(pixelart_files(self.data_dir), None) is not None)
+                or (
+                    self.data_dir.is_dir()
+                    and next(pixelart_files(self.data_dir), None) is not None
+                )
             )
         ):
             self.indexed_dataset = IndexedPixelartDataset(config, degradation_config)
@@ -98,6 +114,18 @@ class PixelartDataset(Dataset):
             raise ValueError(
                 f"No training images found in {self.data_dir} (source_format={source_format})"
             )
+
+    def enable_candidate_palette(self, palette_size: int = 64) -> None:
+        self._return_candidate_palette = True
+        self._candidate_palette_size = int(palette_size)
+        if self.indexed_dataset is not None:
+            self.indexed_dataset.enable_candidate_palette(palette_size=palette_size)
+
+    def set_pass1_teacher_cache(self, cache: Any, *, real_mix_prob: float = 0.38) -> None:
+        self._teacher_cache = cache
+        self._teacher_mix_prob = float(real_mix_prob)
+        if self.indexed_dataset is not None:
+            self.indexed_dataset.set_pass1_teacher_cache(cache, real_mix_prob=real_mix_prob)
 
     def __len__(self):
         return self.epoch_length
@@ -129,7 +157,44 @@ class PixelartDataset(Dataset):
                 left = random.randint(l_lo, l_hi)
         return replacements, top, left
 
-    def _get_reflect_mcu_item(self, img: Image.Image) -> tuple:
+    def _build_palette_conditioned_raster_item(
+        self,
+        path: Path,
+        img: Image.Image,
+        arr: np.ndarray,
+        ys: np.ndarray,
+        xs: np.ndarray,
+        replacements,
+        target_t: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        teacher_entry = (
+            self._teacher_cache.get(path)
+            if (self._teacher_cache is not None and random.random() < self._teacher_mix_prob)
+            else None
+        )
+        if teacher_entry is not None:
+            pass1_u8, global_pal = teacher_entry
+            input_rgb = pass1_u8[np.ix_(ys, xs)].copy()
+        else:
+            if replacements:
+                deg_work = arr.copy()
+                for ry, rx, new_rgb in replacements:
+                    deg_work[ry, rx] = new_rgb
+            elif not self.pipeline.cfg.enabled:
+                deg_work = arr
+            else:
+                deg_work = np.asarray(self.pipeline.apply(img), dtype=np.uint8)
+            input_rgb = deg_work[np.ix_(ys, xs)].copy()
+            global_pal = extract_global_canvas_palette(deg_work)
+        use_global = None if random.random() < GLOBAL_PALETTE_DROPOUT_PROB else global_pal
+        cand_np = build_single_tile_stage82_palette(
+            input_rgb,
+            palette_size=self._candidate_palette_size,
+            global_palette=use_global,
+        )
+        return _hwc_uint8_to_tensor(input_rgb), target_t, torch.from_numpy(cand_np)
+
+    def _get_reflect_mcu_item(self, path: Path, img: Image.Image) -> tuple:
         arr = np.asarray(img)
         h, w, _ = arr.shape
         sparse_prob = self.pipeline.sparse_replacement_prob()
@@ -142,6 +207,15 @@ class PixelartDataset(Dataset):
         ys = _raster_reflect_axis(h, self.input_size, self.target_size, anchor_y)
         xs = _raster_reflect_axis(w, self.input_size, self.target_size, anchor_x)
         clean_rgb = arr[np.ix_(ys, xs)].copy()
+        start = (self.input_size - self.target_size) // 2
+        center = slice(start, start + self.target_size)
+        target_t = _hwc_uint8_to_tensor(clean_rgb[center, center])
+
+        if self._return_candidate_palette:
+            return self._build_palette_conditioned_raster_item(
+                path, img, arr, ys, xs, replacements, target_t
+            )
+
         if replacements:
             deg_work = arr.copy()
             for ry, rx, new_rgb in replacements:
@@ -150,28 +224,32 @@ class PixelartDataset(Dataset):
         else:
             reduced_size = self.pipeline.sample_rescale_size((w, h))
             if reduced_size is not None:
-                resampled = self.pipeline.degrade_rescaled_work(bilinear_round_trip(img, reduced_size))
+                resampled = self.pipeline.degrade_rescaled_work(
+                    bilinear_round_trip(img, reduced_size)
+                )
                 input_rgb = np.asarray(resampled)[np.ix_(ys, xs)].copy()
             else:
                 cy0, cy1 = mcu_subwindow_bounds(ys, h)
                 cx0, cx1 = mcu_subwindow_bounds(xs, w)
-                deg_sub = np.asarray(self.pipeline.apply_local(Image.fromarray(arr[cy0:cy1, cx0:cx1])))
+                deg_sub = np.asarray(
+                    self.pipeline.apply_local(Image.fromarray(arr[cy0:cy1, cx0:cx1]))
+                )
                 input_rgb = deg_sub[np.ix_(ys - cy0, xs - cx0)].copy()
-        start = (self.input_size - self.target_size) // 2
-        center = slice(start, start + self.target_size)
-        return _hwc_uint8_to_tensor(input_rgb), _hwc_uint8_to_tensor(clean_rgb[center, center])
+        return _hwc_uint8_to_tensor(input_rgb), target_t
 
     def __getitem__(self, idx):
         if self.indexed_dataset is not None:
             sample = self.indexed_dataset[idx]
+            if self._return_candidate_palette:
+                return sample["input_rgb"], sample["target_rgb"], sample["candidate_palette"]
             return sample["input_rgb"], sample["target_rgb"]
 
         path = random.choice(self.image_paths)
         with Image.open(path) as source:
             img = source.convert("RGB")
 
-        if self.pipeline.uses_reflect_mcu_context():
-            return self._get_reflect_mcu_item(img)
+        if self.pipeline.uses_reflect_mcu_context() or self._return_candidate_palette:
+            return self._get_reflect_mcu_item(path, img)
 
         w, h = max(img.width, self.input_size), max(img.height, self.input_size)
         replacements, top, left = self._sample_sparse_crop(img, w, h)

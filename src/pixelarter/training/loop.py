@@ -23,11 +23,18 @@ from .structural_loss import (
     PaletteRefinerLoss,
     StructuralPixelartLoss,
 )
+from .teacher_cache import (
+    Pass1TeacherCache,
+    is_pass1_teacher_checkpoint,
+    load_pass1_teacher,
+)
 
 LATEST_CHECKPOINT = "latest_model.pth"
 TRAINING_METRICS_FILE = "training_metrics.json"
 SELF_REFINE_EVERY_N_STEPS = 4
 SELF_REFINE_IDEMPOTENCY_WEIGHT = 0.15
+EXACT_SETTLED_PRESERVATION_WEIGHT = 0.25
+TEACHER_REFRESH_EVERY_N_EPOCHS = 4
 
 
 def cosine_lr(training: TrainingConfig, epoch: int) -> float:
@@ -88,10 +95,16 @@ def _build_dataloader(
     dataset: PixelartDataset,
     dataloader_cfg: DataLoaderConfig,
     device: torch.device,
+    *,
+    has_refreshing_teacher: bool = False,
 ) -> tuple[DataLoader, bool]:
     use_workers = dataloader_cfg.num_workers > 0
     pin_memory = bool(getattr(dataloader_cfg, "pin_memory", True) and device.type == "cuda")
-    persistent = bool(getattr(dataloader_cfg, "persistent_workers", True) and use_workers)
+    persistent = bool(
+        getattr(dataloader_cfg, "persistent_workers", True)
+        and use_workers
+        and not has_refreshing_teacher
+    )
     prefetch = getattr(dataloader_cfg, "prefetch_factor", 4) if use_workers else None
     loader = DataLoader(
         dataset,
@@ -354,11 +367,15 @@ def _build_second_pass_input(
     *,
     use_amp: bool,
     amp_dtype: torch.dtype | None,
+    palettes: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run detached Pass 1 at s=1.0, quantize to 8-bit RGB, and reflect outer context rim."""
     with torch.no_grad():
         with torch.amp.autocast(device_type=inputs.device.type, dtype=amp_dtype, enabled=use_amp):
-            pass1 = model(inputs, polish_strength=1.0)
+            if palettes is not None:
+                pass1 = model(inputs, polish_strength=1.0, palette=palettes)
+            else:
+                pass1 = model(inputs, polish_strength=1.0)
         pass1_q = (pass1.float().clamp(0.0, 1.0) * 255.0).round().div_(255.0)
         _, _, h, w = pass1_q.shape
         rim = min(8, (min(h, w) - 1) // 4)
@@ -379,6 +396,21 @@ def _settled_idempotency_penalty(
     )
     return (
         SELF_REFINE_IDEMPOTENCY_WEIGHT * (settled * (cropped_pass2 - cropped_pass1_q).abs()).mean()
+    )
+
+
+def _exact_settled_penalty(
+    cropped_pred: torch.Tensor,
+    center_input: torch.Tensor,
+    targets: torch.Tensor,
+) -> torch.Tensor:
+    """Drive snap_gate -> 0 on pixels where the Pass-1 input already equals ground truth (<0.5 LSB)."""
+    exact_settled = (
+        (center_input - targets).abs().amax(dim=1, keepdim=True) < (0.5 / 255.0)
+    ).to(dtype=cropped_pred.dtype)
+    return (
+        EXACT_SETTLED_PRESERVATION_WEIGHT
+        * (exact_settled * (cropped_pred - center_input).abs()).mean()
     )
 
 
@@ -403,9 +435,17 @@ def _run_epoch(
     comp_sums: dict[str, float] = {}
     use_amp = amp_dtype is not None
     uses_polish = bool(getattr(model, "supports_polish_strength", False))
+    uses_global_pal = bool(getattr(model, "uses_global_canvas_palette", False))
     uses_self_refine = uses_polish and isinstance(structural_criterion, CraftFlatCoherentLoss)
+    uses_exact_settled = uses_global_pal and isinstance(structural_criterion, PaletteRefinerLoss)
     progress_bar = tqdm(dataloader, desc=epoch_desc)
-    for i, (inputs, targets) in enumerate(progress_bar):
+    for i, batch in enumerate(progress_bar):
+        if len(batch) == 3:
+            inputs, targets, palettes = batch
+            palettes = palettes.to(device, non_blocking=non_blocking)
+        else:
+            inputs, targets = batch
+            palettes = None
         inputs = inputs.to(device, non_blocking=non_blocking)
         targets = targets.to(device, non_blocking=non_blocking)
         _, _, in_h, in_w = inputs.shape
@@ -416,11 +456,17 @@ def _run_epoch(
         do_second_pass = uses_self_refine and (
             (i + 1) % SELF_REFINE_EVERY_N_STEPS == 0 or (len(dataloader) == 1 and i == 0)
         )
+        run_self_step = uses_self_refine and (i + 1) % SELF_REFINE_EVERY_N_STEPS == 0
         active_inputs = (
-            _build_second_pass_input(model, inputs, use_amp=use_amp, amp_dtype=amp_dtype)
-            if (uses_self_refine and (i + 1) % SELF_REFINE_EVERY_N_STEPS == 0)
+            _build_second_pass_input(
+                model, inputs, use_amp=use_amp, amp_dtype=amp_dtype, palettes=palettes
+            )
+            if run_self_step
             else inputs
         )
+        # Keep the global-conditioned candidate palette on self-refine steps too so g(g(x))
+        # tests idempotency under the same full-canvas palette prior as Wild f(f(x)).
+        active_palettes = palettes
 
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
@@ -428,7 +474,10 @@ def _run_epoch(
                 s_batch = _sample_batch_polish_strength(
                     active_inputs, targets, in_hs, in_ws, th, tw
                 )
-                outputs = model(active_inputs, polish_strength=s_batch)
+                if active_palettes is not None:
+                    outputs = model(active_inputs, polish_strength=s_batch, palette=active_palettes)
+                else:
+                    outputs = model(active_inputs, polish_strength=s_batch)
             else:
                 outputs = model(active_inputs)
 
@@ -439,9 +488,11 @@ def _run_epoch(
 
         if structural_criterion is not None:
             loss, batch_comps = structural_criterion.forward_with_components(cropped, targets)
+            crop_in = active_inputs[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
             if do_second_pass and active_inputs is not inputs:
-                crop1_q = active_inputs[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
-                loss = loss + _settled_idempotency_penalty(cropped, crop1_q, targets)
+                loss = loss + _settled_idempotency_penalty(cropped, crop_in, targets)
+            elif uses_exact_settled:
+                loss = loss + _exact_settled_penalty(cropped, crop_in, targets)
             for k, v in batch_comps.items():
                 comp_sums[k] = comp_sums.get(k, 0.0) + v
         else:
@@ -616,23 +667,75 @@ def _prepare_model_and_params(
     seed: int | None,
     resume_from: str | Path | None,
     resolved_init: str | Path | None,
-) -> tuple[nn.Module, list[nn.Parameter]]:
+) -> tuple[nn.Module, list[nn.Parameter], Pass1TeacherCache | None]:
     model = build_model(config.model)
+    teacher_cache: Pass1TeacherCache | None = None
+
     if resolved_init is not None:
-        _apply_init_weights(model, resolved_init)
+        peek_init = load_checkpoint(resolved_init)
+        if is_pass1_teacher_checkpoint(peek_init, config.model.name):
+            del peek_init
+            teacher, t_win, t_tgt = load_pass1_teacher(
+                resolved_init,
+                default_input_size=config.dataset.input_size,
+                default_target_size=config.dataset.target_size,
+            )
+            teacher_cache = Pass1TeacherCache(
+                teacher,
+                [],
+                window=t_win,
+                target=t_tgt,
+            )
+        else:
+            del peek_init
+            _apply_init_weights(model, resolved_init)
     elif hasattr(model, "freeze_base") and resume_from is not None:
         peek = load_checkpoint(resume_from)
         opt_groups = peek.get("optimizer_state_dict", {}).get("param_groups", [])
         if opt_groups and len(opt_groups[0].get("params", [])) < sum(1 for _ in model.parameters()):
             model.freeze_base()
         del peek
+
     model = model.to(device)
     if seed is not None:
         _seed_rng(seed, device)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     if not trainable_params:
         raise ValueError("Model has no trainable parameters (all requires_grad are False)")
-    return model, trainable_params
+    return model, trainable_params, teacher_cache
+
+
+def _attach_teacher_cache_to_dataset(
+    dataset: PixelartDataset,
+    model: nn.Module,
+    teacher_cache: Pass1TeacherCache | None,
+    teacher_from: str | Path | None,
+    config: Config,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+) -> Pass1TeacherCache | None:
+    if teacher_cache is None and teacher_from is not None:
+        teacher, t_win, t_tgt = load_pass1_teacher(
+            teacher_from,
+            default_input_size=config.dataset.input_size,
+            default_target_size=config.dataset.target_size,
+        )
+        teacher_cache = Pass1TeacherCache(teacher, [], window=t_win, target=t_tgt)
+    if getattr(model, "uses_global_canvas_palette", False):
+        dataset.enable_candidate_palette(palette_size=int(getattr(model, "palette_size", 64)))
+    if teacher_cache is not None:
+        teacher_cache.image_paths = list(dataset.image_paths)
+        print(
+            f"Populating Pass-1 teacher cache across {len(teacher_cache.image_paths)} work(s)..."
+        )
+        t_cache0 = time.perf_counter()
+        teacher_cache.populate_all(device, amp_dtype=amp_dtype)
+        dataset.set_pass1_teacher_cache(teacher_cache, real_mix_prob=0.38)
+        print(
+            f"Pass-1 teacher cache ready ({len(teacher_cache)} work(s) in "
+            f"{time.perf_counter() - t_cache0:.2f}s)."
+        )
+    return teacher_cache
 
 
 def train_loop(
@@ -640,6 +743,7 @@ def train_loop(
     *,
     resume_from: str | Path | None = None,
     init_from: str | Path | None = None,
+    teacher_from: str | Path | None = None,
 ):
     resolved_init = (
         init_from if init_from is not None else getattr(config.training, "init_weights", None)
@@ -654,11 +758,9 @@ def train_loop(
         _seed_rng(seed, device)
 
     dataset = PixelartDataset(config.dataset, config.degradation)
-    dataloader, pin_memory = _build_dataloader(dataset, config.dataloader, device)
-    model, trainable_params = _prepare_model_and_params(
+    model, trainable_params, teacher_cache = _prepare_model_and_params(
         config, device, seed, resume_from, resolved_init
     )
-
     optimizer = torch.optim.Adam(trainable_params, lr=config.training.lr)
     criterion, structural_criterion = _build_criterion(config, device)
     checkpoint_path = Path(config.training.save_dir) / LATEST_CHECKPOINT
@@ -669,6 +771,17 @@ def train_loop(
         return
 
     amp_dtype, scaler = _init_amp(config, device, resume_from, saved_training, scaler_state)
+    teacher_cache = _attach_teacher_cache_to_dataset(
+        dataset, model, teacher_cache, teacher_from, config, device, amp_dtype
+    )
+
+    dataloader, pin_memory = _build_dataloader(
+        dataset,
+        config.dataloader,
+        device,
+        has_refreshing_teacher=(teacher_cache is not None),
+    )
+
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     run_config = _finalize_run_config(config, optimizer, amp_dtype, resume_from, resolved_init)
 
@@ -683,6 +796,14 @@ def train_loop(
 
     print(f"Starting training on {device} (amp={amp_dtype or 'float32'})...")
     for epoch in range(start_epoch, config.training.epochs):
+        if (
+            teacher_cache is not None
+            and epoch > start_epoch
+            and epoch % TEACHER_REFRESH_EVERY_N_EPOCHS == 0
+        ):
+            refreshed = teacher_cache.refresh_shard(device, fraction=0.25, amp_dtype=amp_dtype)
+            print(f"Refreshed Pass-1 teacher shard ({refreshed} work(s)) before epoch {epoch + 1}.")
+
         _synchronize_if_cuda(device)
         epoch_t0 = time.perf_counter()
         if config.training.lr_schedule == "cosine":
@@ -746,5 +867,6 @@ def train_loop(
             scaler=scaler,
         )
     print(
-        f"Training complete. Session: {session_seconds:.2f}s, Cumulative: {base_cumulative + session_seconds:.2f}s."
+        f"Training complete. Session: {session_seconds:.2f}s, "
+        f"Cumulative: {base_cumulative + session_seconds:.2f}s."
     )
