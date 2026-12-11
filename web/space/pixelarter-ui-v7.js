@@ -699,16 +699,21 @@ function createCascadeEngine(hooks={}){
   return err;
  }
  async function runInference({width,height,rgba,backendChoice,isCancelled=()=>false}){
+  if(isCancelled())throw cancelErr();
   const passes=getPasses(cfg);
   const selectedInfo=backendChoice==="wasm"?(await loadRuntime(),{selected:"wasm",provider:"WASM CPU"}):await verifyBackends(false);
+  if(isCancelled())throw cancelErr();
   if(backendChoice==="webgpu"&&selectedInfo.selected!=="webgpu"){
    throw new Error("WebGPU verification failed. See Backend verification, or choose Auto to restore on CPU.");
   }
-  if(isCancelled())throw cancelErr();
   const selected=selectedInfo.selected;
   const provider=selectedInfo.provider;
   const sessions=[];
-  for(const pass of passes)sessions.push(await getBackend(selected,pass.id));
+  for(const pass of passes){
+   if(isCancelled())throw cancelErr();
+   sessions.push(await getBackend(selected,pass.id));
+  }
+  if(isCancelled())throw cancelErr();
   const extractor=createPaletteExtractor(Math.max(...passes.map(p=>p.input_size*p.input_size)));
   const stats={visible:0,changed:0,changedByOne:0,absSum:0,maxDelta:0,tiles:0,milliseconds:0,activeTiles:0};
   let currentCanvas=new Float32Array(width*height*3);
@@ -808,7 +813,7 @@ function workerBootstrapMain(workerSelf,customImportOrt){
     return;
    }
    if(msg.type==="cancel"){
-    cancelledRunId=activeRunId;
+    cancelledRunId=msg.runId||activeRunId;
     return;
    }
    if(msg.type==="verify_backends"){
@@ -883,32 +888,89 @@ function createCascadeDispatcher(options={}){
  });
  const importOrt=options.importOrt;
 
+ let cachedModelBuffers=null;
  let modelBuffersPromise=null;
  let worker=null,workerReady=null,workerDisabled=false,nextReqId=1;
  const pendingReqs=new Map();
  let mainEngine=null,mainRunSeq=0,mainActiveRun=0,mainCancelledRun=0;
+ let activeInferToken=null;
 
- async function loadModelBuffers(cfg){
+ function makeCancelError(){
+  const err=new Error("Cancelled");
+  err.cancelled=true;
+  return err;
+ }
+
+ function createCancelToken(){
+  let rejectCancel=null;
+  const abortPromise=new Promise((_,reject)=>{rejectCancel=reject;});
+  abortPromise.catch(()=>{});
+  const token={
+   cancelled:false,
+   controller:typeof AbortController==="function"?new AbortController():null,
+   workerReqId:0,
+   abortPromise,
+   cancel(){
+    if(token.cancelled)return;
+    token.cancelled=true;
+    try{token.controller?.abort();}catch{}
+    rejectCancel?.(makeCancelError());
+   },
+  };
+  return token;
+ }
+
+ async function raceWithCancel(promise,token){
+  if(!token)return await promise;
+  if(token.cancelled)throw makeCancelError();
+  const res=await Promise.race([promise,token.abortPromise]);
+  if(token.cancelled)throw makeCancelError();
+  return res;
+ }
+
+ async function loadModelBuffers(cfg,token=null){
+  if(token?.cancelled)throw makeCancelError();
+  if(cachedModelBuffers)return cachedModelBuffers;
   if(!modelBuffersPromise){
-   modelBuffersPromise=(async()=>{
+   const fetchSignal=token?.controller?.signal;
+   const loadPromise=(async()=>{
     const passes=getConfigPasses(cfg);
     const buffers={};
     for(let i=0;i<passes.length;i++){
+     if(token?.cancelled)throw makeCancelError();
      const pass=passes[i];
      onStatus(`Downloading ${pass.onnx_file} (${i+1} / ${passes.length})…`);
-     const response=await fetchAsset("./"+pass.onnx_file.replace(/^\.\//,""),{cache:"no-cache"});
+     const fetchInit=fetchSignal?{cache:"no-cache",signal:fetchSignal}:{cache:"no-cache"};
+     let response;
+     try{
+      response=await raceWithCancel(fetchAsset("./"+pass.onnx_file.replace(/^\.\//,""),fetchInit),token);
+     }catch(e){
+      if(token?.cancelled||e?.name==="AbortError")throw makeCancelError();
+      throw e;
+     }
      if(!response.ok)throw new Error(`Exported model ${pass.onnx_file} not available (${response.status})`);
-     const bytes=await response.arrayBuffer();
+     let bytes;
+     try{
+      bytes=await raceWithCancel(response.arrayBuffer(),token);
+     }catch(e){
+      if(token?.cancelled||e?.name==="AbortError")throw makeCancelError();
+      throw e;
+     }
      if(pass.onnx_sha256&&globalThis.crypto?.subtle){
-      const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))).map(v=>v.toString(16).padStart(2,"0")).join("");
+      const hash=Array.from(new Uint8Array(await raceWithCancel(crypto.subtle.digest("SHA-256",bytes),token))).map(v=>v.toString(16).padStart(2,"0")).join("");
       if(hash!==pass.onnx_sha256)throw new Error(`Downloaded ONNX checksum for ${pass.onnx_file} does not match config`);
      }
      buffers[pass.id]=bytes;
     }
+    cachedModelBuffers=buffers;
     return buffers;
-   })().catch(e=>{modelBuffersPromise=null;throw e;});
+   })().catch(e=>{
+    if(modelBuffersPromise===loadPromise)modelBuffersPromise=null;
+    throw e;
+   });
+   modelBuffersPromise=loadPromise;
   }
-  return await modelBuffersPromise;
+  return await raceWithCancel(modelBuffersPromise,token);
  }
 
  function teardownWorker(){
@@ -920,8 +982,9 @@ function createCascadeDispatcher(options={}){
   worker=null;workerReady=null;
  }
 
- function callWorker(payload,transfer=[]){
+ function callWorker(payload,transfer=[],onId=null){
   const id=nextReqId++;
+  if(onId)onId(id);
   return new Promise((resolve,reject)=>{
    pendingReqs.set(id,{resolve,reject});
    try{
@@ -1023,33 +1086,50 @@ function createCascadeDispatcher(options={}){
  }
 
  async function infer(cfg,{width,height,rgba,backendChoice}){
-  const buffers=await loadModelBuffers(cfg);
-  if(await ensureWorker(cfg,buffers)){
-   try{
-    const inputCopy=new Uint8ClampedArray(rgba);
-    return await callWorker(
-     {type:"infer",width,height,rgbaBuffer:inputCopy.buffer,backendChoice},
-     [inputCopy.buffer]
-    );
-   }catch(e){
-    if(!e?.workerCrashed)throw e;
+  const token=createCancelToken();
+  activeInferToken=token;
+  try{
+   const buffers=await loadModelBuffers(cfg,token);
+   if(token.cancelled)throw makeCancelError();
+   const workerOk=await raceWithCancel(ensureWorker(cfg,buffers),token);
+   if(token.cancelled)throw makeCancelError();
+   if(workerOk){
+    try{
+     const inputCopy=new Uint8ClampedArray(rgba);
+     return await callWorker(
+      {type:"infer",width,height,rgbaBuffer:inputCopy.buffer,backendChoice},
+      [inputCopy.buffer],
+      id=>{token.workerReqId=id;}
+     );
+    }catch(e){
+     if(token.cancelled)throw makeCancelError();
+     if(!e?.workerCrashed)throw e;
+    }
    }
+   if(token.cancelled)throw makeCancelError();
+   const engine=ensureMainEngine(cfg,buffers);
+   const runId=++mainRunSeq;
+   mainActiveRun=runId;
+   const res=await engine.runInference({
+    width,
+    height,
+    rgba:new Uint8ClampedArray(rgba),
+    backendChoice,
+    isCancelled:()=>token.cancelled||mainCancelledRun===runId,
+   });
+   return {width,height,rgbaBuffer:res.outRgba.buffer,stats:res.stats,provider:res.provider};
+  }finally{
+   if(activeInferToken===token)activeInferToken=null;
   }
-  const engine=ensureMainEngine(cfg,buffers);
-  const runId=++mainRunSeq;
-  mainActiveRun=runId;
-  const res=await engine.runInference({
-   width,
-   height,
-   rgba:new Uint8ClampedArray(rgba),
-   backendChoice,
-   isCancelled:()=>mainCancelledRun===runId,
-  });
-  return {width,height,rgbaBuffer:res.outRgba.buffer,stats:res.stats,provider:res.provider};
  }
 
  function cancel(){
-  if(worker&&!workerDisabled){
+  if(activeInferToken){
+   activeInferToken.cancel();
+   if(worker&&!workerDisabled){
+    try{worker.postMessage({type:"cancel",runId:activeInferToken.workerReqId||undefined});}catch{}
+   }
+  }else if(worker&&!workerDisabled){
    try{worker.postMessage({type:"cancel"});}catch{}
   }
   if(mainActiveRun){
@@ -1166,8 +1246,10 @@ $("backend-test").onclick=async()=>{
  finally{busy=false;toolbarIds.forEach((id,i)=>$(id).disabled=before[i]);}
 };
 
+let runCancelRequested=false;
 $("cancel")?.addEventListener("click",()=>{
  if(busy){
+  runCancelRequested=true;
   dispatcher.cancel();
   status("Cancelling restoration…");
  }
@@ -1194,6 +1276,7 @@ $("image").onchange=async()=>{if(busy)return;source=null;inspector.reset();reset
 $("run").onclick=async()=>{
  if(!source||busy)return;
  busy=true;
+ runCancelRequested=false;
  for(let id of [...toolbarIds,"savebase","savenn"])$(id).disabled=true;
  const cancelBtn=$("cancel");if(cancelBtn)cancelBtn.hidden=false;
  try{
@@ -1218,7 +1301,9 @@ $("run").onclick=async()=>{
    pal=visible?paletteFor(source,means,palSlots,true):[];
    baselineResult=project(sampled,means,pal);draw("baseline",baselineResult);$("savebase").disabled=false;
   }
+  if(runCancelRequested){const e=new Error("Cancelled");e.cancelled=true;throw e;}
   status("Loading neural cascade…");await yieldUI();
+  if(runCancelRequested){const e=new Error("Cancelled");e.cancelled=true;throw e;}
   let rgb=sampled,stats={visible:0,changed:0,changedByOne:0,absSum:0,maxDelta:0,tiles:0,milliseconds:0,activeTiles:0};
   if(visible){
    const res=await dispatcher.infer(config,{

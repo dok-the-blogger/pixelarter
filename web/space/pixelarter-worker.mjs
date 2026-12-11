@@ -380,8 +380,10 @@ async function runInference({ runId, width, height, rgba, backendChoice, baseUrl
   const provider = selectedInfo.provider;
   const sessions = [];
   for (const pass of passes) {
+    if (cancelledRunId === runId) throw new Error("Cancelled");
     sessions.push(await getBackend(selected, pass.id, baseUrl));
   }
+  if (cancelledRunId === runId) throw new Error("Cancelled");
 
   const extractor = createPaletteExtractor(Math.max(...passes.map((p) => p.input_size * p.input_size)));
   const stats = {
@@ -517,7 +519,7 @@ if (typeof self !== "undefined") {
         return;
       }
       if (msg.type === "cancel") {
-        cancelledRunId = activeRunId;
+        cancelledRunId = msg.runId || activeRunId;
         return;
       }
       if (msg.type === "verify_backends") {
