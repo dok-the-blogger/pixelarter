@@ -12,6 +12,7 @@ from .pass2_palette import (
     apply_pass2_v2_craft,
     apply_pass2_v2_drift_and_halo,
     apply_pass2_v2_mild_ringing,
+    apply_pass2_v3_drift_and_halo,
 )
 from .pseudo_pixelart import apply_pseudo_pixelart_defects, apply_pseudo_pixelart_v2_defects
 
@@ -202,9 +203,7 @@ def bilinear_round_trip(img: Image.Image, reduced_size: tuple[int, int]) -> Imag
 
 
 class DegradationPipeline:
-    """
-    Degradation pipeline to synthesize 'nearly-pixel-art' from clean pixel art.
-    """
+    """Degradation pipeline to synthesize 'nearly-pixel-art' from clean pixel art."""
 
     def __init__(self, config):
         self.cfg = config
@@ -236,6 +235,7 @@ class DegradationPipeline:
                 "pseudo_pixelart_v1",
                 "pseudo_pixelart_v2",
                 "pass2_palette_v2",
+                "pass2_palette_v3",
             )
         )
 
@@ -250,6 +250,7 @@ class DegradationPipeline:
                 "pseudo_pixelart_v1",
                 "pseudo_pixelart_v2",
                 "pass2_palette_v2",
+                "pass2_palette_v3",
             )
         )
 
@@ -314,6 +315,7 @@ class DegradationPipeline:
             "pseudo_pixelart_v2": self._pseudo_pixelart_v2,
             "pass2_palette_v1": self._pass2_palette_v1,
             "pass2_palette_v2": self._pass2_palette_v2,
+            "pass2_palette_v3": self._pass2_palette_v3,
             "clean_weak_mix": self._clean_weak_mix,
             "restoration_v1": self._restoration_v1,
         }
@@ -339,13 +341,6 @@ class DegradationPipeline:
         return _jpeg(img, 95, subsampling=0)
 
     def _near_pixelart_hard_v1(self, img: Image.Image) -> Image.Image:
-        """
-        Harsher native-1x-grid degradation mix that preserves logical pixel positions.
-
-        20% clean, 30% stronger 1x-grid Gaussian blur (0.45..0.95 px),
-        30% harsh JPEG (quality 50..80, 80% 4:2:0 / 20% 4:4:4 chroma),
-        and 20% compound blur (0.35..0.75 px) + harsh JPEG (quality 55..85, 80% 4:2:0).
-        """
         draw = random.random()
         if draw < 0.20:
             return img
@@ -363,9 +358,6 @@ class DegradationPipeline:
         return _jpeg(blurred, quality, subsampling=subsampling)
 
     def _near_pixelart_v3(self, img: Image.Image) -> Image.Image:
-        """
-        Stage 4 native-1x-grid mix emphasizing compound blur+JPEG and truthful MCU phase.
-        """
         draw = random.random()
         if draw < 0.12:
             return img
@@ -385,9 +377,6 @@ class DegradationPipeline:
         return _jpeg_with_phase(blurred, quality, subsampling=subsampling, phase=phase)
 
     def _near_pixelart_v4(self, img: Image.Image) -> Image.Image:
-        """
-        Stage 5 balanced 1x + k× quasi-pixel-art Medoid/Mean grid degradation mix.
-        """
         draw = random.random()
         if draw < 0.18:
             return img
@@ -408,9 +397,6 @@ class DegradationPipeline:
         return _quasi_medoid_v4(img)
 
     def _pseudo_pixelart_v1(self, img: Image.Image) -> Image.Image:
-        """
-        Stage 6 discrete pseudo-pixel-art craft polishing mix (`pseudo_pixelart_v1`).
-        """
         draw = random.random()
         if draw < 0.12:
             return img
@@ -432,9 +418,6 @@ class DegradationPipeline:
         )
 
     def _pseudo_pixelart_v2(self, img: Image.Image) -> Image.Image:
-        """
-        Stage 7 anisotropic contour attractors, flat-fill near-tone dust, and craft mix (`pseudo_pixelart_v2`).
-        """
         draw = random.random()
         if draw < 0.14:
             return img
@@ -456,9 +439,6 @@ class DegradationPipeline:
         )
 
     def _restoration_v1(self, img: Image.Image) -> Image.Image:
-        """
-        Physically grounded degradation mix for 1x-grid pixel art restoration.
-        """
         draw = random.random()
         if draw < 0.20:
             return img
@@ -495,14 +475,6 @@ class DegradationPipeline:
         return out
 
     def _pass2_palette_v1(self, img: Image.Image) -> Image.Image:
-        """
-        Stage 8 Pass-2 palette-refinement degradation mixture:
-        - 20% untouched clean 1x identity lock
-        - 25% palette-drift & 1px edge halo contamination (1px detail locked)
-        - 25% residual Stage 7 craft / attractor / dust flaws (1px detail locked)
-        - 18% quasi-pixelart round-trip (pseudo_pixelart_v2)
-        - 12% classic near_pixelart_v4
-        """
         p = random.random()
         if p < 0.20:
             return img
@@ -516,14 +488,6 @@ class DegradationPipeline:
         return self._near_pixelart_v4(img)
 
     def _pass2_palette_v2(self, img: Image.Image) -> Image.Image:
-        """
-        Stage 8.1 idempotency-hardened Pass-2 degradation mixture (`pass2_palette_v2`):
-        - 30% untouched clean 1x identity lock (drives rectified `snap_gate -> 0.0` on clean art)
-        - 35% sub-threshold Pass-1 RGB float wobble (±1..5 RGB) + non-thin 1px edge halos
-        - 25% structural L-corner partial doubles & boundary bleed (zero interior dust speckles,
-          isolated 1px & thin 1px strokes protected)
-        - 10% mild high-quality JPEG chroma/ringing residual (isolated 1px locked)
-        """
         p = random.random()
         if p < 0.30:
             return img
@@ -532,6 +496,24 @@ class DegradationPipeline:
             return apply_pass2_v2_drift_and_halo(img, rng)
         if p < 0.90:
             return apply_pass2_v2_craft(img, rng)
+        return apply_pass2_v2_mild_ringing(img, rng)
+
+    def _pass2_palette_v3(self, img: Image.Image) -> Image.Image:
+        """
+        Stage 8.2 ramp-preserving + global-canvas Pass-2 synthetic degradation mix:
+        - 28% untouched clean 1x identity lock (drives snap_gate -> 0.0 on clean ramps & details)
+        - 38% ramp-protected Pass-1 RGB float wobble + contrast-boundary 1px halos
+        - 24% structural L-corner partial doubles & boundary bleed (protecting 1px, strokes, ramps)
+        - 10% mild high-quality JPEG chroma/ringing residual (isolated 1px locked)
+        """
+        p = random.random()
+        if p < 0.28:
+            return img
+        rng = np.random.default_rng(random.getrandbits(64))
+        if p < 0.66:
+            return apply_pass2_v3_drift_and_halo(img, rng)
+        if p < 0.90:
+            return apply_pass2_v2_craft(img, rng, protect_subtle_ramps=True)
         return apply_pass2_v2_mild_ringing(img, rng)
 
     def _baseline(self, img):
@@ -580,9 +562,10 @@ class DegradationPipeline:
 
         noise_var = random.uniform(self.cfg.noise_var_range[0], self.cfg.noise_var_range[1])
         if noise_var > 0:
-            t_img = F.to_tensor(img)
+            t_img = F.to_tensor(out_img := img)
             noise = torch.randn_like(t_img) * (noise_var**0.5)
             t_img = torch.clamp(t_img + noise, 0.0, 1.0)
             img = F.to_pil_image(t_img)
+            del out_img
 
         return img

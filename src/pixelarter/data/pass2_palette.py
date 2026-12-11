@@ -1,13 +1,14 @@
 """
-Stage 8 / 8.1 Pass-2 palette-refinement degradation generators (pass2_palette_v1 & pass2_palette_v2).
+Stage 8 / 8.1 / 8.2 Pass-2 palette-refinement degradation generators
+(pass2_palette_v1, pass2_palette_v2, pass2_palette_v3).
 
 - pass2_palette_v1: initial Stage 8.0 Pass-2 mixture preserved verbatim for reproducibility.
-- pass2_palette_v2: Stage 8.1 idempotency-hardened mixture:
-  * eliminates high-amplitude (±28 RGB) isolated 1px interior speckles that conflicted with real
-    low/medium-contrast authorial 1px details, restricting flat-interior drift strictly to
-    realistic Pass-1 float wobble (±1..5 RGB);
-  * focuses edge repairs on multi-color boundary halos, diagonal L-doubles, and 1px color bleed
-    while strictly locking isolated 1px details and thin 1px strokes.
+- pass2_palette_v2: Stage 8.1 idempotency-hardened mixture.
+- pass2_palette_v3: Stage 8.2 ramp-preserving + global-canvas-aware Pass-2 mixture:
+  * detects dense 8-bit multi-step ramps (1 <= dRGB <= 8 between cardinal neighbors) so synthetic
+    float wobble never teaches the refiner to collapse narrow dRGB=3..4 isometric gradients into a
+    single shade, while keeping full +/-1..4 RGB wobble on flat fills and edge halos on >8 RGB steps;
+  * pairs with 35-40% real full-canvas `stage7-attractor-gated128x16` restorations in `Pass1TeacherCache`.
 """
 
 import io
@@ -50,6 +51,25 @@ def _flat_interior_mask(arr: np.ndarray) -> np.ndarray:
     same_l = np.all(arr == p[1:-1, :-2], axis=2)
     same_r = np.all(arr == p[1:-1, 2:], axis=2)
     return same_u & same_d & same_l & same_r
+
+
+def _subtle_ramp_mask(arr: np.ndarray, max_step: int = 8) -> np.ndarray:
+    """Boolean mask of pixels participating in subtle dense 8-bit gradients (1 <= dRGB <= max_step)."""
+    i16 = arr.astype(np.int16)
+    p = np.pad(i16, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    du = np.max(np.abs(i16 - p[:-2, 1:-1]), axis=2)
+    dd = np.max(np.abs(i16 - p[2:, 1:-1]), axis=2)
+    dl = np.max(np.abs(i16 - p[1:-1, :-2]), axis=2)
+    dr = np.max(np.abs(i16 - p[1:-1, 2:]), axis=2)
+    subtle = (
+        ((du >= 1) & (du <= max_step))
+        | ((dd >= 1) & (dd <= max_step))
+        | ((dl >= 1) & (dl <= max_step))
+        | ((dr >= 1) & (dr <= max_step))
+    )
+    # Dilate by 1px so plateau pixels directly bordering a subtle ramp step also avoid +/-5 wobble.
+    sp = np.pad(subtle, ((1, 1), (1, 1)), mode="edge")
+    return subtle | sp[:-2, 1:-1] | sp[2:, 1:-1] | sp[1:-1, :-2] | sp[1:-1, 2:]
 
 
 def apply_palette_drift_and_halo(image: Image.Image, rng: np.random.Generator) -> Image.Image:
@@ -149,7 +169,6 @@ def apply_pass2_v2_drift_and_halo(image: Image.Image, rng: np.random.Generator) 
     thin = _thin_stroke_1px_mask(arr)
     flat = _flat_interior_mask(arr)
 
-    # 1. 1px anti-aliased edge halo strictly on non-thin multi-pixel boundaries
     if rng.random() < 0.85:
         p = np.pad(out, ((1, 1), (1, 1), (0, 0)), mode="edge")
         nbr_mean = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
@@ -158,7 +177,6 @@ def apply_pass2_v2_drift_and_halo(image: Image.Image, rng: np.random.Generator) 
         halo_mask = is_edge & (rng.random(arr.shape[:2]) < float(rng.uniform(0.40, 0.88)))
         out[halo_mask] = (1.0 - alpha) * out[halo_mask] + alpha * nbr_mean[halo_mask]
 
-    # 2. Sub-threshold continuous Pass-1 RGB wobble (±1..5 RGB levels)
     if rng.random() < 0.88:
         sigma = float(rng.uniform(0.9, 2.6))
         noise = np.clip(rng.normal(0.0, sigma, size=out.shape), -5.0, 5.0).astype(np.float32)
@@ -167,7 +185,6 @@ def apply_pass2_v2_drift_and_halo(image: Image.Image, rng: np.random.Generator) 
         apply_mask = ~lock
         out[apply_mask] = out[apply_mask] + noise[apply_mask]
 
-    # 3. Sparse micro-chatter (±2..5 RGB) strictly inside flat plateaus
     if rng.random() < 0.60:
         micro_mask = flat & (~lock) & (rng.random(arr.shape[:2]) < float(rng.uniform(0.02, 0.08)))
         if np.any(micro_mask):
@@ -179,9 +196,65 @@ def apply_pass2_v2_drift_and_halo(image: Image.Image, rng: np.random.Generator) 
     return Image.fromarray(out, mode="RGB")
 
 
-def apply_pass2_v2_craft(image: Image.Image, rng: np.random.Generator) -> Image.Image:
+def apply_pass2_v3_drift_and_halo(image: Image.Image, rng: np.random.Generator) -> Image.Image:
     """
-    Stage 8.1 structural Pass-1 boundary flaws (L-corner partial doubles & 1px edge bleed)
+    Stage 8.2 ramp-preserving Pass-1 float wobble + high-contrast 1px edge halo generator.
+
+    Protects subtle 8-bit ramps (dRGB <= 8) from artificial +/-5 RGB cross-step mixing (capping
+    ramp-band wobble to realistic +/-1 LSB Pass-1 rounding), while applying full +/-1..4 RGB
+    wobble on broad plateaus and anti-aliased halos on contrast boundaries (>8 RGB).
+    """
+    arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    out = arr.astype(np.float32)
+    lock = _isolated_1px_mask(arr)
+    thin = _thin_stroke_1px_mask(arr)
+    flat = _flat_interior_mask(arr)
+    ramp = _subtle_ramp_mask(arr, max_step=8)
+
+    # 1. Anti-aliased 1px edge halos strictly on contrast boundaries (excluding subtle ramps).
+    if rng.random() < 0.85:
+        p = np.pad(out, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        nbr_mean = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
+        is_contrast_edge = (~flat) & (~lock) & (~thin) & (~ramp)
+        alpha = float(rng.uniform(0.10, 0.38))
+        halo_mask = is_contrast_edge & (
+            rng.random(arr.shape[:2]) < float(rng.uniform(0.40, 0.85))
+        )
+        out[halo_mask] = (1.0 - alpha) * out[halo_mask] + alpha * nbr_mean[halo_mask]
+
+    # 2. Continuous Pass-1 float wobble: +/-1..4 RGB on broad fills, max +/-1 LSB on subtle ramps.
+    if rng.random() < 0.88:
+        sigma = float(rng.uniform(0.8, 2.2))
+        noise = np.clip(rng.normal(0.0, sigma, size=out.shape), -4.0, 4.0).astype(np.float32)
+        if rng.random() < 0.55:
+            noise = 0.5 * (noise + np.roll(noise, shift=1, axis=int(rng.integers(0, 2))))
+        broad_mask = (~lock) & (~ramp)
+        ramp_mask = (~lock) & ramp
+        out[broad_mask] = out[broad_mask] + noise[broad_mask]
+        out[ramp_mask] = out[ramp_mask] + np.clip(noise[ramp_mask] * 0.4, -1.0, 1.0)
+
+    # 3. Sparse micro-chatter strictly inside non-ramp flat plateaus.
+    if rng.random() < 0.55:
+        micro_mask = (
+            flat & (~lock) & (~ramp) & (rng.random(arr.shape[:2]) < float(rng.uniform(0.02, 0.07)))
+        )
+        if np.any(micro_mask):
+            delta = rng.integers(-4, 5, size=(int(micro_mask.sum()), 3)).astype(np.float32)
+            out[micro_mask] = out[micro_mask] + delta
+
+    out = np.clip(np.rint(out), 0, 255).astype(np.uint8)
+    out[lock] = arr[lock]
+    return Image.fromarray(out, mode="RGB")
+
+
+def apply_pass2_v2_craft(
+    image: Image.Image,
+    rng: np.random.Generator,
+    *,
+    protect_subtle_ramps: bool = False,
+) -> Image.Image:
+    """
+    Stage 8.1 / 8.2 structural Pass-1 boundary flaws (L-corner partial doubles & 1px edge bleed)
     with zero interior 1px dust speckles and full protection of isolated 1px & thin strokes.
     """
     arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
@@ -190,6 +263,8 @@ def apply_pass2_v2_craft(image: Image.Image, rng: np.random.Generator) -> Image.
     lock = _isolated_1px_mask(arr)
     thin = _thin_stroke_1px_mask(arr)
     protect = lock | thin
+    if protect_subtle_ramps:
+        protect = protect | _subtle_ramp_mask(arr, max_step=6)
 
     if rng.random() < 0.75 and h >= 3 and w >= 3:
         p = np.pad(arr, ((1, 1), (1, 1), (0, 0)), mode="edge")

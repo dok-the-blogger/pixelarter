@@ -169,6 +169,7 @@ class DegradationConfig:
         "pseudo_pixelart_v2",
         "pass2_palette_v1",
         "pass2_palette_v2",
+        "pass2_palette_v3",
     ] = "baseline"
 
     def __post_init__(self):
@@ -186,6 +187,7 @@ class DegradationConfig:
             "pseudo_pixelart_v2",
             "pass2_palette_v1",
             "pass2_palette_v2",
+            "pass2_palette_v3",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 
@@ -203,7 +205,6 @@ def load_config(path: str) -> Config:
     with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f)
 
-    # Simple manual mapping to dataclasses
     dataset_cfg = DatasetConfig(**data.get("dataset", {}))
     dataloader_cfg = DataLoaderConfig(**data.get("dataloader", {}))
     model_cfg = ModelConfig(**data.get("model", {}))

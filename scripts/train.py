@@ -23,7 +23,14 @@ def main():
         type=Path,
         default=None,
         metavar="CHECKPOINT",
-        help="Warm-start model weights from a prior checkpoint without restoring optimizer/epoch.",
+        help="Warm-start model weights or supply a Pass-1 teacher checkpoint for Pass-2 distillation.",
+    )
+    parser.add_argument(
+        "--teacher-weights",
+        type=Path,
+        default=None,
+        metavar="CHECKPOINT",
+        help="Optional frozen Pass-1 teacher checkpoint (preserved across --resume for Pass-2 distillation).",
     )
 
     args = parser.parse_args()
@@ -39,7 +46,12 @@ def main():
     if resume_from is True:
         resume_from = Path(config.training.save_dir) / LATEST_CHECKPOINT
     try:
-        train_loop(config, resume_from=resume_from, init_from=args.init_weights)
+        train_loop(
+            config,
+            resume_from=resume_from,
+            init_from=args.init_weights,
+            teacher_from=args.teacher_weights,
+        )
     except (FileNotFoundError, ValueError) as error:
         parser.exit(1, f"Error: {error}\n")
 

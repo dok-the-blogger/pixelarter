@@ -45,6 +45,7 @@ from pixelarter.lab.registry import (
     sha256_file,
 )
 from pixelarter.models.factory import build_model
+from pixelarter.models.palette_refiner import extract_global_canvas_palette
 
 LAB_DIGEST_SCHEMA_VERSION = 1
 
@@ -127,6 +128,8 @@ def _tiled_infer(
     batch_size: int = 16,
 ) -> np.ndarray:
     height, width = image.shape[:2]
+    use_global = bool(getattr(model, "uses_global_canvas_palette", False))
+    global_pal = extract_global_canvas_palette(image) if use_global else None
     before = (window - target) // 2
     after = window - target - before
     padded = np.pad(
@@ -142,7 +145,9 @@ def _tiled_infer(
         tiles = torch.stack([tensor[:, y : y + window, x : x + window] for y, x in batch]).to(
             device
         )
-        preds = model(tiles).cpu()
+        preds = (
+            model(tiles, global_palette=global_pal).cpu() if use_global else model(tiles).cpu()
+        )
         top = (preds.shape[-2] - target) // 2
         left = (preds.shape[-1] - target) // 2
         for pred, (y, x) in zip(preds, batch, strict=True):
