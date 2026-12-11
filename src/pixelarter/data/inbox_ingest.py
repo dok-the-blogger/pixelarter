@@ -91,7 +91,11 @@ class InboxIngestReport:
     rejected: list[InboxFileRecord] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        for bucket in ("accepted", "rejected"):
+            for item in data.get(bucket, []):
+                item["source_rel"] = item["source_file"]
+        return data
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -324,14 +328,20 @@ def _evaluate_jpeg_candidate(
 ) -> tuple[PixelArtImage | None, InboxFileRecord]:
     orig_w, orig_h = img.size
     noise = _intra_cell_mad(rgb_raw, cs)
-    medoid_img, _ = sample_grid(img, cs, method="medoid")
+    captured: list[Image.Image] = []
+
+    def _identity_capture(sampled_rgb: Image.Image) -> Image.Image:
+        captured.append(sampled_rgb)
+        return sampled_rgb
+
     art = restore_image(
         img,
-        lambda x: x,
+        _identity_capture,
         cell_size=cs,
         cell_method="medoid",
         colors=jpeg_colors,
     )
+    medoid_img = captured[0] if captured else sample_grid(img, cs, method="medoid")[0]
     art_rgba = _pixelart_to_rgba(art)
     medoid_rgb = np.asarray(medoid_img.convert("RGB"), dtype=np.float32)
     quant_rgb = art_rgba[:, :, :3].astype(np.float32)
