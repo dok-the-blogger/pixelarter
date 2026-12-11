@@ -15,13 +15,14 @@ from PIL import Image
 from pixelarter.data.corpus import dhash64, pixel_content_sha256
 from pixelarter.data.grid_audit import audit_native_1x_grid
 from pixelarter.formats.pixelart import save_pixelart
-from pixelarter.formats.png import _build_palette_from_image
+from pixelarter.formats.png import _build_palette_from_image, rgb_to_hex
 from pixelarter.inference.grid import sample_grid
-from pixelarter.inference.restoration import restore_image
-from pixelarter.ingest.models import Verdict
+from pixelarter.inference.restoration import _source_palette
+from pixelarter.ingest.models import PngInspectionResult, Verdict
 from pixelarter.ingest.normalizer import collapse_integer_upscale
 from pixelarter.ingest.pipeline import inspect_image, load_image_rgba
 from pixelarter.models.pixelart import PixelArtImage
+from pixelarter.palette.projection import nearest_indices
 
 LOSSLESS_EXTENSIONS = frozenset({".png", ".bmp", ".gif"})
 JPEG_EXTENSIONS = frozenset({".jpg", ".jpeg"})
@@ -31,6 +32,13 @@ DEFAULT_MAX_SCALE = 16
 DEFAULT_JPEG_COLORS = 16
 DEFAULT_MAX_JPEG_MAE = 6.0
 DEFAULT_MAX_JPEG_OUTLIER_PCT = 2.0
+MAX_DITHERING_ORPHAN_RATIO = 0.15
+MAX_DITHERING_PALETTE_SIZE = 64
+_ORPHAN_REASON_PREFIX = "High ratio of isolated 1px orphan pixels"
+_AA_REASON_PREFIX = "Opaque-background RGB anti-aliasing"
+_ADAPTIVE_K_LADDER = (16, 20, 24, 32, 48, 64, 96, 128, 256)
+_AUTO_JPEG_SCALES = (2, 3, 4, 5, 6, 7, 8)
+_MAX_AUTO_SCALE_CANDIDATES = 3
 
 
 @dataclass
@@ -46,12 +54,17 @@ class InboxFileRecord:
     work_id: str | None = None
     output_path: str | None = None
     cell_size: int | None = None
+    phase_offset: tuple[int, int] | None = None
     width: int | None = None
     height: int | None = None
     palette_size: int | None = None
     inspect_verdict: str | None = None
     inspect_score: int | None = None
     pixel_perfect: bool = False
+    dithering_relaxed: bool = False
+    aa_only_candidate: bool = False
+    aa_pixel_count: int | None = None
+    aa_edge_ratio: float | None = None
     warnings: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
     is_native_1x: bool | None = None
@@ -189,6 +202,151 @@ def _intra_cell_mad(rgb: np.ndarray, cell_size: int) -> float:
     return float(np.mean(np.abs(flat - med)))
 
 
+def _best_phase_and_contrast(
+    rgb: np.ndarray, cell_size: int
+) -> tuple[tuple[int, int], float, float]:
+    """Find (ox, oy) phase minimizing intra-cell gradient and maximizing boundary contrast."""
+    h, w = rgb.shape[:2]
+    # Center-crop large rasters to <= 512px per axis for millisecond phase/scale scoring.
+    max_dim = 512
+    y0 = max(0, (h - max_dim) // 2)
+    x0 = max(0, (w - max_dim) // 2)
+    # Align crop origin to a multiple of cell_size so offsets stay relative to (0, 0).
+    y0 -= y0 % cell_size
+    x0 -= x0 % cell_size
+    patch = rgb[y0 : min(h, y0 + max_dim), x0 : min(w, x0 + max_dim)].astype(np.float32)
+    ph, pw = patch.shape[:2]
+
+    best_phase = (0, 0)
+    best_contrast = -1.0
+    best_intra = 255.0
+    for oy in range(cell_size):
+        gh = (ph - oy) // cell_size
+        if gh < 4:
+            continue
+        for ox in range(cell_size):
+            gw = (pw - ox) // cell_size
+            if gw < 4:
+                continue
+            sub = patch[oy : oy + gh * cell_size, ox : ox + gw * cell_size]
+            blocks = sub.reshape(gh, cell_size, gw, cell_size, 3)
+            intra_v = np.mean(np.abs(blocks[:, 1:, :, :, :] - blocks[:, :-1, :, :, :]))
+            intra_h = np.mean(np.abs(blocks[:, :, :, 1:, :] - blocks[:, :, :, :-1, :]))
+            intra = float(0.5 * (intra_v + intra_h))
+            inter_v = np.mean(np.abs(blocks[1:, 0, :, :, :] - blocks[:-1, cell_size - 1, :, :, :]))
+            inter_h = np.mean(np.abs(blocks[:, :, 1:, 0, :] - blocks[:, :, :-1, cell_size - 1, :]))
+            inter = float(0.5 * (inter_v + inter_h))
+            contrast = inter / (intra + 1.0)
+            if contrast > best_contrast + 1e-6 or (
+                abs(contrast - best_contrast) <= 1e-6 and intra < best_intra - 1e-6
+            ):
+                best_contrast = contrast
+                best_intra = intra
+                best_phase = (ox, oy)
+    return best_phase, best_contrast, best_intra
+
+
+def _jpeg_color_candidates(max_colors: int) -> list[int]:
+    """Return sorted adaptive palette sizes up to max_colors (exact when <= 16)."""
+    if max_colors <= 16:
+        return [max_colors]
+    ladder = [k for k in _ADAPTIVE_K_LADDER if k <= max_colors]
+    if not ladder or ladder[-1] != max_colors:
+        ladder.append(max_colors)
+    return ladder
+
+
+def _is_clean_manual_dithering(res: PngInspectionResult, *, palette_size: int) -> bool:
+    """True when inspect_image rejected solely for dense 1x1 manual dithering (zero noise)."""
+    if res.has_rgb_antialiasing or res.warnings or not res.reasons:
+        return False
+    if palette_size > MAX_DITHERING_PALETTE_SIZE:
+        return False
+    if not all(r.startswith(_ORPHAN_REASON_PREFIX) for r in res.reasons):
+        return False
+    structure = res.metadata.get("structure", {})
+    noise_orphans = int(structure.get("noise_orphan_count", 1))
+    orphan_ratio = float(structure.get("orphan_ratio", 1.0))
+    return noise_orphans == 0 and orphan_ratio <= MAX_DITHERING_ORPHAN_RATIO and res.score >= 80
+
+
+def _is_aa_only_candidate(
+    res: PngInspectionResult,
+    *,
+    palette_size: int,
+    mae: float,
+    max_jpeg_mae: float,
+    outlier_pct: float,
+    max_jpeg_outlier_pct: float,
+    is_native_1x: bool,
+) -> bool:
+    """True when a JPEG candidate passed MAE/outliers/1x-grid and failed only RGB AA (+dither)."""
+    if not (
+        res.has_rgb_antialiasing
+        and is_native_1x
+        and mae <= max_jpeg_mae
+        and outlier_pct <= max_jpeg_outlier_pct
+        and not res.warnings
+    ):
+        return False
+    structure = res.metadata.get("structure", {})
+    noise_orphans = int(structure.get("noise_orphan_count", 1))
+    orphan_ratio = float(structure.get("orphan_ratio", 1.0))
+    for reason in res.reasons:
+        if reason.startswith(_AA_REASON_PREFIX):
+            continue
+        if (
+            reason.startswith(_ORPHAN_REASON_PREFIX)
+            and palette_size <= MAX_DITHERING_PALETTE_SIZE
+            and noise_orphans == 0
+            and orphan_ratio <= MAX_DITHERING_ORPHAN_RATIO
+        ):
+            continue
+        return False
+    return True
+
+
+def _quantize_sampled_grid(
+    source_img: Image.Image,
+    sampled: Image.Image,
+    means: Image.Image,
+    *,
+    cell_size: int,
+    colors: int,
+) -> PixelArtImage:
+    """Index a pre-sampled medoid grid to `colors` entries (bit-exact with restore_image)."""
+    rgba = np.asarray(means)
+    visible = rgba[:, :, 3] > 0
+    indices = np.zeros(visible.shape, dtype=np.uint8)
+    palette: list[str] = []
+    transparent_index: int | None = None
+    if visible.any():
+        limit = colors - int(not visible.all())
+        if not limit:
+            raise ValueError("Visible and transparent cells need at least two palette entries.")
+        rgb_palette = _source_palette(source_img, rgba[visible, :3], limit)
+        palette = [rgb_to_hex(*color) for color in rgb_palette]
+        prediction = sampled.convert("RGB")
+        pixels = np.asarray(prediction).reshape(-1, 3)
+        flat = indices.ravel()
+        for region, slots in nearest_indices(pixels, rgb_palette):
+            flat[region] = slots
+    if not visible.all():
+        transparent_index = len(palette)
+        palette.append("#000000")
+        indices[~visible] = transparent_index
+    return PixelArtImage(
+        width=sampled.width,
+        height=sampled.height,
+        palette_mode="embedded",
+        palette_id=None,
+        palette=palette,
+        indices=indices,
+        transparent_index=transparent_index,
+        metadata={"cell_size": cell_size, "cell_method": "medoid"},
+    )
+
+
 def _evaluate_lossless(
     path: Path,
     source_sha256: str,
@@ -219,6 +377,9 @@ def _evaluate_lossless(
         strict=True,
         allow_strict_upscale=True,
     )
+    color_info = res.metadata.get("color", {})
+    rec.aa_pixel_count = int(color_info.get("aa_pixel_count", 0))
+    rec.aa_edge_ratio = round(float(color_info.get("aa_edge_ratio", 0.0)), 4)
     rec.inspect_verdict = res.verdict.value
     rec.inspect_score = res.score
     rec.pixel_perfect = res.pixel_perfect
@@ -232,36 +393,49 @@ def _evaluate_lossless(
     non_upscale_warnings = [
         w for w in res.warnings if not w.startswith("Strict integer upscale detected")
     ]
-    if not (
+    dither_ok = _is_clean_manual_dithering(
+        res, palette_size=int(color_info.get("unique_colors", 999))
+    )
+    strict_ok = (
         res.verdict in (Verdict.ACCEPTED, Verdict.ACCEPTED_WITH_NORMALIZATION)
         and res.pixel_perfect
         and res.score == 100
         and not non_upscale_warnings
         and not res.reasons
-    ):
+    )
+    if not (strict_ok or (dither_ok and not non_upscale_warnings)):
         return None, rec
 
     cell_size = int(res.suspected_integer_scale or 1)
     working_img = img_rgba
+    dithering_relaxed = dither_ok and not strict_ok
     if cell_size > 1:
         working_img, collapsed = collapse_integer_upscale(img_rgba, cell_size)
         if not collapsed:
             rec.reasons.append(f"Failed to collapse integer upscale {cell_size}x.")
             return None, rec
         check_1x = inspect_image(working_img, max_scale=max_scale, strict=True)
+        c1_color = check_1x.metadata.get("color", {})
+        rec.aa_pixel_count = int(c1_color.get("aa_pixel_count", 0))
+        rec.aa_edge_ratio = round(float(c1_color.get("aa_edge_ratio", 0.0)), 4)
         rec.inspect_verdict = check_1x.verdict.value
         rec.inspect_score = check_1x.score
         rec.pixel_perfect = check_1x.pixel_perfect
         rec.warnings = list(check_1x.warnings)
         rec.reasons = list(check_1x.reasons)
-        if not (
+        c1_strict = (
             check_1x.verdict == Verdict.ACCEPTED
             and check_1x.pixel_perfect
             and check_1x.score == 100
             and not check_1x.warnings
             and not check_1x.reasons
-        ):
+        )
+        c1_dither = _is_clean_manual_dithering(
+            check_1x, palette_size=int(c1_color.get("unique_colors", 999))
+        )
+        if not (c1_strict or c1_dither):
             return None, rec
+        dithering_relaxed = c1_dither and not c1_strict
 
     pil_img = Image.fromarray(working_img, mode="RGBA")
     palette, indices_list, trans_idx = _build_palette_from_image(pil_img)
@@ -279,6 +453,7 @@ def _evaluate_lossless(
             "source_sha256": source_sha256,
             "cell_size": cell_size,
             "ingest_mode": "lossless",
+            "dithering_relaxed": dithering_relaxed,
         },
     )
 
@@ -296,15 +471,18 @@ def _evaluate_lossless(
     rec.palette_size = len(palette)
     rec.is_native_1x = audit.is_native_1x
     rec.grid_audit_reasons = list(audit.reasons)
+    iso_count, iso_ratio = _isolated_1px_stats(indices, trans_idx)
+    rec.iso_1px_count = iso_count
+    rec.iso_1px_ratio = round(iso_ratio, 6)
     if not audit.is_native_1x:
         rec.reasons.append("Failed native 1x grid audit: " + "; ".join(audit.reasons))
         return None, rec
 
-    iso_count, iso_ratio = _isolated_1px_stats(indices, trans_idx)
     rgb = working_img[:, :, :3]
     visible = working_img[:, :, 3] > 0
-    rec.iso_1px_count = iso_count
-    rec.iso_1px_ratio = round(iso_ratio, 6)
+    rec.dithering_relaxed = dithering_relaxed
+    if dithering_relaxed:
+        rec.reasons = []
     rec.dhash = f"{dhash64(rgb):016x}"
     rec.content_sha256 = pixel_content_sha256(rgb, visible)
     rec.work_id = work_id
@@ -313,37 +491,27 @@ def _evaluate_lossless(
     return art, rec
 
 
-def _evaluate_jpeg_candidate(
-    img: Image.Image,
-    rgb_raw: np.ndarray,
+def _evaluate_jpeg_quantized(
+    source_img: Image.Image,
+    sampled: Image.Image,
+    means: Image.Image,
+    medoid_rgb: np.ndarray,
+    noise: float,
     path: Path,
     source_sha256: str,
     work_id: str,
     cs: int,
+    phase: tuple[int, int],
+    orig_size: tuple[int, int],
     *,
-    jpeg_colors: int,
+    k: int,
     max_scale: int,
     max_jpeg_mae: float,
     max_jpeg_outlier_pct: float,
 ) -> tuple[PixelArtImage | None, InboxFileRecord]:
-    orig_w, orig_h = img.size
-    noise = _intra_cell_mad(rgb_raw, cs)
-    captured: list[Image.Image] = []
-
-    def _identity_capture(sampled_rgb: Image.Image) -> Image.Image:
-        captured.append(sampled_rgb)
-        return sampled_rgb
-
-    art = restore_image(
-        img,
-        _identity_capture,
-        cell_size=cs,
-        cell_method="medoid",
-        colors=jpeg_colors,
-    )
-    medoid_img = captured[0] if captured else sample_grid(img, cs, method="medoid")[0]
+    orig_w, orig_h = orig_size
+    art = _quantize_sampled_grid(source_img, sampled, means, cell_size=cs, colors=k)
     art_rgba = _pixelart_to_rgba(art)
-    medoid_rgb = np.asarray(medoid_img.convert("RGB"), dtype=np.float32)
     quant_rgb = art_rgba[:, :, :3].astype(np.float32)
 
     abs_diff = np.abs(quant_rgb - medoid_rgb)
@@ -362,8 +530,22 @@ def _evaluate_jpeg_candidate(
         path=f"works/{work_id}.pixelart",
         work_id=work_id,
     )
+    iso_count, iso_ratio = _isolated_1px_stats(indices, art.transparent_index)
+    color_info = res.metadata.get("color", {})
+    aa_pixel_count = int(color_info.get("aa_pixel_count", 0))
+    aa_edge_ratio = round(float(color_info.get("aa_edge_ratio", 0.0)), 4)
 
-    reasons = list(res.reasons)
+    dither_ok = _is_clean_manual_dithering(res, palette_size=palette_len)
+    strict_ok = (
+        res.verdict == Verdict.ACCEPTED
+        and res.score == 100
+        and res.pixel_perfect
+        and not res.warnings
+        and not res.reasons
+    )
+    dithering_relaxed = dither_ok and not strict_ok
+
+    reasons = [] if dithering_relaxed else list(res.reasons)
     if not audit.is_native_1x:
         reasons.append("Failed native 1x grid audit: " + "; ".join(audit.reasons))
     if mae > max_jpeg_mae:
@@ -374,6 +556,16 @@ def _evaluate_jpeg_candidate(
             f"> limit {max_jpeg_outlier_pct:.2f}%."
         )
 
+    aa_only = _is_aa_only_candidate(
+        res,
+        palette_size=palette_len,
+        mae=mae,
+        max_jpeg_mae=max_jpeg_mae,
+        outlier_pct=outlier_pct,
+        max_jpeg_outlier_pct=max_jpeg_outlier_pct,
+        is_native_1x=audit.is_native_1x,
+    )
+
     cand_rec = InboxFileRecord(
         source_file=path.name,
         source_format=path.suffix.lower().lstrip("."),
@@ -382,12 +574,17 @@ def _evaluate_jpeg_candidate(
         orig_height=orig_h,
         accepted=False,
         cell_size=cs,
+        phase_offset=phase if phase != (0, 0) else None,
         width=art.width,
         height=art.height,
         palette_size=palette_len,
         inspect_verdict=res.verdict.value,
         inspect_score=res.score,
         pixel_perfect=res.pixel_perfect,
+        dithering_relaxed=dithering_relaxed,
+        aa_only_candidate=aa_only,
+        aa_pixel_count=aa_pixel_count,
+        aa_edge_ratio=aa_edge_ratio,
         warnings=list(res.warnings),
         reasons=reasons,
         is_native_1x=audit.is_native_1x,
@@ -396,21 +593,13 @@ def _evaluate_jpeg_candidate(
         mae=round(mae, 4),
         outlier_count=outlier_count,
         outlier_pct=round(outlier_pct, 4),
+        iso_1px_count=iso_count,
+        iso_1px_ratio=round(iso_ratio, 6),
     )
 
-    if (
-        res.verdict == Verdict.ACCEPTED
-        and res.score == 100
-        and res.pixel_perfect
-        and not res.warnings
-        and not reasons
-        and audit.is_native_1x
-    ):
-        iso_count, iso_ratio = _isolated_1px_stats(indices, art.transparent_index)
+    if (strict_ok or dither_ok) and not reasons and audit.is_native_1x:
         rgb_u8 = art_rgba[:, :, :3]
         visible = art_rgba[:, :, 3] > 0
-        cand_rec.iso_1px_count = iso_count
-        cand_rec.iso_1px_ratio = round(iso_ratio, 6)
         cand_rec.dhash = f"{dhash64(rgb_u8):016x}"
         cand_rec.content_sha256 = pixel_content_sha256(rgb_u8, visible)
         cand_rec.work_id = work_id
@@ -421,14 +610,38 @@ def _evaluate_jpeg_candidate(
             "source_file": path.name,
             "source_sha256": source_sha256,
             "cell_size": cs,
-            "jpeg_colors": jpeg_colors,
+            "phase_offset": list(phase),
+            "jpeg_colors": k,
             "ingest_mode": "classic_medoid",
+            "dithering_relaxed": dithering_relaxed,
             "mae": cand_rec.mae,
             "jpeg_noise": cand_rec.jpeg_noise,
             "outlier_pct": cand_rec.outlier_pct,
         }
         return art, cand_rec
     return None, cand_rec
+
+
+def _select_jpeg_scale_candidates(
+    rgb_raw: np.ndarray,
+    *,
+    jpeg_cell_size: int | None,
+    max_scale: int,
+) -> list[tuple[int, tuple[int, int]]]:
+    """Return top (cell_size, (ox, oy)) candidates ranked by grid boundary contrast."""
+    if jpeg_cell_size is not None:
+        phase, _, _ = _best_phase_and_contrast(rgb_raw, jpeg_cell_size)
+        return [(jpeg_cell_size, phase)]
+    orig_h, orig_w = rgb_raw.shape[:2]
+    raw_scales = [
+        cs for cs in _AUTO_JPEG_SCALES if cs <= max_scale and orig_w >= cs * 8 and orig_h >= cs * 8
+    ]
+    scored = []
+    for cs in raw_scales:
+        phase, contrast, intra = _best_phase_and_contrast(rgb_raw, cs)
+        scored.append((contrast, -intra, cs, phase))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [(cs, phase) for _, _, cs, phase in scored[:_MAX_AUTO_SCALE_CANDIDATES]]
 
 
 def _evaluate_jpeg(
@@ -458,38 +671,52 @@ def _evaluate_jpeg(
         return None, rec
 
     rgb_raw = np.asarray(img, dtype=np.uint8)
-    if jpeg_cell_size is not None:
-        candidates = [jpeg_cell_size]
-    else:
-        raw_candidates = [cs for cs in (2, 3, 4) if orig_w >= cs * 8 and orig_h >= cs * 8]
-        if not raw_candidates:
-            rec.reasons.append("Image too small for integer JPEG cell sampling.")
-            return None, rec
-        scored = sorted((_intra_cell_mad(rgb_raw, cs), cs) for cs in raw_candidates)
-        candidates = [cs for _, cs in scored]
+    scale_candidates = _select_jpeg_scale_candidates(
+        rgb_raw, jpeg_cell_size=jpeg_cell_size, max_scale=max_scale
+    )
+    if not scale_candidates:
+        rec.reasons.append("Image too small for integer JPEG cell sampling.")
+        return None, rec
 
+    k_candidates = _jpeg_color_candidates(jpeg_colors)
     best_failed: InboxFileRecord | None = None
-    best_mae = float("inf")
-    for cs in candidates:
-        if orig_w < cs * 4 or orig_h < cs * 4:
+    best_rank: tuple[int, float] = (0, float("inf"))
+
+    for cs, phase in scale_candidates:
+        ox, oy = phase
+        if orig_w - ox < cs * 4 or orig_h - oy < cs * 4:
             continue
-        art, cand_rec = _evaluate_jpeg_candidate(
-            img,
-            rgb_raw,
-            path,
-            source_sha256,
-            work_id,
-            cs,
-            jpeg_colors=jpeg_colors,
-            max_scale=max_scale,
-            max_jpeg_mae=max_jpeg_mae,
-            max_jpeg_outlier_pct=max_jpeg_outlier_pct,
-        )
-        if art is not None and cand_rec.accepted:
-            return art, cand_rec
-        if cand_rec.mae is not None and cand_rec.mae < best_mae:
-            best_mae = cand_rec.mae
-            best_failed = cand_rec
+        aligned_img = img if (ox == 0 and oy == 0) else img.crop((ox, oy, orig_w, orig_h))
+        aligned_rgb = rgb_raw if (ox == 0 and oy == 0) else rgb_raw[oy:, ox:]
+        noise = _intra_cell_mad(aligned_rgb, cs)
+        sampled, means = sample_grid(aligned_img, cs, method="medoid")
+        medoid_rgb = np.asarray(sampled.convert("RGB"), dtype=np.float32)
+
+        for k in k_candidates:
+            art, cand_rec = _evaluate_jpeg_quantized(
+                aligned_img,
+                sampled,
+                means,
+                medoid_rgb,
+                noise,
+                path,
+                source_sha256,
+                work_id,
+                cs,
+                phase,
+                (orig_w, orig_h),
+                k=k,
+                max_scale=max_scale,
+                max_jpeg_mae=max_jpeg_mae,
+                max_jpeg_outlier_pct=max_jpeg_outlier_pct,
+            )
+            if art is not None and cand_rec.accepted:
+                return art, cand_rec
+            # Prefer reporting an AA-only candidate over a higher-MAE failure, else lowest MAE.
+            rank = (1 if cand_rec.aa_only_candidate else 0, -(cand_rec.mae or 999.0))
+            if best_failed is None or rank > best_rank:
+                best_rank = rank
+                best_failed = cand_rec
 
     if best_failed is not None:
         return None, best_failed
@@ -498,13 +725,14 @@ def _evaluate_jpeg(
 
 
 def _render_summary_markdown(report: InboxIngestReport) -> str:
+    aa_candidates = [r for r in report.rejected if r.aa_only_candidate]
     lines = [
         f"# Inbox Ingest Summary: {report.work_prefix}",
         "",
         f"- Total images: **{report.total_files}**",
         f"- Accepted (`1x .pixelart`): **{report.accepted_count}**",
-        f"- Rejected: **{report.rejected_count}**",
-        f"- JPEG mode: `{report.jpeg_mode}` (k={report.jpeg_colors}, "
+        f"- Rejected: **{report.rejected_count}** (including **{len(aa_candidates)}** AA-review candidates with clean MAE)",
+        f"- JPEG mode: `{report.jpeg_mode}` (k_max={report.jpeg_colors}, "
         f"cell_size={report.jpeg_cell_size or 'auto'}, "
         f"max_mae={report.max_jpeg_mae}, max_outlier_pct={report.max_jpeg_outlier_pct}%)",
         f"- `manifest_sha256`: `{report.manifest_sha256}`",
@@ -516,8 +744,8 @@ def _render_summary_markdown(report: InboxIngestReport) -> str:
             [
                 "## Accepted Works",
                 "",
-                "| File | Work ID | Orig | 1x | Scale | Colors | MAE | Outliers (>25) | Score |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| File | Work ID | Orig | 1x | Scale | Phase | Colors | MAE | Outliers (>25) | Iso 1px | Note |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for rec in report.accepted:
@@ -527,10 +755,35 @@ def _render_summary_markdown(report: InboxIngestReport) -> str:
                 if rec.outlier_pct is not None
                 else "0%"
             )
+            phase_s = f"{rec.phase_offset[0]},{rec.phase_offset[1]}" if rec.phase_offset else "0,0"
+            iso_s = f"{rec.iso_1px_ratio * 100:.1f}%" if rec.iso_1px_ratio is not None else "-"
+            note_s = "dither-ok" if rec.dithering_relaxed else "100/100"
             lines.append(
                 f"| {rec.source_file} | `{rec.work_id}` | {rec.orig_width}x{rec.orig_height} | "
-                f"{rec.width}x{rec.height} | {rec.cell_size}x | {rec.palette_size} | "
-                f"{mae_s} | {out_s} | {rec.inspect_score}/100 |"
+                f"{rec.width}x{rec.height} | {rec.cell_size}x | {phase_s} | {rec.palette_size} | "
+                f"{mae_s} | {out_s} | {iso_s} | {note_s} |"
+            )
+        lines.append("")
+    if aa_candidates:
+        lines.extend(
+            [
+                "## AA Review Candidates (MAE OK, AA Warning Only)",
+                "",
+                "| File | Orig | Scale | Phase | Colors | MAE | Outliers | AA px | AA ratio | Iso 1px |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for rec in aa_candidates:
+            scale_s = f"{rec.cell_size}x" if rec.cell_size is not None else "-"
+            phase_s = f"{rec.phase_offset[0]},{rec.phase_offset[1]}" if rec.phase_offset else "0,0"
+            mae_s = f"{rec.mae:.2f}" if rec.mae is not None else "-"
+            out_s = f"{rec.outlier_pct:.2f}%" if rec.outlier_pct is not None else "-"
+            aa_px = str(rec.aa_pixel_count) if rec.aa_pixel_count is not None else "-"
+            aa_r = f"{rec.aa_edge_ratio:.2f}" if rec.aa_edge_ratio is not None else "-"
+            iso_s = f"{rec.iso_1px_ratio * 100:.1f}%" if rec.iso_1px_ratio is not None else "-"
+            lines.append(
+                f"| {rec.source_file} | {rec.orig_width}x{rec.orig_height} | {scale_s} | {phase_s} | "
+                f"{rec.palette_size or '-'} | {mae_s} | {out_s} | {aa_px} | {aa_r} | {iso_s} |"
             )
         lines.append("")
     if report.rejected:
@@ -538,18 +791,19 @@ def _render_summary_markdown(report: InboxIngestReport) -> str:
             [
                 "## Rejected Files",
                 "",
-                "| File | Format | Orig | Scale | MAE | Outliers | Reasons |",
-                "| --- | --- | --- | --- | --- | --- | --- |",
+                "| File | Format | Orig | Scale | Colors | MAE | Outliers | AA ratio | Reasons |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for rec in report.rejected:
             scale_s = f"{rec.cell_size}x" if rec.cell_size is not None else "-"
             mae_s = f"{rec.mae:.2f}" if rec.mae is not None else "-"
             out_s = f"{rec.outlier_pct:.2f}%" if rec.outlier_pct is not None else "-"
+            aa_r = f"{rec.aa_edge_ratio:.2f}" if rec.aa_edge_ratio is not None else "-"
             reason_s = "; ".join(rec.reasons or rec.warnings or ["Rejected"]).replace("|", "/")
             lines.append(
                 f"| {rec.source_file} | {rec.source_format} | {rec.orig_width}x{rec.orig_height} | "
-                f"{scale_s} | {mae_s} | {out_s} | {reason_s} |"
+                f"{scale_s} | {rec.palette_size or '-'} | {mae_s} | {out_s} | {aa_r} | {reason_s} |"
             )
         lines.append("")
     return "\n".join(lines)
@@ -643,6 +897,7 @@ def ingest_inbox_folder(
                         "palette_size": rec.palette_size,
                         "iso_1px_count": rec.iso_1px_count,
                         "iso_1px_ratio": rec.iso_1px_ratio,
+                        "dithering_relaxed": rec.dithering_relaxed,
                         "source_sha256": rec.source_sha256,
                         "dhash": rec.dhash,
                         "pixelart_sha256": rec.pixelart_sha256,

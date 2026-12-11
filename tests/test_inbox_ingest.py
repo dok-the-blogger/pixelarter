@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image, ImageFilter
 
 from pixelarter.data.corpus import merge_corpora
-from pixelarter.data.inbox_ingest import ingest_inbox_folder
+from pixelarter.data.inbox_ingest import _jpeg_color_candidates, ingest_inbox_folder
 
 
 def _make_structured_sprite(width: int = 32, height: int = 32) -> np.ndarray:
@@ -140,3 +140,62 @@ def test_ingest_classic_medoid_jpeg_accepts_clean_and_rejects_blurry(tmp_path: P
     assert report_off.rejected_count == 2
     loaded = json.loads((out_off / "report.json").read_text(encoding="utf-8"))
     assert loaded["rejected_count"] == 2
+
+
+def test_ingest_accepts_clean_pc98_dithering_and_phase_shifted_and_high_scale(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "mixed"
+    out = tmp_path / "out"
+    src.mkdir()
+
+    # 1. Clean 1x1 checkerboard dithering (~9% isolated 1px pixels, zero single-occurrence noise).
+    dither_sprite = _make_structured_sprite(40, 40)
+    for y in range(18, 28):
+        for x in range(18, 34):
+            if (x + y) % 2 == 0:
+                dither_sprite[y, x] = [245, 245, 250]
+            else:
+                dither_sprite[y, x] = [70, 130, 220]
+    up2_dither = np.repeat(np.repeat(dither_sprite, 2, axis=0), 2, axis=1)
+    Image.fromarray(up2_dither, mode="RGB").save(
+        src / "pc98_dither.jpg", format="JPEG", quality=94, subsampling=0
+    )
+
+    # 2. Phase-shifted 2x JPEG (1px cropped from left and top).
+    base_sprite = _make_structured_sprite(40, 40)
+    up2_shifted = np.repeat(np.repeat(base_sprite, 2, axis=0), 2, axis=1)[1:, 1:]
+    Image.fromarray(up2_shifted, mode="RGB").save(
+        src / "shifted_2x.jpg", format="JPEG", quality=94, subsampling=0
+    )
+
+    # 3. 5x upscaled JPEG (outside old 2/3/4 range).
+    up5 = np.repeat(np.repeat(base_sprite, 5, axis=0), 5, axis=1)
+    Image.fromarray(up5, mode="RGB").save(
+        src / "scale_5x.jpg", format="JPEG", quality=94, subsampling=0
+    )
+
+    report = ingest_inbox_folder(
+        src,
+        out,
+        work_prefix="mixed",
+        jpeg_mode="classic_medoid",
+        jpeg_colors=24,
+    )
+
+    assert report.accepted_count == 3, [(r.source_file, r.reasons) for r in report.rejected]
+    by_name = {r.source_file: r for r in report.accepted}
+    assert by_name["pc98_dither.jpg"].dithering_relaxed is True
+    assert by_name["pc98_dither.jpg"].iso_1px_ratio is not None
+    assert by_name["pc98_dither.jpg"].iso_1px_ratio > 0.05
+    assert by_name["shifted_2x.jpg"].cell_size == 2
+    assert by_name["shifted_2x.jpg"].phase_offset == (1, 1)
+    assert by_name["scale_5x.jpg"].cell_size == 5
+    assert by_name["scale_5x.jpg"].width == 40
+    assert by_name["scale_5x.jpg"].height == 40
+
+
+def test_jpeg_color_candidates_ladder() -> None:
+    assert _jpeg_color_candidates(16) == [16]
+    assert _jpeg_color_candidates(24) == [16, 20, 24]
+    assert _jpeg_color_candidates(64) == [16, 20, 24, 32, 48, 64]
