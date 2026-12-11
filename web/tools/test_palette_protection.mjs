@@ -27,6 +27,7 @@ const sandbox = {
   Promise,
   URL,
   setTimeout,
+  AbortController,
 };
 vm.runInNewContext(sourceCode, sandbox, { filename: uiPath });
 const {
@@ -339,4 +340,162 @@ const cascadeCfg = {
   assert.equal(outPx[1], 126);
   assert.equal(outPx[2], 146);
   console.log("PASS isolated Blob Worker source + seamless fallback when Worker fires onerror(Event)");
+}
+
+
+// Test 12: Cancel during model download aborts immediately and allows a clean retry
+{
+  const cascadeCfg = {
+    pipeline: "two_pass_cascade",
+    passes: [
+      { id: "pass1", label: "Pass 1", onnx_file: "pass1.onnx", input_size: 16, target_size: 16, palette_size: 0, palette_version: 0 },
+      { id: "pass2", label: "Pass 2", onnx_file: "pass2.onnx", input_size: 16, target_size: 16, palette_size: 0, palette_version: 0 },
+    ],
+  };
+
+  let fetchCalls = 0;
+  let abortedSignals = 0;
+  let workerCreated = 0;
+  let resolveSlowFetch = null;
+
+  const dispatcher = createCascadeDispatcher({
+    yieldStep: () => Promise.resolve(),
+    fetchAsset: async (relPath, init) => {
+      fetchCalls++;
+      if (fetchCalls === 1) {
+        return await new Promise((resolve, reject) => {
+          resolveSlowFetch = () =>
+            resolve({ ok: true, status: 200, arrayBuffer: async () => new Uint8Array([1, 0, 0, 0]).buffer });
+          init?.signal?.addEventListener("abort", () => {
+            abortedSignals++;
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      const tag = relPath.includes("pass2") ? 2 : 1;
+      return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([tag, 0, 0, 0]).buffer };
+    },
+    createWorker: () => {
+      workerCreated++;
+      return null;
+    },
+    importOrt: async () => ({
+      env: { wasm: {} },
+      Tensor: class Tensor {
+        constructor(type, data, dims) {
+          this.type = type;
+          this.data = data;
+          this.dims = dims;
+        }
+        async getData() {
+          return this.data;
+        }
+      },
+      InferenceSession: {
+        async create() {
+          return {
+            inputNames: ["input"],
+            outputNames: ["output"],
+            async run(feeds) {
+              return { output: feeds.input };
+            },
+            async release() {},
+          };
+        },
+      },
+    }),
+  });
+
+  const im = makeRgba(16, 16);
+  setPx(im, 0, 0, 100, 120, 140, 255);
+
+  const firstRun = dispatcher.infer(cascadeCfg, {
+    width: 16,
+    height: 16,
+    rgba: im.data,
+    backendChoice: "wasm",
+  });
+  await Promise.resolve();
+  dispatcher.cancel();
+  await assert.rejects(firstRun, (err) => err?.cancelled === true && err?.message === "Cancelled");
+  assert.equal(abortedSignals, 1, "Expected AbortController signal to abort in-flight model download");
+  assert.equal(workerCreated, 0, "Worker must not be created after cancellation during download");
+  if (resolveSlowFetch) resolveSlowFetch();
+
+  // Subsequent run must succeed cleanly without poisoned model cache
+  const retryRes = await dispatcher.infer(cascadeCfg, {
+    width: 16,
+    height: 16,
+    rgba: im.data,
+    backendChoice: "wasm",
+  });
+  assert.equal(retryRes.stats.tiles, 2);
+  console.log("PASS Cancel during model download aborts immediately and allows clean retry");
+}
+
+// Test 13: Cancel between Pass 1 and Pass 2 ONNX session creation aborts before inference starts
+{
+  const cascadeCfg = {
+    pipeline: "two_pass_cascade",
+    passes: [
+      { id: "pass1", label: "Pass 1", onnx_file: "pass1.onnx", input_size: 16, target_size: 16, palette_size: 0, palette_version: 0 },
+      { id: "pass2", label: "Pass 2", onnx_file: "pass2.onnx", input_size: 16, target_size: 16, palette_size: 0, palette_version: 0 },
+    ],
+  };
+
+  let sessionsCreated = 0;
+  let tilesExecuted = 0;
+  let dispatcherRef = null;
+
+  dispatcherRef = createCascadeDispatcher({
+    yieldStep: () => Promise.resolve(),
+    fetchAsset: async (relPath) => {
+      const tag = relPath.includes("pass2") ? 2 : 1;
+      return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([tag, 0, 0, 0]).buffer };
+    },
+    createWorker: () => null,
+    importOrt: async () => ({
+      env: { wasm: {} },
+      Tensor: class Tensor {
+        constructor(type, data, dims) {
+          this.type = type;
+          this.data = data;
+          this.dims = dims;
+        }
+        async getData() {
+          return this.data;
+        }
+      },
+      InferenceSession: {
+        async create() {
+          sessionsCreated++;
+          if (sessionsCreated === 1) {
+            dispatcherRef.cancel();
+          }
+          return {
+            inputNames: ["input"],
+            outputNames: ["output"],
+            async run(feeds) {
+              tilesExecuted++;
+              return { output: feeds.input };
+            },
+            async release() {},
+          };
+        },
+      },
+    }),
+  });
+
+  const im = makeRgba(16, 16);
+  setPx(im, 0, 0, 100, 120, 140, 255);
+
+  await assert.rejects(
+    dispatcherRef.infer(cascadeCfg, { width: 16, height: 16, rgba: im.data, backendChoice: "wasm" }),
+    (err) => err?.cancelled === true && err?.message === "Cancelled"
+  );
+  assert.equal(sessionsCreated, 1, "Pass 2 session creation must not start after cancellation");
+  assert.equal(tilesExecuted, 0, "No tiles may execute after cancellation during session setup");
+  console.log("PASS Cancel between Pass 1 and Pass 2 session creation stops cleanly");
 }
