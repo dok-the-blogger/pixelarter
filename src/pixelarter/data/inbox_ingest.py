@@ -520,6 +520,35 @@ def _evaluate_jpeg_quantized(
     outlier_count = int(np.sum(pixel_diff > 25.0))
     outlier_pct = float(outlier_count * 100.0 / pixel_diff.size)
 
+    palette_len = len(art.palette or [])
+    if mae > max_jpeg_mae or outlier_pct > max_jpeg_outlier_pct:
+        fast_reasons: list[str] = []
+        if mae > max_jpeg_mae:
+            fast_reasons.append(f"JPEG restoration MAE {mae:.2f} > limit {max_jpeg_mae:.2f}.")
+        if outlier_pct > max_jpeg_outlier_pct:
+            fast_reasons.append(
+                f"JPEG outlier rate {outlier_pct:.2f}% ({outlier_count} px > 25/255) "
+                f"> limit {max_jpeg_outlier_pct:.2f}%."
+            )
+        return None, InboxFileRecord(
+            source_file=path.name,
+            source_format=path.suffix.lower().lstrip("."),
+            source_sha256=source_sha256,
+            orig_width=orig_w,
+            orig_height=orig_h,
+            accepted=False,
+            cell_size=cs,
+            phase_offset=phase if phase != (0, 0) else None,
+            width=art.width,
+            height=art.height,
+            palette_size=palette_len,
+            reasons=fast_reasons,
+            jpeg_noise=round(noise, 4),
+            mae=round(mae, 4),
+            outlier_count=outlier_count,
+            outlier_pct=round(outlier_pct, 4),
+        )
+
     res = inspect_image(art_rgba, max_scale=max_scale, strict=True)
     indices = np.asarray(art.indices, dtype=np.int32)
     palette_len = len(art.palette or [])
@@ -641,7 +670,14 @@ def _select_jpeg_scale_candidates(
         phase, contrast, intra = _best_phase_and_contrast(rgb_raw, cs)
         scored.append((contrast, -intra, cs, phase))
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [(cs, phase) for _, _, cs, phase in scored[:_MAX_AUTO_SCALE_CANDIDATES]]
+    if not scored:
+        return []
+    best_contrast = scored[0][0]
+    cap = 2 if best_contrast >= 2.0 else _MAX_AUTO_SCALE_CANDIDATES
+    kept = [
+        (cs, phase) for contrast, _, cs, phase in scored[:cap] if contrast >= best_contrast * 0.65
+    ]
+    return kept or [(scored[0][2], scored[0][3])]
 
 
 def _evaluate_jpeg(
