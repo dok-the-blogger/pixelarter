@@ -37,6 +37,7 @@ SELF_REFINE_IDEMPOTENCY_WEIGHT = 0.15
 EXACT_SETTLED_PRESERVATION_WEIGHT = 0.25
 TEACHER_REFRESH_EVERY_N_EPOCHS = 4
 UNIFIED_STEM_AUX_WEIGHT = 0.15
+UNIFIED_CONTOUR_AUX_WEIGHT = 0.02
 
 
 def cosine_lr(training: TrainingConfig, epoch: int) -> float:
@@ -248,9 +249,7 @@ def _apply_tail_init_weights(model: nn.Module, tail_init_path: str | Path) -> No
     """Warm-start tail weights on models supporting dual warm-start (UnifiedPaletteCNN)."""
     load_tail = getattr(model, "load_tail_weights", None)
     if not callable(load_tail):
-        raise ValueError(
-            f"Model {type(model).__name__} does not support --tail-init-weights"
-        )
+        raise ValueError(f"Model {type(model).__name__} does not support --tail-init-weights")
     checkpoint = load_checkpoint(tail_init_path)
     state = _extract_model_state(checkpoint, tail_init_path)
     load_tail(state)
@@ -422,14 +421,13 @@ def _exact_settled_penalty(
     targets: torch.Tensor,
 ) -> torch.Tensor:
     """Drive snap_gate -> 0 on pixels where the Pass-1 input already equals ground truth (<0.5 LSB)."""
-    exact_settled = (
-        (center_input - targets).abs().amax(dim=1, keepdim=True) < (0.5 / 255.0)
-    ).to(dtype=cropped_pred.dtype)
+    exact_settled = ((center_input - targets).abs().amax(dim=1, keepdim=True) < (0.5 / 255.0)).to(
+        dtype=cropped_pred.dtype
+    )
     return (
         EXACT_SETTLED_PRESERVATION_WEIGHT
         * (exact_settled * (cropped_pred - center_input).abs()).mean()
     )
-
 
 
 def _forward_train_batch(
@@ -444,25 +442,46 @@ def _forward_train_batch(
     tw: int,
     uses_polish: bool,
     uses_unified_aux: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     if uses_unified_aux:
         s_batch = _sample_batch_polish_strength(active_inputs, targets, in_hs, in_ws, th, tw)
-        outputs, rgb_mid, _ = model.forward_train_aux(
+        outputs, rgb_mid, barrier_map = model.forward_train_aux(
             active_inputs, polish_strength=s_batch, palette=active_palettes
         )
-        return outputs, rgb_mid
+        return outputs, rgb_mid, barrier_map
     if uses_polish:
         s_batch = _sample_batch_polish_strength(active_inputs, targets, in_hs, in_ws, th, tw)
         if active_palettes is not None:
-            return model(active_inputs, polish_strength=s_batch, palette=active_palettes), None
-        return model(active_inputs, polish_strength=s_batch), None
-    return model(active_inputs), None
+            return (
+                model(active_inputs, polish_strength=s_batch, palette=active_palettes),
+                None,
+                None,
+            )
+        return model(active_inputs, polish_strength=s_batch), None, None
+    return model(active_inputs), None, None
+
+
+def _target_contour_mask(targets: torch.Tensor, threshold: float = 0.02) -> torch.Tensor:
+    """Binary 4-neighbor contour boundary mask `[B, 1, H, W]` from clean RGB targets."""
+    t = targets.detach().float()
+    diff_max = torch.zeros_like(t[:, :1])
+    if t.shape[-1] > 1:
+        dx = (t[:, :, :, 1:] - t[:, :, :, :-1]).abs().mean(dim=1, keepdim=True)
+        diff_max[:, :, :, :-1] = torch.maximum(diff_max[:, :, :, :-1], dx)
+        diff_max[:, :, :, 1:] = torch.maximum(diff_max[:, :, :, 1:], dx)
+    if t.shape[-2] > 1:
+        dy = (t[:, :, 1:, :] - t[:, :, :-1, :]).abs().mean(dim=1, keepdim=True)
+        diff_max[:, :, :-1, :] = torch.maximum(diff_max[:, :, :-1, :], dy)
+        diff_max[:, :, 1:, :] = torch.maximum(diff_max[:, :, 1:, :], dy)
+    return (diff_max > threshold).to(dtype=torch.float32)
 
 
 def _update_epoch_lr(
     model: nn.Module, optimizer: torch.optim.Optimizer, training: TrainingConfig, epoch_1b: int
 ) -> float:
-    base_lr = cosine_lr(training, epoch_1b) if training.lr_schedule == "cosine" else float(training.lr)
+    base_lr = (
+        cosine_lr(training, epoch_1b) if training.lr_schedule == "cosine" else float(training.lr)
+    )
     update_lrs = getattr(model, "update_optimizer_lrs", None)
     if callable(update_lrs):
         update_lrs(optimizer, base_lr, epoch_1b)
@@ -541,7 +560,7 @@ def _run_epoch(
 
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            outputs, rgb_mid = _forward_train_batch(
+            outputs, rgb_mid, barrier_map = _forward_train_batch(
                 model,
                 active_inputs,
                 targets,
@@ -569,6 +588,16 @@ def _run_epoch(
             if stem_aux_criterion is not None and rgb_mid is not None and active_inputs is inputs:
                 mid_cropped = rgb_mid[:, :, h_start : h_start + th, w_start : w_start + tw].float()
                 loss = loss + UNIFIED_STEM_AUX_WEIGHT * stem_aux_criterion(mid_cropped, targets)
+            if uses_unified_aux and barrier_map is not None and active_inputs is inputs:
+                barrier_cropped = (
+                    barrier_map[:, :, h_start : h_start + th, w_start : w_start + tw]
+                    .float()
+                    .clamp(1e-6, 1.0 - 1e-6)
+                )
+                contour_target = _target_contour_mask(targets)
+                loss = loss + UNIFIED_CONTOUR_AUX_WEIGHT * nn.functional.binary_cross_entropy(
+                    barrier_cropped, contour_target
+                )
             for k, v in batch_comps.items():
                 comp_sums[k] = comp_sums.get(k, 0.0) + v
         else:
@@ -808,9 +837,7 @@ def _attach_teacher_cache_to_dataset(
         dataset.enable_candidate_palette(palette_size=int(getattr(model, "palette_size", 64)))
     if teacher_cache is not None:
         teacher_cache.image_paths = list(dataset.image_paths)
-        print(
-            f"Populating Pass-1 teacher cache across {len(teacher_cache.image_paths)} work(s)..."
-        )
+        print(f"Populating Pass-1 teacher cache across {len(teacher_cache.image_paths)} work(s)...")
         t_cache0 = time.perf_counter()
         teacher_cache.populate_all(device, amp_dtype=amp_dtype)
         dataset.set_pass1_teacher_cache(teacher_cache, real_mix_prob=0.38)

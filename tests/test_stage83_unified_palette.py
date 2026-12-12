@@ -192,7 +192,9 @@ def test_unified_train_loop_dual_warmstart_and_two_phase_lr(tmp_path: Path) -> N
     # Run 1-epoch smoke train_loop on CPU
     save_dir = tmp_path / "run_s83"
     cfg = Config(
-        dataset=DatasetConfig(data_dir=str(tmp_path), input_size=32, target_size=16, epoch_length=2),
+        dataset=DatasetConfig(
+            data_dir=str(tmp_path), input_size=32, target_size=16, epoch_length=2
+        ),
         dataloader=DataLoaderConfig(batch_size=2, num_workers=0, shuffle=False, pin_memory=False),
         model=ModelConfig(name="unified_palette_cnn", base_channels=32, num_blocks=2),
         training=TrainingConfig(
@@ -273,3 +275,77 @@ def test_calib_art_paired_suite_and_infer_full_canvas(tmp_path: Path) -> None:
     restored = model.infer_full_canvas(rgb, window=32, target=16, device="cpu", batch_size=2)
     assert restored.shape == (16, 16, 3)
     assert restored.dtype == np.uint8
+
+
+def test_contour_barrier_receives_gradients_and_updates() -> None:
+    """Zero-init barrier_scale has nonzero grad at step 0 and contour_head updates by step 1."""
+    torch.manual_seed(7)
+    model = UnifiedPaletteCNN(base_channels=32, num_blocks=2).train()
+    # Simulate warm-started Stage 8.2 tail (fresh PalettePointerHead has zero-init projections)
+    with torch.no_grad():
+        model.tail_net.pointer_head.res_proj.weight.normal_(0.0, 0.05)
+        model.tail_net.pointer_head.query_proj.weight.normal_(0.0, 0.05)
+    opt = torch.optim.Adam(model.parameters(), lr=1e-2)
+    x = torch.rand(2, 3, 24, 24)
+    target = torch.rand(2, 3, 24, 24)
+
+    # Step 0: pure end-to-end loss (no aux barrier supervision) must still produce nonzero grad on barrier_scale
+    opt.zero_grad()
+    out0 = model(x)
+    loss0 = torch.nn.functional.mse_loss(out0, target)
+    loss0.backward()
+    assert model.barrier_scale.grad is not None
+    assert float(model.barrier_scale.grad.abs().item()) > 0.0
+    opt.step()
+    assert float(model.barrier_scale.abs().item()) > 0.0
+
+    # Step 1: now that barrier_scale != 0, contour_head must also receive nonzero gradients and move
+    before_w = model.contour_head[0].weight.detach().clone()
+    opt.zero_grad()
+    out1 = model(x)
+    loss1 = torch.nn.functional.mse_loss(out1, target)
+    loss1.backward()
+    assert model.contour_head[0].weight.grad is not None
+    assert float(model.contour_head[0].weight.grad.abs().max().item()) > 0.0
+    opt.step()
+    assert not torch.allclose(before_w, model.contour_head[0].weight.detach())
+
+
+def test_unified_default_polish_strength_resolution() -> None:
+    """Updating model.default_polish_strength (as Lab does) governs forward and infer_full_canvas."""
+    torch.manual_seed(11)
+    model = UnifiedPaletteCNN(base_channels=32, num_blocks=2).eval()
+    x = torch.rand(1, 3, 24, 24)
+    img = (x[0].permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+
+    model.default_polish_strength = 0.0
+    with torch.no_grad():
+        out_zero = model(x)
+    assert torch.allclose(out_zero, x, atol=1e-5)
+    canvas_zero = model.infer_full_canvas(img, window=24, target=16, device="cpu", batch_size=2)
+    assert np.array_equal(canvas_zero, img)
+
+    model.default_polish_strength = 1.0
+    with torch.no_grad():
+        out_one = model(x)
+    assert not torch.allclose(out_one, x, atol=1e-4)
+    canvas_one = model.infer_full_canvas(img, window=24, target=16, device="cpu", batch_size=2)
+    assert not np.array_equal(canvas_one, img)
+
+
+def test_restore_tiled_dispatches_unified_full_canvas() -> None:
+    """Standard restore_tiled routes UnifiedPaletteCNN through infer_full_canvas identically to Lab."""
+    from pixelarter.inference.pipeline import restore_tiled
+    from pixelarter.lab.runner import _tiled_infer
+
+    torch.manual_seed(19)
+    model = UnifiedPaletteCNN(base_channels=32, num_blocks=2).eval()
+    rng = np.random.default_rng(19)
+    arr = rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8)
+    pil_img = Image.fromarray(arr, mode="RGB")
+
+    via_pipeline = np.asarray(
+        restore_tiled(model, pil_img, input_size=32, target_size=16, device="cpu")
+    )
+    via_lab = _tiled_infer(model, arr, window=32, target=16, device="cpu", batch_size=16)
+    assert np.array_equal(via_pipeline, via_lab)
