@@ -572,3 +572,48 @@ def test_paired_suite_rejects_tampered_sha_and_unknown_filters(
     )
     with pytest.raises(ValueError, match="Unknown paired cases"):
         load_paired_suite(bad_case_suite)
+
+
+def test_paired_suite_loads_local_pixelart_works_dir(tmp_path: Path) -> None:
+    from pixelarter.formats.pixelart import save_pixelart
+    from pixelarter.lab.paired import DEFAULT_COMPACT_CASES, load_paired_suite
+    from pixelarter.models.pixelart import PixelArtImage
+
+    works_dir = tmp_path / "works"
+    works_dir.mkdir()
+    indices = np.array([[0, 1, 0, 1], [1, 2, 1, 2], [0, 1, 2, 0], [2, 2, 1, 0]], dtype=np.int32)
+    img = PixelArtImage(
+        width=4,
+        height=4,
+        palette_mode="embedded",
+        palette_id=None,
+        palette=["#112233", "#44aa66", "#eecc22"],
+        transparent_index=None,
+        indices=indices,
+    )
+    save_pixelart(img, works_dir / "sample_work.pixelart")
+
+    suite_path = tmp_path / "paired_suite.json"
+    suite_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "benchmark": "calib_art",
+                "preset": "compact",
+                "works_dir": "works",
+                "cases": list(DEFAULT_COMPACT_CASES),
+                "work_ids": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    bench, bench_sha, works = load_paired_suite(suite_path)
+    assert bench == "calib_art"
+    assert len(bench_sha) == 64
+    assert len(works) == 1
+    assert works[0]["id"] == "sample_work"
+    assert works[0]["artist"] == "sample"
+    assert works[0]["target_rgba"].shape == (4, 4, 4)
+    assert works[0]["palette_rgb"].shape == (3, 3)
+    assert set(works[0]["inputs"].keys()) == set(DEFAULT_COMPACT_CASES)
