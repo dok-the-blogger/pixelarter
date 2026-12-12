@@ -7,6 +7,7 @@ on:
       - 'src/pixelarter/formats/**'
       - 'src/pixelarter/models/pixelart.py'
       - 'src/pixelarter/palette/registry.py'
+      - 'src/pixelarter/palette/monochrome.py'
       - 'src/pixelarter/view/**'
       - 'src/pixelarter/inference/restoration.py'
       - 'src/pixelarter/cli.py'

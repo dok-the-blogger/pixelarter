@@ -36,6 +36,7 @@ pixelarter = "pixelarter.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"pixelarter.view" = ["ink_paper.html"]
 "pixelarter.calib45" = ["*.json", "*.html"]
 "pixelarter.calib43" = ["*.json"]
 "pixelarter.lab" = ["templates/*.html"]
