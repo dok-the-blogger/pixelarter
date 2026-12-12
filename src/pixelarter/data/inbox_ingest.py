@@ -32,6 +32,9 @@ DEFAULT_MAX_SCALE = 16
 DEFAULT_JPEG_COLORS = 16
 DEFAULT_MAX_JPEG_MAE = 6.0
 DEFAULT_MAX_JPEG_OUTLIER_PCT = 2.0
+DEFAULT_MAX_AA_MAE_LOW_PALETTE = 4.5
+DEFAULT_MAX_AA_MAE_HIGH_PALETTE = 2.5
+DEFAULT_MAX_AA_OUTLIER_PCT = 0.1
 MAX_DITHERING_ORPHAN_RATIO = 0.15
 MAX_DITHERING_PALETTE_SIZE = 64
 _ORPHAN_REASON_PREFIX = "High ratio of isolated 1px orphan pixels"
@@ -62,6 +65,7 @@ class InboxFileRecord:
     inspect_score: int | None = None
     pixel_perfect: bool = False
     dithering_relaxed: bool = False
+    aa_relaxed: bool = False
     aa_only_candidate: bool = False
     aa_pixel_count: int | None = None
     aa_edge_ratio: float | None = None
@@ -270,6 +274,61 @@ def _is_clean_manual_dithering(res: PngInspectionResult, *, palette_size: int) -
     return noise_orphans == 0 and orphan_ratio <= MAX_DITHERING_ORPHAN_RATIO and res.score >= 80
 
 
+def _resolve_max_aa_mae(
+    *,
+    jpeg_colors: int,
+    max_jpeg_mae: float,
+    max_aa_mae: float | None,
+) -> float:
+    """Resolve the strict MAE ceiling for accepting clean manual 1px AA."""
+    if max_aa_mae is not None:
+        return min(max_jpeg_mae, max_aa_mae)
+    default_cap = (
+        DEFAULT_MAX_AA_MAE_LOW_PALETTE
+        if jpeg_colors <= 24
+        else DEFAULT_MAX_AA_MAE_HIGH_PALETTE
+    )
+    return min(max_jpeg_mae, default_cap)
+
+
+def _is_clean_manual_aa(
+    res: PngInspectionResult,
+    *,
+    palette_size: int,
+    mae: float,
+    max_aa_mae: float,
+    outlier_pct: float,
+    max_aa_outlier_pct: float,
+    is_native_1x: bool,
+) -> bool:
+    """True when a JPEG candidate has clean manual 1px AA (+optional 1x1 dither) under strict gates."""
+    if not (
+        res.has_rgb_antialiasing
+        and is_native_1x
+        and mae <= max_aa_mae
+        and outlier_pct <= max_aa_outlier_pct
+        and not res.warnings
+        and res.reasons
+    ):
+        return False
+    structure = res.metadata.get("structure", {})
+    noise_orphans = int(structure.get("noise_orphan_count", 1))
+    orphan_ratio = float(structure.get("orphan_ratio", 1.0))
+    if noise_orphans != 0:
+        return False
+    for reason in res.reasons:
+        if reason.startswith(_AA_REASON_PREFIX):
+            continue
+        if (
+            reason.startswith(_ORPHAN_REASON_PREFIX)
+            and palette_size <= MAX_DITHERING_PALETTE_SIZE
+            and orphan_ratio <= MAX_DITHERING_ORPHAN_RATIO
+        ):
+            continue
+        return False
+    return True
+
+
 def _is_aa_only_candidate(
     res: PngInspectionResult,
     *,
@@ -281,29 +340,15 @@ def _is_aa_only_candidate(
     is_native_1x: bool,
 ) -> bool:
     """True when a JPEG candidate passed MAE/outliers/1x-grid and failed only RGB AA (+dither)."""
-    if not (
-        res.has_rgb_antialiasing
-        and is_native_1x
-        and mae <= max_jpeg_mae
-        and outlier_pct <= max_jpeg_outlier_pct
-        and not res.warnings
-    ):
-        return False
-    structure = res.metadata.get("structure", {})
-    noise_orphans = int(structure.get("noise_orphan_count", 1))
-    orphan_ratio = float(structure.get("orphan_ratio", 1.0))
-    for reason in res.reasons:
-        if reason.startswith(_AA_REASON_PREFIX):
-            continue
-        if (
-            reason.startswith(_ORPHAN_REASON_PREFIX)
-            and palette_size <= MAX_DITHERING_PALETTE_SIZE
-            and noise_orphans == 0
-            and orphan_ratio <= MAX_DITHERING_ORPHAN_RATIO
-        ):
-            continue
-        return False
-    return True
+    return _is_clean_manual_aa(
+        res,
+        palette_size=palette_size,
+        mae=mae,
+        max_aa_mae=max_jpeg_mae,
+        outlier_pct=outlier_pct,
+        max_aa_outlier_pct=max_jpeg_outlier_pct,
+        is_native_1x=is_native_1x,
+    )
 
 
 def _quantize_sampled_grid(
@@ -508,6 +553,9 @@ def _evaluate_jpeg_quantized(
     max_scale: int,
     max_jpeg_mae: float,
     max_jpeg_outlier_pct: float,
+    allow_manual_aa: bool = True,
+    max_aa_mae: float = DEFAULT_MAX_AA_MAE_HIGH_PALETTE,
+    max_aa_outlier_pct: float = DEFAULT_MAX_AA_OUTLIER_PCT,
 ) -> tuple[PixelArtImage | None, InboxFileRecord]:
     orig_w, orig_h = orig_size
     art = _quantize_sampled_grid(source_img, sampled, means, cell_size=cs, colors=k)
@@ -572,9 +620,20 @@ def _evaluate_jpeg_quantized(
         and not res.warnings
         and not res.reasons
     )
-    dithering_relaxed = dither_ok and not strict_ok
+    aa_ok = allow_manual_aa and _is_clean_manual_aa(
+        res,
+        palette_size=palette_len,
+        mae=mae,
+        max_aa_mae=max_aa_mae,
+        outlier_pct=outlier_pct,
+        max_aa_outlier_pct=max_aa_outlier_pct,
+        is_native_1x=audit.is_native_1x,
+    )
+    aa_relaxed = aa_ok and not strict_ok and not dither_ok
+    dither_in_reasons = any(r.startswith(_ORPHAN_REASON_PREFIX) for r in res.reasons)
+    dithering_relaxed = (dither_ok and not strict_ok) or (aa_relaxed and dither_in_reasons)
 
-    reasons = [] if dithering_relaxed else list(res.reasons)
+    reasons = [] if (dithering_relaxed or aa_relaxed) else list(res.reasons)
     if not audit.is_native_1x:
         reasons.append("Failed native 1x grid audit: " + "; ".join(audit.reasons))
     if mae > max_jpeg_mae:
@@ -585,7 +644,7 @@ def _evaluate_jpeg_quantized(
             f"> limit {max_jpeg_outlier_pct:.2f}%."
         )
 
-    aa_only = _is_aa_only_candidate(
+    aa_only = (not aa_relaxed) and _is_aa_only_candidate(
         res,
         palette_size=palette_len,
         mae=mae,
@@ -611,6 +670,7 @@ def _evaluate_jpeg_quantized(
         inspect_score=res.score,
         pixel_perfect=res.pixel_perfect,
         dithering_relaxed=dithering_relaxed,
+        aa_relaxed=aa_relaxed,
         aa_only_candidate=aa_only,
         aa_pixel_count=aa_pixel_count,
         aa_edge_ratio=aa_edge_ratio,
@@ -626,7 +686,7 @@ def _evaluate_jpeg_quantized(
         iso_1px_ratio=round(iso_ratio, 6),
     )
 
-    if (strict_ok or dither_ok) and not reasons and audit.is_native_1x:
+    if (strict_ok or dither_ok or aa_ok) and not reasons and audit.is_native_1x:
         rgb_u8 = art_rgba[:, :, :3]
         visible = art_rgba[:, :, 3] > 0
         cand_rec.dhash = f"{dhash64(rgb_u8):016x}"
@@ -643,6 +703,7 @@ def _evaluate_jpeg_quantized(
             "jpeg_colors": k,
             "ingest_mode": "classic_medoid",
             "dithering_relaxed": dithering_relaxed,
+            "aa_relaxed": aa_relaxed,
             "mae": cand_rec.mae,
             "jpeg_noise": cand_rec.jpeg_noise,
             "outlier_pct": cand_rec.outlier_pct,
@@ -691,6 +752,9 @@ def _evaluate_jpeg(
     max_scale: int,
     max_jpeg_mae: float,
     max_jpeg_outlier_pct: float,
+    allow_manual_aa: bool = True,
+    max_aa_mae: float | None = None,
+    max_aa_outlier_pct: float = DEFAULT_MAX_AA_OUTLIER_PCT,
 ) -> tuple[PixelArtImage | None, InboxFileRecord]:
     img = Image.open(path).convert("RGB")
     orig_w, orig_h = img.size
@@ -715,6 +779,12 @@ def _evaluate_jpeg(
         return None, rec
 
     k_candidates = _jpeg_color_candidates(jpeg_colors)
+    resolved_aa_mae = _resolve_max_aa_mae(
+        jpeg_colors=jpeg_colors,
+        max_jpeg_mae=max_jpeg_mae,
+        max_aa_mae=max_aa_mae,
+    )
+    resolved_aa_outlier_pct = min(max_jpeg_outlier_pct, max_aa_outlier_pct)
     best_failed: InboxFileRecord | None = None
     best_rank: tuple[int, float] = (0, float("inf"))
 
@@ -745,6 +815,9 @@ def _evaluate_jpeg(
                 max_scale=max_scale,
                 max_jpeg_mae=max_jpeg_mae,
                 max_jpeg_outlier_pct=max_jpeg_outlier_pct,
+                allow_manual_aa=allow_manual_aa,
+                max_aa_mae=resolved_aa_mae,
+                max_aa_outlier_pct=resolved_aa_outlier_pct,
             )
             if art is not None and cand_rec.accepted:
                 return art, cand_rec
@@ -793,7 +866,14 @@ def _render_summary_markdown(report: InboxIngestReport) -> str:
             )
             phase_s = f"{rec.phase_offset[0]},{rec.phase_offset[1]}" if rec.phase_offset else "0,0"
             iso_s = f"{rec.iso_1px_ratio * 100:.1f}%" if rec.iso_1px_ratio is not None else "-"
-            note_s = "dither-ok" if rec.dithering_relaxed else "100/100"
+            if rec.aa_relaxed and rec.dithering_relaxed:
+                note_s = "aa+dither-ok"
+            elif rec.aa_relaxed:
+                note_s = "aa-ok"
+            elif rec.dithering_relaxed:
+                note_s = "dither-ok"
+            else:
+                note_s = "100/100"
             lines.append(
                 f"| {rec.source_file} | `{rec.work_id}` | {rec.orig_width}x{rec.orig_height} | "
                 f"{rec.width}x{rec.height} | {rec.cell_size}x | {phase_s} | {rec.palette_size} | "
@@ -856,6 +936,9 @@ def ingest_inbox_folder(
     max_scale: int = DEFAULT_MAX_SCALE,
     max_jpeg_mae: float = DEFAULT_MAX_JPEG_MAE,
     max_jpeg_outlier_pct: float = DEFAULT_MAX_JPEG_OUTLIER_PCT,
+    allow_manual_aa: bool = True,
+    max_aa_mae: float | None = None,
+    max_aa_outlier_pct: float = DEFAULT_MAX_AA_OUTLIER_PCT,
 ) -> InboxIngestReport:
     """Validate and convert all supported images in source_dir into 1x .pixelart works."""
     if jpeg_mode not in JPEG_MODES:
@@ -908,6 +991,9 @@ def ingest_inbox_folder(
                 max_scale=max_scale,
                 max_jpeg_mae=max_jpeg_mae,
                 max_jpeg_outlier_pct=max_jpeg_outlier_pct,
+                allow_manual_aa=allow_manual_aa,
+                max_aa_mae=max_aa_mae,
+                max_aa_outlier_pct=max_aa_outlier_pct,
             )
 
         if art is not None and rec.accepted and rec.output_path is not None:
@@ -934,6 +1020,7 @@ def ingest_inbox_folder(
                         "iso_1px_count": rec.iso_1px_count,
                         "iso_1px_ratio": rec.iso_1px_ratio,
                         "dithering_relaxed": rec.dithering_relaxed,
+                        "aa_relaxed": rec.aa_relaxed,
                         "source_sha256": rec.source_sha256,
                         "dhash": rec.dhash,
                         "pixelart_sha256": rec.pixelart_sha256,

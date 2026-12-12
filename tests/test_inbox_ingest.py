@@ -9,7 +9,13 @@ import numpy as np
 from PIL import Image, ImageFilter
 
 from pixelarter.data.corpus import merge_corpora
-from pixelarter.data.inbox_ingest import _jpeg_color_candidates, ingest_inbox_folder
+from pixelarter.data.inbox_ingest import (
+    _is_clean_manual_aa,
+    _jpeg_color_candidates,
+    _resolve_max_aa_mae,
+    ingest_inbox_folder,
+)
+from pixelarter.ingest.models import PngInspectionResult, Verdict
 
 
 def _make_structured_sprite(width: int = 32, height: int = 32) -> np.ndarray:
@@ -199,3 +205,167 @@ def test_jpeg_color_candidates_ladder() -> None:
     assert _jpeg_color_candidates(16) == [16]
     assert _jpeg_color_candidates(24) == [16, 20, 24]
     assert _jpeg_color_candidates(64) == [16, 20, 24, 32, 48, 64]
+
+
+def _make_manual_aa_sprite(width: int = 40, height: int = 40) -> np.ndarray:
+    """Build a crisp 1x sprite with deliberate 1px manual RGB anti-aliasing on a diagonal."""
+    bg = np.array([20, 24, 36], dtype=np.uint8)
+    fg = np.array([220, 224, 236], dtype=np.uint8)
+    mid = np.array([120, 124, 136], dtype=np.uint8)
+    accent = np.array([220, 60, 70], dtype=np.uint8)
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+    img[:, :] = bg
+    for y in range(4, height - 4):
+        for x in range(4, width - 4):
+            if x > y:
+                img[y, x] = fg
+            elif x == y:
+                img[y, x] = mid
+    # Add crisp 1px structural detail so native 1x grid audit passes.
+    img[6:14, 26:34] = accent
+    img[7, 27] = bg
+    img[9, 29] = bg
+    img[11, 31] = bg
+    return img
+
+
+def test_resolve_max_aa_mae_and_clean_manual_aa_gates() -> None:
+    assert _resolve_max_aa_mae(jpeg_colors=16, max_jpeg_mae=6.0, max_aa_mae=None) == 4.5
+    assert _resolve_max_aa_mae(jpeg_colors=24, max_jpeg_mae=6.0, max_aa_mae=None) == 4.5
+    assert _resolve_max_aa_mae(jpeg_colors=64, max_jpeg_mae=6.0, max_aa_mae=None) == 2.5
+    assert _resolve_max_aa_mae(jpeg_colors=24, max_jpeg_mae=2.0, max_aa_mae=None) == 2.0
+    assert _resolve_max_aa_mae(jpeg_colors=64, max_jpeg_mae=6.0, max_aa_mae=3.2) == 3.2
+
+    clean_res = PngInspectionResult(
+        verdict=Verdict.REJECTED,
+        score=75,
+        pixel_perfect=False,
+        has_rgb_antialiasing=True,
+        warnings=[],
+        reasons=[
+            "Opaque-background RGB anti-aliasing / soft edges detected (18 px, ratio=0.14).",
+            "High ratio of isolated 1px orphan pixels (40 px, ratio=0.08, single-occurrence=0).",
+        ],
+        metadata={"structure": {"noise_orphan_count": 0, "orphan_ratio": 0.08}},
+    )
+    # ALLOW: all rev 3 gates pass.
+    assert _is_clean_manual_aa(
+        clean_res,
+        palette_size=24,
+        mae=2.4,
+        max_aa_mae=2.5,
+        outlier_pct=0.04,
+        max_aa_outlier_pct=0.1,
+        is_native_1x=True,
+    )
+    # DENY: MAE exceeds ceiling.
+    assert not _is_clean_manual_aa(
+        clean_res,
+        palette_size=24,
+        mae=2.51,
+        max_aa_mae=2.5,
+        outlier_pct=0.04,
+        max_aa_outlier_pct=0.1,
+        is_native_1x=True,
+    )
+    # DENY: outliers exceed 0.1%.
+    assert not _is_clean_manual_aa(
+        clean_res,
+        palette_size=24,
+        mae=1.2,
+        max_aa_mae=2.5,
+        outlier_pct=0.11,
+        max_aa_outlier_pct=0.1,
+        is_native_1x=True,
+    )
+    # DENY: non-zero single-occurrence noise orphans.
+    noisy_res = PngInspectionResult(
+        verdict=Verdict.REJECTED,
+        score=75,
+        pixel_perfect=False,
+        has_rgb_antialiasing=True,
+        warnings=[],
+        reasons=["Opaque-background RGB anti-aliasing / soft edges detected (18 px, ratio=0.14)."],
+        metadata={"structure": {"noise_orphan_count": 1, "orphan_ratio": 0.01}},
+    )
+    assert not _is_clean_manual_aa(
+        noisy_res,
+        palette_size=24,
+        mae=1.2,
+        max_aa_mae=2.5,
+        outlier_pct=0.0,
+        max_aa_outlier_pct=0.1,
+        is_native_1x=True,
+    )
+    # DENY: extra warning or failed 1x grid audit.
+    warn_res = PngInspectionResult(
+        verdict=Verdict.REJECTED,
+        score=75,
+        pixel_perfect=False,
+        has_rgb_antialiasing=True,
+        warnings=["Unexpected warning"],
+        reasons=["Opaque-background RGB anti-aliasing / soft edges detected (18 px, ratio=0.14)."],
+        metadata={"structure": {"noise_orphan_count": 0, "orphan_ratio": 0.0}},
+    )
+    assert not _is_clean_manual_aa(
+        warn_res,
+        palette_size=24,
+        mae=1.0,
+        max_aa_mae=2.5,
+        outlier_pct=0.0,
+        max_aa_outlier_pct=0.1,
+        is_native_1x=True,
+    )
+    assert not _is_clean_manual_aa(
+        clean_res,
+        palette_size=24,
+        mae=1.0,
+        max_aa_mae=2.5,
+        outlier_pct=0.0,
+        max_aa_outlier_pct=0.1,
+        is_native_1x=False,
+    )
+
+
+def test_ingest_manual_aa_jpeg_allow_and_deny(tmp_path: Path) -> None:
+    src = tmp_path / "aa_src"
+    src.mkdir()
+    sprite = _make_manual_aa_sprite(40, 40)
+    up2 = np.repeat(np.repeat(sprite, 2, axis=0), 2, axis=1)
+    Image.fromarray(up2, mode="RGB").save(
+        src / "manual_aa_2x.jpg", format="JPEG", quality=95, subsampling=0
+    )
+
+    # ALLOW: default rev 3 mode accepts clean manual 1px AA.
+    out_allow = tmp_path / "out_allow"
+    report_allow = ingest_inbox_folder(
+        src,
+        out_allow,
+        work_prefix="deceiver",
+        jpeg_mode="classic_medoid",
+        jpeg_cell_size=2,
+        jpeg_colors=4,
+    )
+    assert report_allow.accepted_count == 1, [(r.source_file, r.reasons) for r in report_allow.rejected]
+    rec = report_allow.accepted[0]
+    assert rec.aa_relaxed is True
+    assert rec.is_native_1x is True
+    assert rec.mae is not None and rec.mae <= 2.5
+    assert rec.outlier_pct is not None and rec.outlier_pct <= 0.1
+    manifest_row = json.loads((out_allow / "manifest.jsonl").read_text(encoding="utf-8").strip())
+    assert manifest_row["aa_relaxed"] is True
+
+    # DENY: allow_manual_aa=False rejects the same manual-AA sprite and flags aa_only_candidate.
+    out_deny = tmp_path / "out_deny"
+    report_deny = ingest_inbox_folder(
+        src,
+        out_deny,
+        work_prefix="deceiver",
+        jpeg_mode="classic_medoid",
+        jpeg_cell_size=2,
+        jpeg_colors=4,
+        allow_manual_aa=False,
+    )
+    assert report_deny.accepted_count == 0
+    assert report_deny.rejected_count == 1
+    assert report_deny.rejected[0].aa_only_candidate is True
