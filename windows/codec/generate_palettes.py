@@ -7,20 +7,22 @@ from pathlib import Path
 
 
 def main(registry: Path, output: Path) -> None:
-    palettes = runpy.run_path(str(registry))["_BUILTIN_PALETTES"]
+    palettes = runpy.run_path(str(registry))["PALETTES"]
     lines = [
         "// Generated from pixelarter.palette.registry.",
         "namespace pixelart {",
-        "inline bool load_builtin(std::string_view id, std::vector<std::uint32_t>& colors) {",
+        "inline bool load_builtin(std::string_view id, unsigned code, std::vector<std::uint32_t>& colors) {",
     ]
-    for name, palette in palettes.items():
-        colors = ", ".join(f"0xff{int(color.removeprefix('#'), 16):06x}u" for color in palette)
-        lines.extend([
-            f"    if (id == {json.dumps(name)}) {{",
-            f"        colors = {{{colors}}};",
-            "        return true;",
-            "    }",
-        ])
+    for entry in palettes:
+        colors = ", ".join(f"0xff{int(color.removeprefix('#'), 16):06x}u" for color in entry.colors)
+        lines.extend(
+            [
+                f"    if (code == {entry.code} || (code == 0 && id == {json.dumps(entry.key)})) {{",
+                f"        colors = {{{colors}}};",
+                "        return true;",
+                "    }",
+            ]
+        )
     lines.extend(["    return false;", "}", "}", ""])
     output.write_text("\n".join(lines), encoding="utf-8")
 

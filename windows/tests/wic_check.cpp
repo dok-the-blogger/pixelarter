@@ -71,7 +71,7 @@ static void pixels(IWICImagingFactory* factory, const fs::path& path) {
     std::ifstream file(reference.replace_extension(".bgra"), std::ios::binary);
     file.read(reinterpret_cast<char*>(&ref_width), 4);
     file.read(reinterpret_cast<char*>(&ref_height), 4);
-    require(file.good() && width == ref_width && height == ref_height, "logical dimensions differ");
+    require(file.good() && width == ref_width && height == ref_height, "display dimensions differ");
     std::vector<BYTE> expected(width * height * 4), actual(expected.size());
     file.read(reinterpret_cast<char*>(expected.data()), static_cast<std::streamsize>(expected.size()));
     require(file.good(), "missing reference pixels");

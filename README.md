@@ -196,18 +196,29 @@ It uses the same medoid default and accepts `--cell-method mean`.
 
 ## The `.pixelart` Format
 
-The `pixelarter` project introduces a canonical representation of pixel art via the `.pixelart` (v1-alpha) JSON format.
-This format stores the **logical pixel grid** (dimensions, palette, and indices) rather than the screen-rendered raster image, avoiding display-related data like scaling.
+New saves use binary **PXAR v2**. Existing JSON v1 files remain readable.
+Each file stores the logical grid, a palette, an optional transparent slot, metadata
+and the artist's intended square pixel size (default 2 px). Indices use the minimum
+whole number of bits per slot, with a one-bit floor. Automatic lossless compression
+selects the smaller of raw rows, zlib rows or zlib 8×8 tiles with clipped edges.
 
-The format supports two main palette modes:
-- **Builtin (`"builtin"`)**: Uses a predefined project palette (e.g., `pxa-16-v1`).
-- **Embedded (`"embedded"`)**: Extracts and embeds the exact colors directly within the file.
+Use `pixelarter palettes --colors` for the builtins, including DawnBringer, Game Boy
+(BGB), ZX Spectrum, MSX, Commodore 64, PICO-8, Sweetie 16, ENDESGA 32 and AAP-64.
+Choose a matching palette with `import-png -p ID` or project a model prediction with
+`restore --palette ID`. By default the artwork embeds its own RGB table.
 
-For more details, see the [Format Specification](docs/pixelart_format.md).
+```bash
+pixelarter convert examples/small_builtin.pixelart -o converted.pixelart --pixel-size 4
+pixelarter inspect converted.pixelart
+pixelarter import-png -i sprite.png -o sprite.pixelart --pixel-size 3 --compression auto
+```
+
+The original is preserved by `convert`. Existing corpora need no conversion.
+See the [format specification](docs/pixelart_format.md) for wire layout and provenance.
 
 ### Open .pixelart images in Windows
 
-On Windows x64, install **Pixelarter-Windows-x64.msi** to see Explorer thumbnails
+On Windows x64, install **Pixelarter-Windows-x64.msi** version 0.2.0 or newer to see Explorer thumbnails
 and open the original files in Windows Imaging Component (WIC) viewers.
 Download the installer from the artifact of a green
 [Windows imaging codec build](https://github.com/dok-the-blogger/pixelarter/actions/workflows/windows-codec.yml).
@@ -229,13 +240,13 @@ The project includes a unified CLI to interact with `.pixelart` files and PNG im
    ```bash
    pixelarter export-png -i input.pixelart -o output.png
 
-   # Optional: Render with integer scaling (nearest-neighbor)
+   # Optional: override the file setting (use -s 1 for the logical grid)
    pixelarter export-png -i input.pixelart -o output.png -s 4
    ```
 
 3. **Viewing a `.pixelart` file**:
    ```bash
-   # Opens the file in the default system viewer with an 8x scale
+   # Opens the file at the artist's pixel size in the default system viewer
    pixelarter view input.pixelart
 
    # With grid and custom background mode

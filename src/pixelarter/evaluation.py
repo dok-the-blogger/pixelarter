@@ -207,7 +207,7 @@ class Reference:
         if art.transparent_index is not None and not 0 <= art.transparent_index < len(colors):
             raise ValueError("Transparent index outside the work's palette.")
 
-        rgba = np.asarray(render_preview(art))
+        rgba = np.asarray(render_preview(art, scale=1))
         self.image = Image.fromarray(rgba[:, :, :3])
         self.visible = rgba[:, :, 3] != 0
         self.target = rgba[self.visible, :3]

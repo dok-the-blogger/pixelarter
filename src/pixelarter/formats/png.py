@@ -1,19 +1,21 @@
-
 import numpy as np
 from PIL import Image
 
 from pixelarter.models.pixelart import PixelArtImage
 from pixelarter.palette.registry import get_builtin_palette
+from pixelarter.view.render import render_preview
 
 
 def hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
     """Convert #RRGGBB hex string to (R, G, B) tuple."""
-    hex_color = hex_color.lstrip('#')
-    return tuple(int(hex_color[i:i+2], 16) for i in (0, 2, 4))
+    hex_color = hex_color.lstrip("#")
+    return tuple(int(hex_color[i : i + 2], 16) for i in (0, 2, 4))
+
 
 def rgb_to_hex(r: int, g: int, b: int) -> str:
     """Convert (R, G, B) tuple to #RRGGBB hex string."""
     return f"#{r:02x}{g:02x}{b:02x}"
+
 
 def _build_palette_from_image(img: Image.Image) -> tuple[list[str], np.ndarray, int | None]:
     """
@@ -49,7 +51,7 @@ def _build_palette_from_image(img: Image.Image) -> tuple[list[str], np.ndarray, 
             # We treat any fully transparent pixel as the transparent color
             if transparent_index is None:
                 transparent_index = idx
-                palette_hex.append(rgb_to_hex(0, 0, 0)) # Store as black for the palette array
+                palette_hex.append(rgb_to_hex(0, 0, 0))  # Store as black for the palette array
             else:
                 # If there are multiple transparent colors, we can just map them to the same transparent_index
                 pass
@@ -66,40 +68,36 @@ def _build_palette_from_image(img: Image.Image) -> tuple[list[str], np.ndarray, 
 
 
 def _remap_to_builtin_palette(img: Image.Image, palette_id: str) -> tuple[np.ndarray, int | None]:
-    """
-    Remaps an image exactly to a builtin palette.
-    Raises ValueError if a color in the image is not found in the builtin palette.
-    """
-    palette_hex = get_builtin_palette(palette_id)
-    palette_rgb = [hex_to_rgb(c) for c in palette_hex]
-    color_to_idx = {color: idx for idx, color in enumerate(palette_rgb)}
+    """Exact match. One unused slot may represent fully transparent pixels."""
+    colors = get_builtin_palette(palette_id)
+    rgba = np.asarray(img.convert("RGBA"))
+    visible = rgba[:, :, 3] != 0
+    if np.any(visible & (rgba[:, :, 3] != 255)):
+        raise ValueError("A builtin palette cannot represent partial alpha")
+    indices = np.zeros(visible.shape, dtype=np.int32)
+    # Resolve each distinct RGB just once, preserving the registry’s original slots.
+    rgb = rgba[visible, :3].astype(np.uint32)
+    values, inverse = np.unique(
+        rgb @ np.array([65536, 256, 1], dtype=np.uint32), return_inverse=True
+    )
+    lookup = {int(c[1:], 16): i for i, c in enumerate(colors)}
+    try:
+        slots = np.array([lookup[value] for value in values], dtype=np.int32)
+    except KeyError as exc:
+        raise ValueError(f"Input contains colors outside builtin palette {palette_id!r}") from exc
+    indices[visible] = slots[inverse]
+    transparent = None
+    if not visible.all():
+        transparent = unused_slot(len(colors), set(slots.tolist()))
+        indices[~visible] = transparent
+    return indices, transparent
 
-    img = img.convert("RGBA")
-    data = np.array(img)
-    pixels = data.reshape(-1, 4)
 
-    indices_flat = np.zeros(len(pixels), dtype=np.int32)
-    transparent_index = None
-
-    # Check if there is a transparent color in the image
-    for i, (r, g, b, a) in enumerate(pixels):
-        if a == 0:
-            if transparent_index is None:
-                # We need to assign a transparent index or append one if the palette doesn't have it natively.
-                # Since builtin palettes are fixed length, we could append or use a specific index.
-                # For simplicity, if we find transparency but the palette doesn't support it, we raise an error,
-                # or we define that builtin palettes don't natively support transparency without an explicit index.
-                # For now, let's say the last index is transparent or raise an error if unsupported.
-                raise ValueError(f"Image contains transparency, but remapping to builtin palette '{palette_id}' does not support transparency yet.")
-            indices_flat[i] = transparent_index
-        else:
-            color = (r, g, b)
-            if color not in color_to_idx:
-                raise ValueError(f"Color {color} found in image is not present in builtin palette '{palette_id}'.")
-            indices_flat[i] = color_to_idx[color]
-
-    indices = indices_flat.reshape(data.shape[0], data.shape[1])
-    return indices, transparent_index
+def unused_slot(count: int, used: set[int]) -> int:
+    for i in reversed(range(count)):
+        if i not in used:
+            return i
+    raise ValueError("No unused palette slot for transparency. Use an embedded palette.")
 
 
 def import_from_png(filepath: str, palette_id: str | None = None) -> PixelArtImage:
@@ -111,7 +109,7 @@ def import_from_png(filepath: str, palette_id: str | None = None) -> PixelArtIma
     try:
         img = Image.open(filepath)
     except Exception as e:
-        raise ValueError(f"Failed to load PNG from {filepath}: {e}")
+        raise ValueError(f"Failed to load PNG from {filepath}: {e}") from e
 
     width, height = img.size
 
@@ -139,44 +137,6 @@ def import_from_png(filepath: str, palette_id: str | None = None) -> PixelArtIma
         )
 
 
-def export_to_png(image: PixelArtImage, filepath: str, scale: int = 1) -> None:
-    """
-    Export a PixelArtImage to a PNG file.
-    Uses nearest-neighbor scaling for export/preview.
-    """
-    if scale < 1:
-        raise ValueError(f"Scale must be an integer >= 1, got {scale}")
-
-    # Resolve palette
-    if image.palette_mode == "builtin":
-        if not image.palette_id:
-            raise ValueError("palette_id is missing for builtin palette mode.")
-        palette_hex = get_builtin_palette(image.palette_id)
-    else:
-        if not image.palette:
-            raise ValueError("palette is missing for embedded palette mode.")
-        palette_hex = image.palette
-
-    # Build RGB(A) image data from indices
-    palette_rgb = [hex_to_rgb(c) for c in palette_hex]
-
-    # We will build an RGBA image array
-    h, w = image.height, image.width
-    out_data = np.zeros((h, w, 4), dtype=np.uint8)
-
-    for y in range(h):
-        for x in range(w):
-            idx = image.indices[y, x]
-            if idx == image.transparent_index:
-                out_data[y, x] = (0, 0, 0, 0)
-            else:
-                r, g, b = palette_rgb[idx]
-                out_data[y, x] = (r, g, b, 255)
-
-    img = Image.fromarray(out_data, mode="RGBA")
-
-    if scale > 1:
-        new_size = (w * scale, h * scale)
-        img = img.resize(new_size, resample=Image.Resampling.NEAREST)
-
-    img.save(filepath, format="PNG")
+def export_to_png(image: PixelArtImage, filepath: str, scale: int | None = None) -> None:
+    """Render an RGBA PNG at the author's size, or an explicit absolute integer scale."""
+    render_preview(image, scale=scale).save(filepath, format="PNG")
