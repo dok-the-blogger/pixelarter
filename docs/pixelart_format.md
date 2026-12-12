@@ -24,6 +24,69 @@ output path. A conversion changes file hashes, so keep existing training
 manifests paired with their original files. Generate fresh manifests for any
 new corpus. A folder containing both versions of one work can sample it twice.
 
+## 1-bit Ink and Paper
+
+Any **two-slot** work, including a v1 file or a custom embedded palette, can use
+these controls. Every index 0 selects Paper and every index 1 selects Ink.
+Existing grids always retain their slot order, even when index 0 is lighter.
+Select the two colors in reverse to invert the image. A work with more palette
+slots must be converted to two colors explicitly before recoloring.
+
+| Preset | Paper (0) | Ink (1) |
+| --- | --- | --- |
+| `bw` | `#000000` | `#ffffff` |
+| `paper` | `#f5e6c8` | `#302820` |
+| `green` | `#001800` | `#33ff66` |
+| `amber` | `#180c00` | `#ffb000` |
+| `blueprint` | `#e8e0ca` | `#182c50` |
+| `stencil` | transparent | `#ffffff` |
+
+```sh
+pixelarter import-png -i original.png -o mono.pixelart --mono
+pixelarter convert mono.pixelart -o edition.pixelart --scheme amber --pixel-size 5 \
+  --add-scheme Night "#101828" "#94e8ff" --add-scheme Sprite transparent ff8844
+pixelarter inspect edition.pixelart
+pixelarter view edition.pixelart --scheme Night
+pixelarter preview edition.pixelart -o colors.html
+pixelarter preview-sidecar edition.pixelart --scheme green
+pixelarter export-png -i edition.pixelart -o icon.png --scheme Sprite --ink ffd080 --scale 1
+```
+
+- `--scheme` selects a full pair. `--ink` and `--paper` then override individual
+  colors. Use six RGB hex digits with an optional leading `#` or the word
+  `transparent` for one of the two slots. An omitted role retains its color
+  and transparency. Transparency consumes a slot.
+- `convert` writes a separate v2 file. Repeating `--add-scheme NAME PAPER INK`
+  stores alternatives. Names are case-sensitive and must be distinct from
+  presets and other saved names. Adding a scheme alone preserves the active pair.
+- `view`, `preview`, `preview-sidecar` and `export-png` apply colors temporarily.
+  A `.html` preview includes the mask, active pair and schemes, works offline,
+  and exports a PNG at the displayed integer scale. Other metadata stays private.
+  Grid and background overlays are PNG preview options.
+- For **new** `import-png` and `ingest-png` works, `--mono` or any 1-bit option
+  assigns the transparent slot to Paper and the visible silhouette to Ink.
+  Two opaque colors are ordered dark to light by 2126R + 7152G + 722B, breaking
+  ties by RGB. A single black color uses Paper, any other opaque color uses Ink.
+  Inputs with a third state or partial alpha are rejected after any requested
+  ingest normalizations. Plain imports keep their previous behavior.
+- `restore` first projects predictions onto `mono-v1` when a 1-bit option is
+  present, then colors the result. An opaque black silhouette on transparency
+  becomes Ink on transparent Paper. Two visible colors plus transparency need
+  three slots and cannot be represented. Use `.pixelart` output to store variants.
+
+**Storage.** The active colors are authoritative in the standard v2 palette.
+Canonical black and white use builtin code 3. Custom RGB pairs take six bytes
+in the embedded table. The existing transparent index handles alpha. The index
+stream remains one bit per cell before compression. A tint alone needs no
+metadata. WIC 0.2.0 and ordinary renderers display the active pair.
+
+Only explicit alternatives use the optional metadata key `pixelarter.ink_paper.v1`.
+Its value is a JSON object mapping names to ordered pairs of color strings,
+for example `{"Night":["#101828","#94e8ff"],"Sprite":["transparent","#ff8844"]}`.
+Decoders that ignore the extension retain the intended appearance. Python callers
+can use `pixelarter.palette.monochrome.recolor(image, scheme="amber", ink="#ff9900")`
+to share the original index array while changing the palette.
+
 ## Binary v2
 
 All multi-byte integers are unsigned and little-endian. The fixed header is

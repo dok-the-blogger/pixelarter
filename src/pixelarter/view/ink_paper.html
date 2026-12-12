@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src blob: data:">
+<title>Pixelarter · Ink &amp; Paper</title>
+<style>
+* { box-sizing:border-box }
+:root { color-scheme:dark; --accent:#d4f776; --line:#34373b; --muted:#a4a7ac; --mono:ui-monospace,Consolas,monospace }
+body { margin:0; background:#181a1d; color:#fafaf8; font:15px system-ui,sans-serif }
+header,footer,.line,button,.row { display:flex; align-items:center; gap:12px }
+header,footer,.line { justify-content:space-between }
+header { padding:16px 28px; border-bottom:1px solid var(--line); background:#1e2023 }
+strong { font-size:19px; letter-spacing:-.7px }
+mark { padding:4px 7px; color:var(--accent); background:#333a27; font:600 12px var(--mono) }
+button,input { font:inherit; color:inherit; border:1px solid var(--line); border-radius:6px; background:#292c30 }
+button { padding:9px 12px; justify-content:center; font-size:14px; line-height:20px; cursor:pointer }
+button:hover { background:#393c41 }
+button:disabled { opacity:.35; cursor:default }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+#download { background:var(--accent); color:#19200d; font-weight:650; border:0; padding:10px 16px }
+main { display:grid; grid-template-columns:minmax(0,1fr) 346px; height:calc(100dvh - 73px) }
+section { min-height:0; display:flex; flex-direction:column }
+#stage { overflow:auto; flex:1; display:flex; background:radial-gradient(#292c2f .9px,transparent 1px) 0 0/16px 16px,#101113 }
+#frame { margin:auto; padding:24px }
+.checks { background:repeating-conic-gradient(#b7babf 0 25%,#e0e1e4 0 50%) 0/16px 16px }
+canvas { display:block; image-rendering:pixelated; box-shadow:0 0 0 1px #ffffff1c,0 10px 42px #0005 }
+footer { padding:10px 22px; border-top:1px solid var(--line); font:13px var(--mono); color:var(--muted) }
+footer button,.square { min-width:34px; padding:6px; font-size:19px }
+output { min-width:40px; text-align:center; color:white }
+aside { border-left:1px solid var(--line); background:#1e2023; padding:24px; overflow:auto }
+h1 { margin:0; font-size:23px; letter-spacing:-.8px }
+h2 { margin:26px 0 12px; font:600 12px system-ui; letter-spacing:1.4px; color:var(--muted); text-transform:uppercase }
+#colors { display:grid; gap:10px; margin:20px 0 28px }
+.row { gap:9px }
+label { display:flex; align-items:center; gap:10px; flex:1; font-weight:500 }
+input[type=color] { width:40px; height:40px; cursor:pointer; padding:0; border:1px solid #ffffff26; overflow:hidden }
+input::-webkit-color-swatch-wrapper { padding:0 }
+input::-webkit-color-swatch { border:0 }
+input[type=text] { background:#151619; width:91px; padding:10px; font:14px var(--mono); text-align:center }
+input:disabled { color:#939799 }
+.alpha { width:36px; padding:9px 0 }
+.alpha span { width:17px; height:17px; background-size:10px 10px; border-radius:2px }
+[aria-pressed=true] { border-color:var(--accent); color:var(--accent) }
+.schemes { display:grid; gap:8px; grid-template-columns:repeat(2,minmax(0,1fr)) }
+.schemes button { padding:10px; justify-content:start; gap:9px; text-align:left; overflow-wrap:anywhere; font-size:13px }
+.schemes i { display:flex; flex:none; border:1px solid #ffffff24; border-radius:3px; overflow:hidden }
+.schemes b { width:12px; height:20px; background-size:10px 10px }
+#saved { grid-template-columns:1fr }
+#saved button { padding:8px 12px }
+@media(max-width:760px) {
+  header { padding:12px 16px }
+  main { height:auto; display:block }
+  section { height:50dvh; min-height:290px }
+  aside { border:0; border-top:1px solid var(--line); padding:18px }
+  footer { padding:8px 16px }
+  #colors { margin:14px 0 18px }
+  h2 { margin-top:20px }
+  #download { padding:8px 12px }
+}
+</style>
+<header>
+  <div class="row">
+    <svg width="26" height="26" viewBox="0 0 8 8" fill="#d4f776" aria-hidden="true" shape-rendering="crispEdges"><path fill-rule="evenodd" d="M0 0H6V1H7V2H8V5H7V6H3V8H0ZM3 2V4H5V2Z"/></svg>
+    <strong>Pixelarter</strong><mark>1 BIT</mark>
+  </div>
+  <button id="download">
+    <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true"><path d="M8 1v9M4 6l4 4 4-4M2 11v3h12v-3"/></svg>
+    <span data-ru="Скачать PNG">Save PNG</span>
+  </button>
+</header>
+<main>
+  <section>
+    <div id="stage"><div id="frame"><canvas class="checks"></canvas></div></div>
+    <footer>
+      <span id="dimensions"></span>
+      <div class="row"><button id="less">−</button><output></output><button id="more">+</button></div>
+    </footer>
+  </section>
+  <aside>
+    <div class="line"><h1>Ink &amp; Paper</h1><button class="square" id="swap">⇅</button></div>
+    <div id="colors"></div>
+    <h2 data-ru="Из файла">From file</h2>
+    <div class="schemes" id="saved"></div>
+    <h2 data-ru="Готовые схемы">Presets</h2>
+    <div class="schemes" id="presets"></div>
+  </aside>
+</main>
+<script type="application/json" id="work">{{WORK}}</script>
+<script>
+"use strict";
+const $ = selector => document.querySelector(selector);
+const work = JSON.parse($("#work").textContent);
+const {width, height, scale, limit} = work;
+const ru = navigator.language.startsWith("ru");
+if (ru) {
+  document.documentElement.lang = "ru";
+  document.querySelectorAll("[data-ru]").forEach(el => el.textContent = el.dataset.ru);
+}
+const canvas = $("canvas"), ctx = canvas.getContext("2d");
+const mask = atob(work.mask);
+const grid = document.createElement("canvas");
+grid.width = width;
+grid.height = height;
+const cells = grid.getContext("2d");
+const pixels = cells.createImageData(width, height);
+const maxZoom = Math.min(Math.floor(16384 / Math.max(width, height)), Math.floor(Math.sqrt(limit / width / height)));
+let zoom = scale, pair = work.active.slice();
+const controls = [], choices = [];
+function title(el, label) {
+  el.title = label;
+  el.setAttribute("aria-label", label);
+}
+function element(tag, parent, className = "") {
+  const el = document.createElement(tag);
+  el.className = className;
+  parent.append(el);
+  return el;
+}
+function rgba(value) {
+  if (value === "transparent") return [0, 0, 0, 0];
+  const integer = parseInt(value.slice(1), 16);
+  return [integer >> 16, (integer >> 8) & 255, integer & 255, 255];
+}
+function resize() {
+  canvas.width = width * zoom;
+  canvas.height = height * zoom;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(grid, 0, 0, canvas.width, canvas.height);
+  $("#less").disabled = zoom === 1;
+  $("#more").disabled = zoom === maxZoom;
+  $("output").textContent = zoom + "×";
+  $("#dimensions").textContent = width + " × " + height + " → " + canvas.width + " × " + canvas.height;
+}
+function paint() {
+  const table = pair.map(rgba);
+  for (let i = 0; i < width * height; i++) {
+    const bit = (mask.charCodeAt(i >> 3) >> (7 - (i & 7))) & 1;
+    pixels.data.set(table[bit], 4 * i);
+  }
+  cells.putImageData(pixels, 0, 0);
+  resize();
+  controls.forEach(({color, hex, alpha}, i) => {
+    const empty = pair[i] === "transparent";
+    if (!empty) color.value = pair[i];
+    hex.disabled = empty;
+    hex.value = empty ? "—" : color.value.toUpperCase();
+    alpha.setAttribute("aria-pressed", String(empty));
+  });
+  choices.forEach(([button, values]) => {
+    button.setAttribute("aria-pressed", String(values.every((v, i) => v === pair[i])));
+  });
+}
+for (const i of [1, 0]) {
+  const role = i ? "Ink" : "Paper";
+  const row = element("div", $("#colors"), "row");
+  const label = element("label", row);
+  const color = element("input", label);
+  color.type = "color";
+  color.value = i ? "#ffffff" : "#000000";
+  label.append(role);
+  const hex = element("input", row);
+  hex.type = "text";
+  hex.maxLength = 7;
+  title(hex, role + " · RGB");
+  const alpha = element("button", row, "alpha");
+  element("span", alpha, "checks");
+  title(alpha, role + (ru ? " · Прозрачность" : " · Transparency"));
+  controls[i] = {color, hex, alpha};
+  color.oninput = () => { pair[i] = color.value; paint(); };
+  hex.onchange = () => {
+    if (/^#?[\da-f]{6}$/i.test(hex.value)) pair[i] = "#" + hex.value.replace("#", "").toLowerCase();
+    paint();
+  };
+  hex.onkeydown = e => { if (e.key === "Enter") hex.blur(); };
+  alpha.onclick = () => {
+    if (pair[1-i] === "transparent") pair[1-i] = controls[1-i].color.value;
+    pair[i] = pair[i] === "transparent" ? color.value : "transparent";
+    paint();
+  };
+}
+function choice(target, name, values) {
+  const button = element("button", $(target));
+  const swatch = element("i", button);
+  for (const value of values) {
+    const chip = element("b", swatch, value === "transparent" ? "checks" : "");
+    chip.style.backgroundColor = value;
+  }
+  button.append(name);
+  button.onclick = () => { pair = values.slice(); paint(); };
+  choices.push([button, values]);
+}
+choice("#saved", ru ? "При открытии" : "As opened", work.active);
+for (const [name, values] of work.saved) choice("#saved", name, values);
+for (const [name, values] of work.presets) choice("#presets", name === "bw" ? "B & W" : name, values);
+title($("#swap"), ru ? "Поменять цвета местами" : "Swap colors");
+title($("#less"), ru ? "Уменьшить" : "Zoom out");
+title($("#more"), ru ? "Увеличить" : "Zoom in");
+$("#swap").onclick = () => { pair.reverse(); paint(); };
+$("#less").onclick = () => { if (zoom > 1) { zoom--; resize(); } };
+$("#more").onclick = () => { if (zoom < maxZoom) { zoom++; resize(); } };
+$("#download").onclick = () => canvas.toBlob(blob => {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = "pixelarter-" + canvas.width + "x" + canvas.height + ".png";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+});
+paint();
+</script>
+</html>

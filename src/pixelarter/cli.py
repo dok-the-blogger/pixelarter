@@ -12,24 +12,58 @@ from pixelarter.inference.restoration import DEFAULT_COLORS, restore_image, save
 from pixelarter.ingest.pipeline import inspect_image, load_image_rgba, process_ingest
 from pixelarter.lab.cli import register_lab_subcommands
 from pixelarter.models.pixelart import DEFAULT_PIXEL_SIZE, validate_pixel_size
+from pixelarter.palette.monochrome import (
+    MONO_ID,
+    PRESETS,
+    ink_paper,
+    recolor,
+    restored_roles,
+    saved_schemes,
+)
 from pixelarter.palette.registry import PALETTES, builtin_palette
 from pixelarter.view.render import get_sidecar_path, render_preview
 
 
+def _mono_requested(args):
+    return getattr(args, "mono", False) or any(
+        getattr(args, key, None) is not None for key in ("ink", "paper", "scheme", "add_scheme")
+    )
+
+
+def _appearance(image, args):
+    if not _mono_requested(args):
+        return image
+    return recolor(
+        image,
+        ink=args.ink,
+        paper=args.paper,
+        scheme=args.scheme,
+        add_schemes=getattr(args, "add_scheme", None) or (),
+    )
+
+
 def cmd_palettes(args):
+    if args.schemes:
+        print("Scheme        Paper (0)    Ink (1)")
+        for key, (paper, ink) in PRESETS.items():
+            print(f"{key:<13} {paper:<12} {ink}")
+        return
     for p in PALETTES:
         print(f"{p.code:>3}  {p.key:<18} {len(p.colors):>2}  {p.name}")
         if args.colors:
             print("     " + " ".join(p.colors))
 
 
+def _require_separate_output(source, output):
+    source, output = Path(source), Path(output)
+    if source.resolve() == output.resolve() or (output.exists() and source.samefile(output)):
+        raise ValueError("Choose a separate output to preserve the original")
+
+
 def cmd_convert(args):
     try:
-        if args.input.resolve() == args.output.resolve() or (
-            args.output.exists() and args.input.samefile(args.output)
-        ):
-            raise ValueError("Choose a separate output to preserve the original")
-        image = load_pixelart(args.input)
+        _require_separate_output(args.input, args.output)
+        image = _appearance(load_pixelart(args.input), args)
         if args.pixel_size is not None:
             image.pixel_size = args.pixel_size
         save_pixelart(image, args.output, compression=args.compression)
@@ -41,7 +75,8 @@ def cmd_convert(args):
 def cmd_import_png(args):
     print(f"Importing PNG: {args.input}")
     try:
-        img = import_from_png(args.input, palette_id=args.palette)
+        img = import_from_png(args.input, palette_id=args.palette, monochrome=_mono_requested(args))
+        img = _appearance(img, args)
         img.pixel_size = args.pixel_size or DEFAULT_PIXEL_SIZE
         save_pixelart(img, args.output, compression=args.compression)
         print(f"Successfully saved .pixelart to {args.output}")
@@ -58,7 +93,8 @@ def cmd_import_png(args):
 def cmd_export_png(args):
     print(f"Exporting .pixelart: {args.input}")
     try:
-        img = load_pixelart(args.input)
+        _require_separate_output(args.input, args.output)
+        img = _appearance(load_pixelart(args.input), args)
         export_to_png(img, args.output, scale=args.scale)
         print(f"Successfully exported PNG to {args.output} (scale x{img.display_scale(args.scale)})")
     except Exception as e:
@@ -80,6 +116,15 @@ def cmd_inspect(args):
             print(f"Palette ID:   {img.palette_id} ({palette.name}, #{palette.code})")
         elif img.palette_mode == "embedded":
             print(f"Palette Size: {len(img.palette) if img.palette else 0} colors")
+
+        if img.palette_id == MONO_ID or len(img.palette or []) == 2:
+            paper, ink = ink_paper(img)
+            print(f"1-bit:        Paper (0) {paper}, Ink (1) {ink}")
+            try:
+                for name, (paper, ink) in saved_schemes(img).items():
+                    print(f"Scheme:       {name}  {paper}  {ink}")
+            except ValueError as error:
+                print(f"Invalid optional schemes: {error}", file=sys.stderr)
 
         if img.transparent_index is not None:
             print(f"Transparency: index {img.transparent_index}")
@@ -207,6 +252,8 @@ def cmd_check_perfect(args):
 def cmd_ingest_png(args):
     print(f"Ingesting PNG: {args.input}")
     try:
+        if _mono_requested(args) and args.embedded_palette:
+            raise ValueError("Choose 1-bit mode or --embedded-palette")
         pixelart, res = process_ingest(
             filepath=args.input,
             max_scale=args.max_scale_candidate,
@@ -214,6 +261,7 @@ def cmd_ingest_png(args):
             binarize_alpha_flag=args.binarize_alpha,
             force=args.force,
             palette_id=args.builtin_palette,
+            monochrome=_mono_requested(args),
         )
 
         if args.report:
@@ -225,6 +273,7 @@ def cmd_ingest_png(args):
             print(f"Ingest rejected. Verdict: {res.verdict.value}", file=sys.stderr)
             sys.exit(1)
 
+        pixelart = _appearance(pixelart, args)
         pixelart.pixel_size = args.pixel_size or DEFAULT_PIXEL_SIZE
         save_pixelart(pixelart, args.output, compression=args.compression)
         print(f"Successfully ingested and saved .pixelart to {args.output}")
@@ -245,7 +294,7 @@ def cmd_ingest_png(args):
 
 def cmd_view(args):
     try:
-        img = load_pixelart(args.input)
+        img = _appearance(load_pixelart(args.input), args)
         preview_img = render_preview(
             img,
             scale=args.scale,
@@ -262,7 +311,17 @@ def cmd_view(args):
 
 def cmd_preview(args):
     try:
-        img = load_pixelart(args.input)
+        _require_separate_output(args.input, args.output)
+        img = _appearance(load_pixelart(args.input), args)
+        if Path(args.output).suffix.lower() == ".html":
+            from pixelarter.view.ink_paper import ink_paper_html
+
+            if args.grid or args.bg_mode != "transparent" or args.bg_color is not None:
+                raise ValueError("Grid and background options apply to PNG previews only")
+            document = ink_paper_html(img, args.scale)
+            Path(args.output).write_text(document, encoding="utf-8")
+            print(f"Saved interactive 1-bit preview to {args.output}")
+            return
         preview_img = render_preview(
             img,
             scale=args.scale,
@@ -279,7 +338,7 @@ def cmd_preview(args):
 
 def cmd_preview_sidecar(args):
     try:
-        img = load_pixelart(args.input)
+        img = _appearance(load_pixelart(args.input), args)
         preview_img = render_preview(
             img,
             scale=args.scale,
@@ -313,13 +372,23 @@ def cmd_restore(args):
             raise ValueError("Choose an output ending in .png or .pixelart.")
         if args.output.resolve() in {p.resolve() for p in (args.input, args.config, args.checkpoint)}:
             raise ValueError("Choose an output path distinct from the inputs.")
+        palette_id = args.palette
+        if _mono_requested(args):
+            if args.colors is not None or palette_id not in (None, MONO_ID):
+                raise ValueError("1-bit restoration requires mono-v1 and no --colors override")
+            if args.add_scheme and args.output.suffix.lower() != ".pixelart":
+                raise ValueError("--add-scheme requires .pixelart output")
+            palette_id = MONO_ID
         predict, model_info = load_rgb_predictor(args.config, args.checkpoint, args.device)
         with Image.open(args.input) as image:
             art = restore_image(
                 ImageOps.exif_transpose(image), predict, cell_size=args.cell_size,
-                cell_method=args.cell_method, colors=args.colors, palette_id=args.palette,
+                cell_method=args.cell_method, palette_id=palette_id,
+                colors=DEFAULT_COLORS if args.colors is None else args.colors,
                 pixel_size=args.pixel_size or DEFAULT_PIXEL_SIZE,
             )
+        if _mono_requested(args):
+            art = _appearance(restored_roles(art), args)
         art.metadata["checkpoint_sha256"] = model_info["checkpoint_sha256"]
         save_restoration(art, args.output, compression=args.compression, png_scale=args.pixel_size or 1)
         print(f"Saved {art.width}x{art.height} ({args.cell_method}) to {args.output}")
@@ -426,7 +495,22 @@ def _pixel_size(value: str) -> int:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-def _add_save_options(parser):
+def _add_ink_paper(parser, *, writing=False, importing=False):
+    group = parser.add_argument_group("1-bit Ink/Paper")
+    if importing:
+        group.add_argument("--mono", action="store_true", help="Import up to two colors as Paper and Ink")
+    group.add_argument("--scheme", help="Preset or saved 1-bit scheme (see palettes --schemes)")
+    group.add_argument("--paper", help="Override slot 0 with #RRGGBB or transparent")
+    group.add_argument("--ink", help="Override slot 1 with #RRGGBB or transparent")
+    if writing:
+        group.add_argument(
+            "--add-scheme", action="append", nargs=3, metavar=("NAME", "PAPER", "INK"),
+            help="Store a named pair in .pixelart metadata (repeatable)",
+        )
+
+
+def _add_save_options(parser, *, importing=False):
+    _add_ink_paper(parser, writing=True, importing=importing)
     parser.add_argument(
         "--pixel-size", type=_pixel_size,
         help="Artist's display pixel size in px (2..65535, default 2 for new .pixelart files)",
@@ -443,6 +527,7 @@ def main():
 
     palettes = subparsers.add_parser("palettes", help="List builtin palette codes, IDs and sizes")
     palettes.add_argument("--colors", action="store_true", help="Print RGB values in index order")
+    palettes.add_argument("--schemes", action="store_true", help="List 1-bit Paper and Ink presets")
     palettes.set_defaults(func=cmd_palettes)
 
     convert = subparsers.add_parser("convert", help="Convert v1 or v2 to a separate v2 file")
@@ -463,7 +548,7 @@ def main():
     palette_options = restore.add_mutually_exclusive_group()
     palette_options.add_argument("-p", "--palette", choices=[p.key for p in PALETTES],
                                  help="Project the prediction onto this builtin palette")
-    palette_options.add_argument("--colors", type=int, default=DEFAULT_COLORS, help="Maximum palette size (default: %(default)s)")
+    palette_options.add_argument("--colors", type=int, help=f"Maximum palette size (default: {DEFAULT_COLORS})")
     _add_save_options(restore)
     restore.set_defaults(func=cmd_restore)
 
@@ -481,7 +566,7 @@ def main():
         action="store_true",
         help="Automatically generate a sidecar preview PNG",
     )
-    _add_save_options(parser_import)
+    _add_save_options(parser_import, importing=True)
     parser_import.set_defaults(func=cmd_import_png)
 
     # export-png command
@@ -493,6 +578,7 @@ def main():
         "--scale",
         type=int, help="Absolute integer pixel size (default: file setting, 1 for native grid)",
     )
+    _add_ink_paper(parser_export)
     parser_export.set_defaults(func=cmd_export_png)
 
     # inspect command
@@ -605,7 +691,7 @@ def main():
         action="store_true",
         help="Automatically generate a sidecar preview PNG",
     )
-    _add_save_options(parser_ingest_png)
+    _add_save_options(parser_ingest_png, importing=True)
     parser_ingest_png.set_defaults(func=cmd_ingest_png)
 
     # view command
@@ -622,14 +708,15 @@ def main():
         help="Background compositing mode",
     )
     parser_view.add_argument("--bg-color", help="Background hex color for solid mode (e.g., '#FFFFFF')")
+    _add_ink_paper(parser_view)
     parser_view.set_defaults(func=cmd_view)
 
     # preview command
     parser_preview = subparsers.add_parser(
-        "preview", help="Generate a preview PNG from a .pixelart file"
+        "preview", help="Generate a PNG or an interactive 1-bit HTML preview"
     )
     parser_preview.add_argument("input", help="Input .pixelart file")
-    parser_preview.add_argument("-o", "--output", required=True, help="Output PNG file")
+    parser_preview.add_argument("-o", "--output", required=True, help="Output .png or .html (1-bit)")
     parser_preview.add_argument(
         "-s", "--scale", type=int, help="Absolute integer pixel size (default: file setting, 1 for native grid)"
     )
@@ -643,6 +730,7 @@ def main():
     parser_preview.add_argument(
         "--bg-color", help="Background hex color for solid mode (e.g., '#FFFFFF')"
     )
+    _add_ink_paper(parser_preview)
     parser_preview.set_defaults(func=cmd_preview)
 
     # preview-sidecar command
@@ -665,6 +753,7 @@ def main():
     parser_preview_sidecar.add_argument(
         "--bg-color", help="Background hex color for solid mode (e.g., '#FFFFFF')"
     )
+    _add_ink_paper(parser_preview_sidecar)
     parser_preview_sidecar.set_defaults(func=cmd_preview_sidecar)
 
     corpus_parser = subparsers.add_parser("corpus", help="Build and manage deduplicated .pixelart corpora")

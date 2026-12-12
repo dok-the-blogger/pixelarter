@@ -3,6 +3,7 @@ from PIL import Image
 
 from pixelarter.formats.png import _build_palette_from_image, _remap_to_builtin_palette
 from pixelarter.models.pixelart import PixelArtImage
+from pixelarter.palette.monochrome import from_raster
 
 from .analyzer import (
     analyze_alpha,
@@ -433,6 +434,8 @@ def process_ingest(
     binarize_alpha_flag: bool = False,
     force: bool = False,
     palette_id: str | None = None,
+    *,
+    monochrome: bool = False,
 ) -> tuple[PixelArtImage | None, PngInspectionResult]:
     """
     Main ingest pipeline.
@@ -460,7 +463,11 @@ def process_ingest(
         return None, res
 
     try:
-        pixelart = _build_pixelart_from_array(working_img, res, palette_id)
+        if monochrome:
+            pixelart = from_raster(Image.fromarray(working_img), palette_id)
+            pixelart.metadata["ingest_report"] = res.to_dict()
+        else:
+            pixelart = _build_pixelart_from_array(working_img, res, palette_id)
     except Exception as e:
         res.reasons.append(f"Failed to build pixelart: {e}")
         res.verdict = Verdict.REJECTED

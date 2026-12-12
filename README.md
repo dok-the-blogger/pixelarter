@@ -216,6 +216,24 @@ pixelarter import-png -i sprite.png -o sprite.pixelart --pixel-size 3 --compress
 The original is preserved by `convert`. Existing corpora need no conversion.
 See the [format specification](docs/pixelart_format.md) for wire layout and provenance.
 
+### 1-bit Ink & Paper
+
+A two-slot work can be recolored without changing a single index. **Paper** is
+slot 0 and **Ink** is slot 1. The canonical black-and-white pair is still
+`mono-v1`. Pick a preset, set either color, or use `transparent` for one slot.
+
+```bash
+pixelarter palettes --schemes
+pixelarter import-png -i two-colors.png -o art.pixelart --mono
+pixelarter convert art.pixelart -o amber.pixelart --scheme amber --add-scheme Night 101828 94e8ff
+pixelarter preview amber.pixelart -o try-colors.html
+pixelarter export-png -i amber.pixelart -o sprite.png --paper transparent --ink "#ffc060"
+```
+
+Open the standalone HTML preview locally to switch schemes, adjust both colors,
+swap roles and download a PNG at an integer zoom. The [1-bit guide](docs/pixelart_format.md#1-bit-ink-and-paper)
+covers import order, transparency, named variants and compatibility.
+
 ### Open .pixelart images in Windows
 
 On Windows x64, install **Pixelarter-Windows-x64.msi** version 0.2.0 or newer to see Explorer thumbnails

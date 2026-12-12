@@ -2,6 +2,7 @@ import numpy as np
 from PIL import Image
 
 from pixelarter.models.pixelart import PixelArtImage
+from pixelarter.palette.monochrome import from_raster
 from pixelarter.palette.registry import get_builtin_palette
 from pixelarter.view.render import render_preview
 
@@ -100,7 +101,9 @@ def unused_slot(count: int, used: set[int]) -> int:
     raise ValueError("No unused palette slot for transparency. Use an embedded palette.")
 
 
-def import_from_png(filepath: str, palette_id: str | None = None) -> PixelArtImage:
+def import_from_png(
+    filepath: str, palette_id: str | None = None, *, monochrome: bool = False
+) -> PixelArtImage:
     """
     Import a PNG image into a PixelArtImage.
     If palette_id is provided, remaps to the builtin palette.
@@ -110,6 +113,10 @@ def import_from_png(filepath: str, palette_id: str | None = None) -> PixelArtIma
         img = Image.open(filepath)
     except Exception as e:
         raise ValueError(f"Failed to load PNG from {filepath}: {e}") from e
+
+    if monochrome:
+        with img:
+            return from_raster(img, palette_id)
 
     width, height = img.size
 
