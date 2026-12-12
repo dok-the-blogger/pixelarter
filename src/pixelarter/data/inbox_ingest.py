@@ -29,6 +29,7 @@ JPEG_EXTENSIONS = frozenset({".jpg", ".jpeg"})
 SUPPORTED_EXTENSIONS = LOSSLESS_EXTENSIONS | JPEG_EXTENSIONS
 JPEG_MODES = ("off", "classic_medoid")
 DEFAULT_MAX_SCALE = 16
+LOSSLESS_AUTO_MAX_SCALE = 32
 DEFAULT_JPEG_COLORS = 16
 DEFAULT_MAX_JPEG_MAE = 6.0
 DEFAULT_MAX_JPEG_OUTLIER_PCT = 2.0
@@ -39,8 +40,14 @@ MAX_DITHERING_ORPHAN_RATIO = 0.15
 MAX_DITHERING_PALETTE_SIZE = 64
 _ORPHAN_REASON_PREFIX = "High ratio of isolated 1px orphan pixels"
 _AA_REASON_PREFIX = "Opaque-background RGB anti-aliasing"
+_UPSCALE_WARNING_PREFIX = "Strict integer upscale detected"
+_RARE_COLORS_WARNING_PREFIX = "High ratio of rare colors"
+_TRANSPARENT_BORDER_WARNING = "Transparent border detected."
+_STRICT_WARNING_REASON = (
+    "Strict pixel-art perfect check failed due to warnings or required normalizations."
+)
 _ADAPTIVE_K_LADDER = (16, 20, 24, 32, 48, 64, 96, 128, 256)
-_AUTO_JPEG_SCALES = (2, 3, 4, 5, 6, 7, 8, 9, 10)
+_AUTO_JPEG_SCALES = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
 _MAX_AUTO_SCALE_CANDIDATES = 3
 
 
@@ -263,9 +270,78 @@ def _jpeg_color_candidates(max_colors: int) -> list[int]:
     return ladder
 
 
-def _is_clean_manual_dithering(res: PngInspectionResult, *, palette_size: int) -> bool:
+def _blocking_warnings(
+    res: PngInspectionResult,
+    *,
+    allow_upscale: bool = False,
+    allow_clean_warnings: bool = True,
+) -> list[str]:
+    """Return warnings that should block acceptance (ignoring benign rev 5 warnings on clean grids)."""
+    noise_orphans = int(res.metadata.get("structure", {}).get("noise_orphan_count", 1))
+    clean_grid = (
+        res.grid_phase_offset is None
+        and not res.has_mixels
+        and res.palette_compliant is not False
+        and res.output_suitability_flags.get("clean_alpha", True)
+    )
+    blocking: list[str] = []
+    for w in res.warnings:
+        if allow_upscale and w.startswith(_UPSCALE_WARNING_PREFIX):
+            continue
+        if (
+            allow_clean_warnings
+            and clean_grid
+            and noise_orphans == 0
+            and (w.startswith(_RARE_COLORS_WARNING_PREFIX) or w == _TRANSPARENT_BORDER_WARNING)
+        ):
+            continue
+        blocking.append(w)
+    return blocking
+
+
+def _is_clean_with_benign_warnings(
+    res: PngInspectionResult,
+    *,
+    allow_upscale: bool = False,
+    allow_clean_warnings: bool = True,
+) -> bool:
+    """True when inspect_image has no defects and only benign rev 5 warnings on a clean grid."""
+    if (
+        res.has_rgb_antialiasing
+        or res.has_mixels
+        or res.grid_phase_offset is not None
+        or res.palette_compliant is False
+        or not res.output_suitability_flags.get("clean_alpha", True)
+    ):
+        return False
+    if _blocking_warnings(
+        res, allow_upscale=allow_upscale, allow_clean_warnings=allow_clean_warnings
+    ):
+        return False
+    real_reasons = [r for r in res.reasons if r != _STRICT_WARNING_REASON]
+    if real_reasons:
+        return False
+    min_score = (
+        75
+        if any(w.startswith(_RARE_COLORS_WARNING_PREFIX) for w in res.warnings)
+        else 100
+    )
+    return res.score >= min_score
+
+
+def _is_clean_manual_dithering(
+    res: PngInspectionResult,
+    *,
+    palette_size: int,
+    blocking_warnings: list[str] | None = None,
+) -> bool:
     """True when inspect_image rejected solely for dense 1x1 manual dithering (zero noise)."""
-    if res.has_rgb_antialiasing or res.warnings or not res.reasons:
+    warns = (
+        blocking_warnings
+        if blocking_warnings is not None
+        else _blocking_warnings(res, allow_upscale=False)
+    )
+    if res.has_rgb_antialiasing or warns or not res.reasons:
         return False
     if palette_size > MAX_DITHERING_PALETTE_SIZE:
         return False
@@ -274,7 +350,16 @@ def _is_clean_manual_dithering(res: PngInspectionResult, *, palette_size: int) -
     structure = res.metadata.get("structure", {})
     noise_orphans = int(structure.get("noise_orphan_count", 1))
     orphan_ratio = float(structure.get("orphan_ratio", 1.0))
-    return noise_orphans == 0 and orphan_ratio <= MAX_DITHERING_ORPHAN_RATIO and res.score >= 80
+    min_score = (
+        55
+        if any(w.startswith(_RARE_COLORS_WARNING_PREFIX) for w in res.warnings)
+        else 80
+    )
+    return (
+        noise_orphans == 0
+        and orphan_ratio <= MAX_DITHERING_ORPHAN_RATIO
+        and res.score >= min_score
+    )
 
 
 def _is_clean_lossless_manual_aa(
@@ -341,7 +426,7 @@ def _is_clean_manual_aa(
         and is_native_1x
         and mae <= max_aa_mae
         and outlier_pct <= max_aa_outlier_pct
-        and not res.warnings
+        and not _blocking_warnings(res, allow_upscale=False)
         and res.reasons
     ):
         return False
@@ -445,7 +530,10 @@ def _evaluate_lossless(
         accepted=False,
     )
 
-    scale_x, scale_y = _detect_axis_scale(img_rgba, max_scale)
+    effective_max_scale = (
+        max(max_scale, LOSSLESS_AUTO_MAX_SCALE) if max_scale >= DEFAULT_MAX_SCALE else max_scale
+    )
+    scale_x, scale_y = _detect_axis_scale(img_rgba, effective_max_scale)
     if scale_x != scale_y:
         rec.reasons.append(
             f"Non-square integer pixel grid detected (scale_x={scale_x}, scale_y={scale_y})."
@@ -454,7 +542,7 @@ def _evaluate_lossless(
 
     res = inspect_image(
         img_rgba,
-        max_scale=max_scale,
+        max_scale=effective_max_scale,
         strict=True,
         allow_strict_upscale=True,
     )
@@ -471,22 +559,22 @@ def _evaluate_lossless(
         rec.reasons.append(f"Shifted pixel grid phase offset detected ({res.grid_phase_offset}).")
         return None, rec
 
-    non_upscale_warnings = [
-        w for w in res.warnings if not w.startswith("Strict integer upscale detected")
-    ]
+    blocking_warnings = _blocking_warnings(res, allow_upscale=True)
     unique_colors = int(res.unique_colors or len(np.unique(img_rgba.reshape(-1, 4), axis=0)))
-    dither_ok = _is_clean_manual_dithering(res, palette_size=unique_colors)
+    dither_ok = _is_clean_manual_dithering(
+        res, palette_size=unique_colors, blocking_warnings=blocking_warnings
+    )
     aa_ok = allow_manual_aa and _is_clean_lossless_manual_aa(
-        res, palette_size=unique_colors, non_upscale_warnings=non_upscale_warnings
+        res, palette_size=unique_colors, non_upscale_warnings=blocking_warnings
     )
     strict_ok = (
         res.verdict in (Verdict.ACCEPTED, Verdict.ACCEPTED_WITH_NORMALIZATION)
         and res.pixel_perfect
         and res.score == 100
-        and not non_upscale_warnings
+        and not blocking_warnings
         and not res.reasons
-    )
-    if not (strict_ok or (dither_ok and not non_upscale_warnings) or aa_ok):
+    ) or _is_clean_with_benign_warnings(res, allow_upscale=True)
+    if not (strict_ok or dither_ok or aa_ok):
         return None, rec
 
     cell_size = int(res.suspected_integer_scale or 1)
@@ -500,7 +588,7 @@ def _evaluate_lossless(
         if not collapsed:
             rec.reasons.append(f"Failed to collapse integer upscale {cell_size}x.")
             return None, rec
-        check_1x = inspect_image(working_img, max_scale=max_scale, strict=True)
+        check_1x = inspect_image(working_img, max_scale=effective_max_scale, strict=True)
         c1_aa_info = check_1x.metadata.get("rgb_antialiasing", {})
         c1_unique = int(
             check_1x.unique_colors or len(np.unique(working_img.reshape(-1, 4), axis=0))
@@ -512,16 +600,19 @@ def _evaluate_lossless(
         rec.pixel_perfect = check_1x.pixel_perfect
         rec.warnings = list(check_1x.warnings)
         rec.reasons = list(check_1x.reasons)
+        c1_blocking = _blocking_warnings(check_1x, allow_upscale=False)
         c1_strict = (
             check_1x.verdict == Verdict.ACCEPTED
             and check_1x.pixel_perfect
             and check_1x.score == 100
-            and not check_1x.warnings
+            and not c1_blocking
             and not check_1x.reasons
+        ) or _is_clean_with_benign_warnings(check_1x, allow_upscale=False)
+        c1_dither = _is_clean_manual_dithering(
+            check_1x, palette_size=c1_unique, blocking_warnings=c1_blocking
         )
-        c1_dither = _is_clean_manual_dithering(check_1x, palette_size=c1_unique)
         c1_aa = allow_manual_aa and _is_clean_lossless_manual_aa(
-            check_1x, palette_size=c1_unique, non_upscale_warnings=list(check_1x.warnings)
+            check_1x, palette_size=c1_unique, non_upscale_warnings=c1_blocking
         )
         if not (c1_strict or c1_dither or c1_aa):
             return None, rec
@@ -576,8 +667,7 @@ def _evaluate_lossless(
     visible = working_img[:, :, 3] > 0
     rec.dithering_relaxed = dithering_relaxed
     rec.aa_relaxed = aa_relaxed
-    if dithering_relaxed or aa_relaxed:
-        rec.reasons = []
+    rec.reasons = []
     rec.dhash = f"{dhash64(rgb):016x}"
     rec.content_sha256 = pixel_content_sha256(rgb, visible)
     rec.work_id = work_id
@@ -662,14 +752,17 @@ def _evaluate_jpeg_quantized(
     aa_pixel_count = int(color_info.get("aa_pixel_count", 0))
     aa_edge_ratio = round(float(color_info.get("aa_edge_ratio", 0.0)), 4)
 
-    dither_ok = _is_clean_manual_dithering(res, palette_size=palette_len)
+    jpeg_blocking = _blocking_warnings(res, allow_upscale=False)
+    dither_ok = _is_clean_manual_dithering(
+        res, palette_size=palette_len, blocking_warnings=jpeg_blocking
+    )
     strict_ok = (
         res.verdict == Verdict.ACCEPTED
         and res.score == 100
         and res.pixel_perfect
-        and not res.warnings
+        and not jpeg_blocking
         and not res.reasons
-    )
+    ) or _is_clean_with_benign_warnings(res, allow_upscale=False)
     aa_ok = allow_manual_aa and _is_clean_manual_aa(
         res,
         palette_size=palette_len,
@@ -683,7 +776,7 @@ def _evaluate_jpeg_quantized(
     dither_in_reasons = any(r.startswith(_ORPHAN_REASON_PREFIX) for r in res.reasons)
     dithering_relaxed = (dither_ok and not strict_ok) or (aa_relaxed and dither_in_reasons)
 
-    reasons = [] if (dithering_relaxed or aa_relaxed) else list(res.reasons)
+    reasons = [] if (strict_ok or dithering_relaxed or aa_relaxed) else list(res.reasons)
     if not audit.is_native_1x:
         reasons.append("Failed native 1x grid audit: " + "; ".join(audit.reasons))
     if mae > max_jpeg_mae:
@@ -1053,8 +1146,8 @@ def ingest_inbox_folder(
         raise ValueError("jpeg_cell_size must be an integer between 2 and max_scale.")
     if type(jpeg_colors) is not int or not 2 <= jpeg_colors <= 256:
         raise ValueError("jpeg_colors must be an integer between 2 and 256.")
-    if type(max_scale) is not int or not 1 <= max_scale <= 16:
-        raise ValueError("max_scale must be an integer between 1 and 16.")
+    if type(max_scale) is not int or not 1 <= max_scale <= 32:
+        raise ValueError("max_scale must be an integer between 1 and 32.")
 
     src = Path(source_dir)
     out = Path(output_dir)

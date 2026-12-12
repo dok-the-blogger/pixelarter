@@ -460,3 +460,71 @@ def test_ingest_stem_collision_and_exact_content_dedup(tmp_path: Path) -> None:
     assert rep_dup.accepted[0].work_id == "various_36_png"
     assert rep_dup.rejected_count == 1
     assert rep_dup.rejected[0].source_file == "36.jpg"
+
+
+def test_ingest_rev5_scale32_lossless_scale12_jpeg_and_benign_warnings(tmp_path: Path) -> None:
+    """Verify rev 5 ALLOW/DENY gates: 32x lossless, 12x JPEG, rare colors & transparent border."""
+    src = tmp_path / "rev5_src"
+    src.mkdir()
+
+    # 1. ALLOW: 32x lossless upscale (16x16 -> 512x512) collapses to 16x16 under default max_scale=16.
+    small = _make_structured_sprite(32, 32)[:16, :16].copy()
+    small[1, 1:15] = [245, 245, 250]
+    small[14, 1:15] = [220, 60, 70]
+    up32 = np.repeat(np.repeat(small, 32, axis=0), 32, axis=1)
+    Image.fromarray(up32, mode="RGB").save(src / "22.png")
+
+    # 2. ALLOW: 12x JPEG upscale (32x32 -> 384x384) collapses to 32x32.
+    base = _make_structured_sprite(32, 32)
+    up12 = np.repeat(np.repeat(np.rot90(base).copy(), 12, axis=0), 12, axis=1)
+    Image.fromarray(up12, mode="RGB").save(
+        src / "35.jpg", format="JPEG", quality=96, subsampling=0
+    )
+
+    # 3. ALLOW: Clean RGBA sprite with a 1px transparent border (Transparent border detected, score=100).
+    rgba = np.zeros((32, 32, 4), dtype=np.uint8)
+    rgba[:, :, :3] = base
+    rgba[:, :, 3] = 255
+    rgba[0, :, :] = 0
+    rgba[-1, :, :] = 0
+    rgba[:, 0, :] = 0
+    rgba[:, -1, :] = 0
+    Image.fromarray(rgba, mode="RGBA").save(src / "21.png")
+
+    # 4. ALLOW: Clean sprite with >10% rare accent colors (2px accent bars, zero single-occurrence noise).
+    rare_sprite = _make_structured_sprite(40, 40)
+    for idx in range(12):
+        r0 = 3 + (idx // 4) * 3
+        c0 = 3 + (idx % 4) * 3
+        rare_sprite[r0, c0 : c0 + 2] = [100 + idx * 10, 40 + idx * 12, 200 - idx * 8]
+    Image.fromarray(rare_sprite, mode="RGB").save(src / "10.png")
+
+    # 5. DENY: Stray single-occurrence noise pixels must still be rejected even with rare colors.
+    noisy = rare_sprite.copy()
+    for idx in range(10):
+        noisy[24 + (idx // 5) * 3, 4 + (idx % 5) * 3] = [11 + idx * 23, 240 - idx * 19, 37 + idx * 17]
+    Image.fromarray(noisy, mode="RGB").save(src / "31_noisy.png")
+
+    out = tmp_path / "out_rev5"
+    rep = ingest_inbox_folder(
+        src,
+        out,
+        work_prefix="various",
+        jpeg_mode="classic_medoid",
+        jpeg_colors=16,
+        max_scale=16,
+    )
+
+    accepted = {r.source_file: r for r in rep.accepted}
+    rejected = {r.source_file: r for r in rep.rejected}
+
+    assert set(accepted.keys()) == {"22.png", "35.jpg", "21.png", "10.png"}, (
+        f"Unexpected accepted={list(accepted)}, rejected={[(k, v.reasons, v.warnings) for k, v in rejected.items()]}"
+    )
+    assert accepted["22.png"].cell_size == 32
+    assert accepted["22.png"].width == 16
+    assert accepted["35.jpg"].cell_size == 12
+    assert accepted["35.jpg"].width == 32
+    assert accepted["21.png"].is_native_1x is True
+    assert accepted["10.png"].is_native_1x is True
+    assert "31_noisy.png" in rejected
