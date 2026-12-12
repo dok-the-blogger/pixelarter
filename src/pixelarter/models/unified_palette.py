@@ -28,8 +28,9 @@ class UnifiedPaletteCNN(nn.Module):
       1. A Zero-Init Latent Contour Bridge (`bridge_alpha = 0` at step 0) projecting 128-ch
          stem features directly into the 64-ch tail.
       2. A learned Contour-Barrier map `B in [0, 1]` with zero-init `barrier_scale = 0` at
-         step 0, gating tail residual updates by `(1 - tanh(|barrier_scale|) * B)` to block
-         cross-contour chromatic bleed while preserving 1px strokes and manual anti-aliasing.
+         step 0, gating tail residual updates by `clamp(1 - tanh(barrier_scale) * B, 0, 1.5)`
+         (smooth nonzero derivative at 0) to block cross-contour chromatic bleed while
+         preserving 1px strokes and manual anti-aliasing.
 
     At step 0 (`bridge_alpha == 0`, `barrier_scale == 0`), `UnifiedPaletteCNN` reproduces the
     two-pass `Stage 7 -> Stage 8.2` cascade identically.
@@ -185,7 +186,10 @@ class UnifiedPaletteCNN(nn.Module):
         global_palette: GlobalCanvasPalette | list[GlobalCanvasPalette | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         rgb_mid_in = rgb_mid.clamp(0.0, 1.0)
-        s = self.tail_net._resolve_strength(polish_strength, rgb_mid_in)
+        resolved_strength = (
+            self.default_polish_strength if polish_strength is None else polish_strength
+        )
+        s = self.tail_net._resolve_strength(resolved_strength, rgb_mid_in)
 
         if palette is None:
             cand_palette = extract_stage82_candidate_palette(
@@ -199,8 +203,8 @@ class UnifiedPaletteCNN(nn.Module):
                 cand_palette = cand_palette.unsqueeze(0).expand(rgb_mid_in.shape[0], -1, -1)
 
         barrier_map = torch.sigmoid(self.contour_head(stem_feat))
-        barrier_strength = torch.tanh(self.barrier_scale.abs())
-        barrier_gate = 1.0 - barrier_strength * barrier_map
+        barrier_strength = torch.tanh(self.barrier_scale)
+        barrier_gate = (1.0 - barrier_strength * barrier_map).clamp(0.0, 1.5)
 
         feat = self.tail_net.stem(rgb_mid_in) + self.bridge_alpha * self.bridge_proj(stem_feat)
         for block in self.tail_net.blocks:
@@ -222,11 +226,16 @@ class UnifiedPaletteCNN(nn.Module):
         global_palette: GlobalCanvasPalette | list[GlobalCanvasPalette | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Forward pass returning `(final_rgb, rgb_mid, barrier_map)` for joint Stage 8.3 training."""
-        rgb_mid, stem_feat = self.stem_net.forward_with_features(x, polish_strength=polish_strength)
+        resolved_strength = (
+            self.default_polish_strength if polish_strength is None else polish_strength
+        )
+        rgb_mid, stem_feat = self.stem_net.forward_with_features(
+            x, polish_strength=resolved_strength
+        )
         out, barrier_map = self._run_tail(
             rgb_mid,
             stem_feat,
-            polish_strength=polish_strength,
+            polish_strength=resolved_strength,
             palette=palette,
             global_palette=global_palette,
         )
@@ -270,6 +279,9 @@ class UnifiedPaletteCNN(nn.Module):
         tensor = torch.from_numpy(padded).permute(2, 0, 1).contiguous().float().div_(255.0)
         coords = [(y, x) for y in range(0, height, target) for x in range(0, width, target)]
 
+        resolved_strength = (
+            self.default_polish_strength if polish_strength is None else float(polish_strength)
+        )
         # Pass A: assemble full-canvas rgb_mid from stem_net to build GlobalCanvasPalette
         mid_canvas = torch.empty(3, height, width)
         for start in range(0, len(coords), batch_size):
@@ -277,7 +289,7 @@ class UnifiedPaletteCNN(nn.Module):
             tiles = torch.stack([tensor[:, y : y + window, x : x + window] for y, x in batch]).to(
                 device
             )
-            mids = self.stem_net(tiles, polish_strength=polish_strength).clamp(0.0, 1.0).cpu()
+            mids = self.stem_net(tiles, polish_strength=resolved_strength).clamp(0.0, 1.0).cpu()
             top = (mids.shape[-2] - target) // 2
             left = (mids.shape[-1] - target) // 2
             for mid, (y, x) in zip(mids, batch, strict=True):
@@ -295,7 +307,7 @@ class UnifiedPaletteCNN(nn.Module):
                 device
             )
             preds = self.forward(
-                tiles, polish_strength=polish_strength, global_palette=global_pal
+                tiles, polish_strength=resolved_strength, global_palette=global_pal
             ).cpu()
             top = (preds.shape[-2] - target) // 2
             left = (preds.shape[-1] - target) // 2

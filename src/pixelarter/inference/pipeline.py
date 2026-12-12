@@ -21,6 +21,15 @@ def restore_tiled(
         raise ValueError("Tile sizes must satisfy 0 < target_size <= input_size.")
     model.eval()
     rgb_image = image.convert("RGB")
+    infer_full = getattr(model, "infer_full_canvas", None)
+    if callable(infer_full):
+        out_u8 = infer_full(
+            np.asarray(rgb_image, dtype=np.uint8),
+            window=input_size,
+            target=target_size,
+            device=device,
+        )
+        return Image.fromarray(out_u8, mode="RGB")
     w, h = rgb_image.size
     use_global = bool(getattr(model, "uses_global_canvas_palette", False))
     global_pal = (
@@ -33,14 +42,14 @@ def restore_tiled(
     before = (input_size - target_size) // 2
     after = input_size - target_size - before
     # Pillow-backed reflection can repeat across an image smaller than the context margin.
-    padded = F.pad(rgb_image, [before, before, after + pad_w, after + pad_h], padding_mode="reflect")
+    padded = F.pad(
+        rgb_image, [before, before, after + pad_w, after + pad_h], padding_mode="reflect"
+    )
     tensor = F.to_tensor(padded).to(device)
     for y in range(0, h, target_size):
         for x in range(0, w, target_size):
             patch = tensor[:, y : y + input_size, x : x + input_size].unsqueeze(0)
-            output = (
-                model(patch, global_palette=global_pal)[0] if use_global else model(patch)[0]
-            )
+            output = model(patch, global_palette=global_pal)[0] if use_global else model(patch)[0]
             top = (output.shape[-2] - target_size) // 2
             left = (output.shape[-1] - target_size) // 2
             nh, nw = min(target_size, h - y), min(target_size, w - x)
