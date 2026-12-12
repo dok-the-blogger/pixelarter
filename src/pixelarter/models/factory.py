@@ -7,6 +7,7 @@ from .gated_residual import GatedResidualCNN
 from .palette_refiner import PaletteRefinerCNN
 from .polished_gated import PolishedGatedCNN
 from .residual import ResidualCNN
+from .unified_palette import UnifiedPaletteCNN
 
 BASELINE_MODEL_NAMES = ("baseline_unet", "baseline_cnn")
 RESIDUAL_MODEL_NAMES = (
@@ -15,6 +16,7 @@ RESIDUAL_MODEL_NAMES = (
     "gated_residual_cnn",
     "polished_gated_cnn",
     "palette_refiner_cnn",
+    "unified_palette_cnn",
 )
 SUPPORTED_MODEL_NAMES = (*BASELINE_MODEL_NAMES, *RESIDUAL_MODEL_NAMES)
 
@@ -68,6 +70,14 @@ def build_model(model_config: ModelConfig) -> nn.Module:
         )
     if arch == "palette_refiner_cnn":
         return PaletteRefinerCNN(
+            in_channels=model_config.in_channels,
+            base_channels=base_channels,
+            out_channels=model_config.out_channels,
+            num_blocks=num_blocks,
+            head_type=model_config.head_type,
+        )
+    if arch == "unified_palette_cnn":
+        return UnifiedPaletteCNN(
             in_channels=model_config.in_channels,
             base_channels=base_channels,
             out_channels=model_config.out_channels,

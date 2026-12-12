@@ -60,13 +60,33 @@ def _iter_pixelart_files(root: Path) -> list[Path]:
     )
 
 
-def load_manifest_paths(manifest_path: str | Path) -> list[Path]:
-    """Load and resolve .pixelart work paths from a JSONL corpus manifest."""
+def _parse_manifest_record(
+    record: dict, manifest: Path, line_no: int, base_dir: Path
+) -> tuple[Path, str | None]:
+    rel_or_abs = record.get("path")
+    if not isinstance(rel_or_abs, str) or not rel_or_abs.strip():
+        raise ValueError(f"{manifest}:{line_no}: missing non-empty 'path' field")
+    raw_pool = record.get("pool")
+    pool: str | None = None
+    if raw_pool is not None:
+        if not isinstance(raw_pool, str) or not raw_pool.strip():
+            raise ValueError(f"{manifest}:{line_no}: 'pool' must be a non-empty string")
+        pool = raw_pool.strip()
+    candidate = Path(rel_or_abs)
+    if not candidate.is_absolute():
+        candidate = (base_dir / candidate).resolve()
+    if not candidate.is_file():
+        raise FileNotFoundError(f"{manifest}:{line_no}: referenced work not found: {candidate}")
+    return candidate, pool
+
+
+def load_manifest_entries(manifest_path: str | Path) -> list[tuple[Path, str | None]]:
+    """Load and resolve `(path, optional_pool)` entries from a JSONL corpus manifest."""
     manifest = Path(manifest_path)
     if not manifest.is_file():
         raise FileNotFoundError(f"Corpus manifest not found: {manifest}")
     base_dir = manifest.parent
-    paths: list[Path] = []
+    entries: list[tuple[Path, str | None]] = []
     with manifest.open(encoding="utf-8") as handle:
         for line_no, raw_line in enumerate(handle, start=1):
             line = raw_line.strip()
@@ -76,18 +96,35 @@ def load_manifest_paths(manifest_path: str | Path) -> list[Path]:
                 record = json.loads(line)
             except json.JSONDecodeError as exc:
                 raise ValueError(f"{manifest}:{line_no}: invalid JSON: {exc}") from exc
-            rel_or_abs = record.get("path")
-            if not isinstance(rel_or_abs, str) or not rel_or_abs.strip():
-                raise ValueError(f"{manifest}:{line_no}: missing non-empty 'path' field")
-            candidate = Path(rel_or_abs)
-            if not candidate.is_absolute():
-                candidate = (base_dir / candidate).resolve()
-            if not candidate.is_file():
-                raise FileNotFoundError(f"{manifest}:{line_no}: referenced work not found: {candidate}")
-            paths.append(candidate)
-    if not paths:
+            entries.append(_parse_manifest_record(record, manifest, line_no, base_dir))
+    if not entries:
         raise ValueError(f"Corpus manifest contains no works: {manifest}")
-    return paths
+    return entries
+
+
+def load_manifest_paths(manifest_path: str | Path) -> list[Path]:
+    """Load and resolve .pixelart work paths from a JSONL corpus manifest."""
+    return [path for path, _ in load_manifest_entries(manifest_path)]
+
+
+def resolve_pixelart_sources_with_pools(
+    data_dir: str | Path,
+    manifest_path: str | Path | None = None,
+) -> tuple[list[Path], list[str | None]]:
+    """Resolve training .pixelart files and optional per-work pool labels."""
+    if manifest_path is not None and str(manifest_path).strip():
+        entries = load_manifest_entries(manifest_path)
+        return [p for p, _ in entries], [pool for _, pool in entries]
+    target = Path(data_dir)
+    if target.is_file() and target.suffix.lower() == ".jsonl":
+        entries = load_manifest_entries(target)
+        return [p for p, _ in entries], [pool for _, pool in entries]
+    paths = sorted(
+        path
+        for path in target.rglob("*")
+        if path.is_file() and path.suffix.lower() == ".pixelart"
+    )
+    return paths, [None] * len(paths)
 
 
 def resolve_pixelart_sources(
@@ -95,16 +132,8 @@ def resolve_pixelart_sources(
     manifest_path: str | Path | None = None,
 ) -> list[Path]:
     """Resolve training .pixelart files from an explicit manifest, a .jsonl path, or a directory."""
-    if manifest_path is not None and str(manifest_path).strip():
-        return load_manifest_paths(manifest_path)
-    target = Path(data_dir)
-    if target.is_file() and target.suffix.lower() == ".jsonl":
-        return load_manifest_paths(target)
-    return sorted(
-        path
-        for path in target.rglob("*")
-        if path.is_file() and path.suffix.lower() == ".pixelart"
-    )
+    paths, _ = resolve_pixelart_sources_with_pools(data_dir, manifest_path=manifest_path)
+    return paths
 
 
 def _decode_work_bundle(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int | None]:

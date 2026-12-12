@@ -22,6 +22,7 @@ from .structural_loss import (
     HybridStructuralPixelartLoss,
     PaletteRefinerLoss,
     StructuralPixelartLoss,
+    UnifiedContourArtLoss,
 )
 from .teacher_cache import (
     Pass1TeacherCache,
@@ -35,6 +36,7 @@ SELF_REFINE_EVERY_N_STEPS = 4
 SELF_REFINE_IDEMPOTENCY_WEIGHT = 0.15
 EXACT_SETTLED_PRESERVATION_WEIGHT = 0.25
 TEACHER_REFRESH_EVERY_N_EPOCHS = 4
+UNIFIED_STEM_AUX_WEIGHT = 0.15
 
 
 def cosine_lr(training: TrainingConfig, epoch: int) -> float:
@@ -242,6 +244,18 @@ def _apply_init_weights(model: nn.Module, init_path: str | Path) -> None:
         model.load_state_dict(state, strict=True)
 
 
+def _apply_tail_init_weights(model: nn.Module, tail_init_path: str | Path) -> None:
+    """Warm-start tail weights on models supporting dual warm-start (UnifiedPaletteCNN)."""
+    load_tail = getattr(model, "load_tail_weights", None)
+    if not callable(load_tail):
+        raise ValueError(
+            f"Model {type(model).__name__} does not support --tail-init-weights"
+        )
+    checkpoint = load_checkpoint(tail_init_path)
+    state = _extract_model_state(checkpoint, tail_init_path)
+    load_tail(state)
+
+
 def _restore_training_state(
     path: str | Path,
     model: nn.Module,
@@ -307,6 +321,9 @@ def _build_criterion(
         return structural, structural
     if config.training.loss == "structural_v5":
         structural = PaletteRefinerLoss().to(device)
+        return structural, structural
+    if config.training.loss == "structural_v6":
+        structural = UnifiedContourArtLoss().to(device)
         return structural, structural
     if config.training.loss == "l1":
         return nn.L1Loss(), None
@@ -414,6 +431,56 @@ def _exact_settled_penalty(
     )
 
 
+
+def _forward_train_batch(
+    model: nn.Module,
+    active_inputs: torch.Tensor,
+    targets: torch.Tensor,
+    active_palettes: torch.Tensor | None,
+    *,
+    in_hs: int,
+    in_ws: int,
+    th: int,
+    tw: int,
+    uses_polish: bool,
+    uses_unified_aux: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if uses_unified_aux:
+        s_batch = _sample_batch_polish_strength(active_inputs, targets, in_hs, in_ws, th, tw)
+        outputs, rgb_mid, _ = model.forward_train_aux(
+            active_inputs, polish_strength=s_batch, palette=active_palettes
+        )
+        return outputs, rgb_mid
+    if uses_polish:
+        s_batch = _sample_batch_polish_strength(active_inputs, targets, in_hs, in_ws, th, tw)
+        if active_palettes is not None:
+            return model(active_inputs, polish_strength=s_batch, palette=active_palettes), None
+        return model(active_inputs, polish_strength=s_batch), None
+    return model(active_inputs), None
+
+
+def _update_epoch_lr(
+    model: nn.Module, optimizer: torch.optim.Optimizer, training: TrainingConfig, epoch_1b: int
+) -> float:
+    base_lr = cosine_lr(training, epoch_1b) if training.lr_schedule == "cosine" else float(training.lr)
+    update_lrs = getattr(model, "update_optimizer_lrs", None)
+    if callable(update_lrs):
+        update_lrs(optimizer, base_lr, epoch_1b)
+    elif training.lr_schedule == "cosine":
+        for group in optimizer.param_groups:
+            group["lr"] = base_lr
+    return float(optimizer.param_groups[0]["lr"])
+
+
+def _build_optimizer(
+    model: nn.Module, trainable_params: list[nn.Parameter], lr: float
+) -> torch.optim.Adam:
+    build_groups = getattr(model, "build_optimizer_param_groups", None)
+    if callable(build_groups):
+        return torch.optim.Adam(build_groups(lr, epoch_1b=1))
+    return torch.optim.Adam(trainable_params, lr=lr)
+
+
 def _run_epoch(
     model: nn.Module,
     trainable_params: list[nn.Parameter],
@@ -438,6 +505,10 @@ def _run_epoch(
     uses_global_pal = bool(getattr(model, "uses_global_canvas_palette", False))
     uses_self_refine = uses_polish and isinstance(structural_criterion, CraftFlatCoherentLoss)
     uses_exact_settled = uses_global_pal and isinstance(structural_criterion, PaletteRefinerLoss)
+    uses_unified_aux = callable(getattr(model, "forward_train_aux", None)) and isinstance(
+        structural_criterion, UnifiedContourArtLoss
+    )
+    stem_aux_criterion = CraftFlatCoherentLoss().to(device) if uses_unified_aux else None
     progress_bar = tqdm(dataloader, desc=epoch_desc)
     for i, batch in enumerate(progress_bar):
         if len(batch) == 3:
@@ -470,16 +541,18 @@ def _run_epoch(
 
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            if uses_polish:
-                s_batch = _sample_batch_polish_strength(
-                    active_inputs, targets, in_hs, in_ws, th, tw
-                )
-                if active_palettes is not None:
-                    outputs = model(active_inputs, polish_strength=s_batch, palette=active_palettes)
-                else:
-                    outputs = model(active_inputs, polish_strength=s_batch)
-            else:
-                outputs = model(active_inputs)
+            outputs, rgb_mid = _forward_train_batch(
+                model,
+                active_inputs,
+                targets,
+                active_palettes,
+                in_hs=in_hs,
+                in_ws=in_ws,
+                th=th,
+                tw=tw,
+                uses_polish=uses_polish,
+                uses_unified_aux=uses_unified_aux,
+            )
 
         _, _, h, w = outputs.shape
         h_start = (h - th) // 2
@@ -493,6 +566,9 @@ def _run_epoch(
                 loss = loss + _settled_idempotency_penalty(cropped, crop_in, targets)
             elif uses_exact_settled:
                 loss = loss + _exact_settled_penalty(cropped, crop_in, targets)
+            if stem_aux_criterion is not None and rgb_mid is not None and active_inputs is inputs:
+                mid_cropped = rgb_mid[:, :, h_start : h_start + th, w_start : w_start + tw].float()
+                loss = loss + UNIFIED_STEM_AUX_WEIGHT * stem_aux_criterion(mid_cropped, targets)
             for k, v in batch_comps.items():
                 comp_sums[k] = comp_sums.get(k, 0.0) + v
         else:
@@ -650,10 +726,13 @@ def _finalize_run_config(
     amp_dtype: torch.dtype | None,
     resume_from: str | Path | None,
     resolved_init: str | Path | None,
+    resolved_tail_init: str | Path | None = None,
 ) -> dict:
     run_config = asdict(config)
     if resolved_init is not None:
         run_config["training"]["init_weights"] = None
+    if resolved_tail_init is not None:
+        run_config["training"]["tail_init_weights"] = None
     if config.training.lr_schedule == "constant":
         run_config["training"]["lr"] = optimizer.param_groups[0]["lr"]
     if amp_dtype is None and config.training.amp == "auto" and resume_from is not None:
@@ -667,6 +746,7 @@ def _prepare_model_and_params(
     seed: int | None,
     resume_from: str | Path | None,
     resolved_init: str | Path | None,
+    resolved_tail_init: str | Path | None = None,
 ) -> tuple[nn.Module, list[nn.Parameter], Pass1TeacherCache | None]:
     model = build_model(config.model)
     teacher_cache: Pass1TeacherCache | None = None
@@ -695,6 +775,9 @@ def _prepare_model_and_params(
         if opt_groups and len(opt_groups[0].get("params", [])) < sum(1 for _ in model.parameters()):
             model.freeze_base()
         del peek
+
+    if resolved_tail_init is not None:
+        _apply_tail_init_weights(model, resolved_tail_init)
 
     model = model.to(device)
     if seed is not None:
@@ -744,12 +827,18 @@ def train_loop(
     resume_from: str | Path | None = None,
     init_from: str | Path | None = None,
     teacher_from: str | Path | None = None,
+    tail_init_from: str | Path | None = None,
 ):
     resolved_init = (
         init_from if init_from is not None else getattr(config.training, "init_weights", None)
     )
-    if resume_from is not None and resolved_init is not None:
-        raise ValueError("Cannot specify both resume_from and init_from / training.init_weights")
+    resolved_tail_init = (
+        tail_init_from
+        if tail_init_from is not None
+        else getattr(config.training, "tail_init_weights", None)
+    )
+    if resume_from is not None and (resolved_init is not None or resolved_tail_init is not None):
+        raise ValueError("Cannot specify both resume_from and init_from / tail_init_from")
 
     device = torch.device(config.training.device if torch.cuda.is_available() else "cpu")
     _configure_cuda_backends(device)
@@ -759,9 +848,9 @@ def train_loop(
 
     dataset = PixelartDataset(config.dataset, config.degradation)
     model, trainable_params, teacher_cache = _prepare_model_and_params(
-        config, device, seed, resume_from, resolved_init
+        config, device, seed, resume_from, resolved_init, resolved_tail_init
     )
-    optimizer = torch.optim.Adam(trainable_params, lr=config.training.lr)
+    optimizer = _build_optimizer(model, trainable_params, config.training.lr)
     criterion, structural_criterion = _build_criterion(config, device)
     checkpoint_path = Path(config.training.save_dir) / LATEST_CHECKPOINT
     start_epoch, prior_timing, saved_training, scaler_state = _prepare_resume(
@@ -783,7 +872,9 @@ def train_loop(
     )
 
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    run_config = _finalize_run_config(config, optimizer, amp_dtype, resume_from, resolved_init)
+    run_config = _finalize_run_config(
+        config, optimizer, amp_dtype, resume_from, resolved_init, resolved_tail_init
+    )
 
     base_cumulative = float(prior_timing.get("cumulative_train_seconds", 0.0) or 0.0)
     epoch_history = _extract_prior_history(prior_timing, start_epoch)
@@ -806,10 +897,7 @@ def train_loop(
 
         _synchronize_if_cuda(device)
         epoch_t0 = time.perf_counter()
-        if config.training.lr_schedule == "cosine":
-            for group in optimizer.param_groups:
-                group["lr"] = cosine_lr(config.training, epoch + 1)
-        current_lr = float(optimizer.param_groups[0]["lr"])
+        current_lr = _update_epoch_lr(model, optimizer, config.training, epoch + 1)
         print(f"Epoch [{epoch + 1}/{config.training.epochs}] lr={current_lr:.12g}")
 
         avg_loss, avg_comps = _run_epoch(

@@ -1,0 +1,43 @@
+dataset:
+  data_dir: "pixelarter/datasets/merged/corpus-v2-v3-v4-plus-art-v4.jsonl"
+  input_size: 64
+  target_size: 16
+  epoch_length: 5000
+  source_format: "pixelart"
+  pixelart_cache_mib: 512
+
+dataloader:
+  batch_size: 16
+  num_workers: 4
+  shuffle: true
+  persistent_workers: true
+  pin_memory: true
+  prefetch_factor: 4
+
+model:
+  name: "unified_palette_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 128
+  num_blocks: 16
+
+training:
+  epochs: 40
+  lr: 0.0001
+  device: "cuda"
+  save_dir: "runs/unified_palette_stage83"
+  log_every_n_steps: 50
+  loss: "structural_v6"
+  seed: 42
+  lr_schedule: "cosine"
+  min_lr: 0.00001
+  lr_decay_start_epoch: 0
+  lr_decay_end_epoch: 40
+  warmup_epochs: 2
+  amp: "auto"
+  max_grad_norm: 1.0
+
+degradation:
+  enabled: true
+  profile: "unified_art_v1"

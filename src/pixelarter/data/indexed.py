@@ -23,7 +23,7 @@ from pixelarter.models.palette_refiner import (
 )
 from pixelarter.palette.registry import get_builtin_palette
 
-from .corpus import resolve_pixelart_sources
+from .corpus import resolve_pixelart_sources_with_pools
 from .degradations import DegradationPipeline, bilinear_round_trip, reflect_coords
 from .single_pixel import choose_replacement_color, sample_replacement_count
 
@@ -31,6 +31,8 @@ SPARSE_REPLACEMENT_PROB = 0.15
 SPARSE_REPLACEMENT_ANCHOR_PROB = 0.75
 DETAIL_OVERSAMPLE_PROB = 0.35
 GLOBAL_PALETTE_DROPOUT_PROB = 0.08
+ART_V4_POOL_NAME = "art_v4"
+ART_V4_POOL_PROB = 0.35
 
 _PatchReplacement = tuple[int, int, tuple[int, int, int]]
 
@@ -332,7 +334,15 @@ class IndexedPixelartDataset(Dataset):
             raise ValueError("pixelart_cache_mib must be a nonnegative integer")
         self._cache = _WorkCache(cache_mib * 1024**2)
         manifest_path = getattr(config, "manifest_path", None)
-        self.image_paths = resolve_pixelart_sources(config.data_dir, manifest_path=manifest_path)
+        self.image_paths, self.image_pools = resolve_pixelart_sources_with_pools(
+            config.data_dir, manifest_path=manifest_path
+        )
+        self._art_pool_paths = [
+            p for p, pool in zip(self.image_paths, self.image_pools, strict=True) if pool == ART_V4_POOL_NAME
+        ]
+        self._base_pool_paths = [
+            p for p, pool in zip(self.image_paths, self.image_pools, strict=True) if pool != ART_V4_POOL_NAME
+        ]
         if not self.image_paths:
             source_desc = manifest_path or config.data_dir
             raise ValueError(f"No .pixelart works found in {source_desc}")
@@ -488,7 +498,14 @@ class IndexedPixelartDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         if not -len(self) <= idx < len(self):
             raise IndexError(idx)
-        chosen_path = choice(self.image_paths)
+        if self._art_pool_paths and self._base_pool_paths:
+            chosen_path = (
+                choice(self._art_pool_paths)
+                if random() < ART_V4_POOL_PROB
+                else choice(self._base_pool_paths)
+            )
+        else:
+            chosen_path = choice(self.image_paths)
         work = self._cache.load(chosen_path)
         height, width = work.indices.shape
         transparent = work.transparent_index

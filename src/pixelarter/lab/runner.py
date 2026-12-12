@@ -127,6 +127,11 @@ def _tiled_infer(
     device: str,
     batch_size: int = 16,
 ) -> np.ndarray:
+    infer_full = getattr(model, "infer_full_canvas", None)
+    if callable(infer_full):
+        return infer_full(
+            image, window=window, target=target, device=device, batch_size=batch_size
+        )
     height, width = image.shape[:2]
     use_global = bool(getattr(model, "uses_global_canvas_palette", False))
     global_pal = extract_global_canvas_palette(image) if use_global else None

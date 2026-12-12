@@ -444,3 +444,155 @@ class PaletteRefinerLoss(CraftFlatCoherentLoss):
 
     def _isolation_map(self, t_ok: torch.Tensor) -> torch.Tensor:
         return true_single_pixel_isolation_map(t_ok, contrast_ref=self.isolation_contrast_ref)
+
+
+def thin_stroke_salience_map(
+    tgt_ok_bhwc: torch.Tensor, contrast_ref: float = 0.08
+) -> torch.Tensor:
+    """Detect 1px thin strokes & manual AA pixels differing from opposite vertical or horizontal pairs.
+
+    Returns a soft mask in [0, 1] that peaks on 1px lines, diagonals, and manual AA transitions
+    where `(diff_u > 0 & diff_d > 0) | (diff_l > 0 & diff_r > 0)`, while remaining 0 inside
+    multi-pixel flat interiors.
+    """
+    b, h, w, _ = tgt_ok_bhwc.shape
+    if h <= 2 and w <= 2:
+        return torch.zeros((b, h, w), device=tgt_ok_bhwc.device, dtype=tgt_ok_bhwc.dtype)
+    x = tgt_ok_bhwc.detach().permute(0, 3, 1, 2)
+    padded = F.pad(x, (1, 1, 1, 1), mode="replicate")
+    diff_u = (padded[:, :, :-2, 1:-1] - x).square().sum(dim=1).clamp(min=0.0).sqrt()
+    diff_d = (padded[:, :, 2:, 1:-1] - x).square().sum(dim=1).clamp(min=0.0).sqrt()
+    diff_l = (padded[:, :, 1:-1, :-2] - x).square().sum(dim=1).clamp(min=0.0).sqrt()
+    diff_r = (padded[:, :, 1:-1, 2:] - x).square().sum(dim=1).clamp(min=0.0).sqrt()
+    vert_thin = torch.minimum(diff_u, diff_d)
+    horiz_thin = torch.minimum(diff_l, diff_r)
+    thin_contrast = torch.maximum(vert_thin, horiz_thin)
+    return (thin_contrast / contrast_ref).clamp(0.0, 1.0).square()
+
+
+class UnifiedContourArtLoss(PaletteRefinerLoss):
+    """Stage 8.3 structural_v6 loss for joint UnifiedPaletteCNN training on mixed art corpora.
+
+    Builds on PaletteRefinerLoss (structural_v5) with:
+    - 4.5x Oklab/RGB salience boost on 1px thin strokes & manual AA (`thin_stroke_boost = 3.5`).
+    - Relaxed palette-pull gating on thin strokes & dithering (`1 - max(iso, 0.75 * thin)`).
+    - Cross-contour chromatic bleed penalty on 4-neighbor contour boundaries (`t_a != t_b`)
+      penalizing directional drift of `pred_a` toward `t_b` (and `pred_b` toward `t_a`).
+
+    Satisfies L(T, T) == 0 and grad L(T, T) == 0 identically, while keeping the exact
+    `{"pixel", "pair", "pal", "mse"}` telemetry schema.
+    """
+
+    def __init__(
+        self,
+        *,
+        rgb_mse_weight: float = 0.75,
+        oklab_charb_weight: float = 0.12,
+        pair_weight: float = 0.15,
+        palette_weight: float = 0.12,
+        flat_coherence_weight: float = 0.10,
+        bleed_weight: float = 0.12,
+        flat_eps: float = 2e-4,
+        detail_salience_boost: float = 3.5,
+        thin_stroke_boost: float = 3.5,
+        isolation_contrast_ref: float = 0.06,
+        thin_contrast_ref: float = 0.08,
+        eps: float = 1e-3,
+    ) -> None:
+        super().__init__(
+            rgb_mse_weight=rgb_mse_weight,
+            oklab_charb_weight=oklab_charb_weight,
+            pair_weight=pair_weight,
+            palette_weight=palette_weight,
+            flat_coherence_weight=flat_coherence_weight,
+            flat_eps=flat_eps,
+            detail_salience_boost=detail_salience_boost,
+            isolation_contrast_ref=isolation_contrast_ref,
+            eps=eps,
+        )
+        self.bleed_weight = float(bleed_weight)
+        self.thin_stroke_boost = float(thin_stroke_boost)
+        self.thin_contrast_ref = float(thin_contrast_ref)
+
+    def _bleed_pair_term(
+        self,
+        p_ok_a: torch.Tensor,
+        p_ok_b: torch.Tensor,
+        t_ok_a: torch.Tensor,
+        t_ok_b: torch.Tensor,
+        t_rgb_a: torch.Tensor,
+        t_rgb_b: torch.Tensor,
+    ) -> torch.Tensor:
+        if p_ok_a.numel() == 0:
+            return p_ok_a.new_zeros(())
+        edge_mask = (~(t_rgb_a == t_rgb_b).all(dim=-1)).to(dtype=p_ok_a.dtype)
+        delta_t = t_ok_b - t_ok_a
+        edge_len = (delta_t.square().sum(dim=-1, keepdim=True) + 1e-8).sqrt()
+        unit_ab = delta_t / edge_len
+        # Positive projection means pred_a drifted across the contour toward neighbor t_b
+        bleed_a = F.relu(((p_ok_a - t_ok_a) * unit_ab).sum(dim=-1))
+        bleed_b = F.relu(((p_ok_b - t_ok_b) * (-unit_ab)).sum(dim=-1))
+        bleed_a_smooth = (bleed_a.square() + self.eps * self.eps).sqrt() - self.eps
+        bleed_b_smooth = (bleed_b.square() + self.eps * self.eps).sqrt() - self.eps
+        return (edge_mask * 0.5 * (bleed_a_smooth + bleed_b_smooth)).mean()
+
+    def forward_with_components(
+        self, pred: torch.Tensor, target: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        with torch.amp.autocast(device_type=pred.device.type, enabled=False):
+            pred_f = pred.float()
+            target_f = target.detach().float()
+            p_bhwc = pred_f.permute(0, 2, 3, 1)
+            t_bhwc = target_f.permute(0, 2, 3, 1)
+            p_ok = srgb_to_oklab(p_bhwc)
+            t_ok = srgb_to_oklab(t_bhwc).detach()
+
+            iso = self._isolation_map(t_ok)
+            thin = thin_stroke_salience_map(t_ok, contrast_ref=self.thin_contrast_ref)
+            salience = 1.0 + torch.maximum(
+                self.detail_salience_boost * iso,
+                self.thin_stroke_boost * thin,
+            )
+
+            l_pixel = self._pixel_term(p_bhwc, t_bhwc, p_ok, t_ok, salience)
+            # Relax palette pull on thin strokes and manual AA
+            relaxed_iso = torch.maximum(iso, 0.75 * thin)
+            l_pair, l_pal = self._compute_pair_and_palette(p_bhwc, t_bhwc, p_ok, t_ok, relaxed_iso)
+
+            _, h, w, _ = p_bhwc.shape
+            bleed_terms: list[torch.Tensor] = []
+            if w >= 2:
+                bleed_terms.append(
+                    self._bleed_pair_term(
+                        p_ok[:, :, 1:],
+                        p_ok[:, :, :-1],
+                        t_ok[:, :, 1:],
+                        t_ok[:, :, :-1],
+                        t_bhwc[:, :, 1:],
+                        t_bhwc[:, :, :-1],
+                    )
+                )
+            if h >= 2:
+                bleed_terms.append(
+                    self._bleed_pair_term(
+                        p_ok[:, 1:, :],
+                        p_ok[:, :-1, :],
+                        t_ok[:, 1:, :],
+                        t_ok[:, :-1, :],
+                        t_bhwc[:, 1:, :],
+                        t_bhwc[:, :-1, :],
+                    )
+                )
+            if bleed_terms and self.pair_weight > 0.0 and self.bleed_weight > 0.0:
+                l_bleed = torch.stack(bleed_terms).mean()
+                l_pair = l_pair + (self.bleed_weight / self.pair_weight) * l_bleed
+
+            total = l_pixel + self.pair_weight * l_pair + self.palette_weight * l_pal
+            raw_mse = F.mse_loss(pred_f.detach(), target_f).item()
+            components = {
+                "pixel": float(l_pixel.detach().item()),
+                "pair": float(l_pair.detach().item()),
+                "pal": float(l_pal.detach().item()),
+                "mse": float(raw_mse),
+            }
+            return total, components
