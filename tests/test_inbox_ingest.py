@@ -54,7 +54,9 @@ def test_ingest_lossless_1x_and_upscaled_pngs(tmp_path: Path) -> None:
 
     sprite = _make_structured_sprite(32, 32)
     Image.fromarray(sprite, mode="RGB").save(src / "clean_1x.png")
-    up3 = np.repeat(np.repeat(sprite, 3, axis=0), 3, axis=1)
+    sprite_alt = sprite.copy()
+    sprite_alt[2:6, 2:6] = [245, 245, 250]
+    up3 = np.repeat(np.repeat(sprite_alt, 3, axis=0), 3, axis=1)
     Image.fromarray(up3, mode="RGB").save(src / "clean_3x.png")
 
     # Non-square upscale (2x horizontal, 1x vertical) must be rejected.
@@ -369,3 +371,92 @@ def test_ingest_manual_aa_jpeg_allow_and_deny(tmp_path: Path) -> None:
     assert report_deny.accepted_count == 0
     assert report_deny.rejected_count == 1
     assert report_deny.rejected[0].aa_only_candidate is True
+
+
+def test_ingest_lossless_manual_aa_png_and_gif_allow_and_deny(tmp_path: Path) -> None:
+    src = tmp_path / "lossless_aa"
+    src.mkdir()
+    sprite = _make_manual_aa_sprite(40, 40)
+    Image.fromarray(sprite, mode="RGB").save(src / "manual_aa.png")
+
+    gif_sprite = sprite.copy()
+    gif_sprite[6:10, 6:10] = [220, 60, 70]
+    Image.fromarray(gif_sprite, mode="RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=16).save(
+        src / "33.gif", format="GIF"
+    )
+
+    # ALLOW: default rev 4 mode accepts clean manual 1px AA on lossless PNG and GIF.
+    out_allow = tmp_path / "out_allow"
+    report_allow = ingest_inbox_folder(src, out_allow, work_prefix="various")
+    assert report_allow.accepted_count == 2, [(r.source_file, r.reasons) for r in report_allow.rejected]
+    by_name = {r.source_file: r for r in report_allow.accepted}
+    assert by_name["manual_aa.png"].aa_relaxed is True
+    assert by_name["33.gif"].aa_relaxed is True
+    assert by_name["33.gif"].is_native_1x is True
+
+    # DENY: allow_manual_aa=False rejects lossless manual-AA PNG and GIF.
+    out_deny = tmp_path / "out_deny"
+    report_deny = ingest_inbox_folder(src, out_deny, work_prefix="various", allow_manual_aa=False)
+    assert report_deny.accepted_count == 0
+    assert report_deny.rejected_count == 2
+
+
+def test_ingest_stem_collision_and_exact_content_dedup(tmp_path: Path) -> None:
+    # Case 1: Same stem (36.png + 36.jpg) with distinct content -> both kept with _png / _jpg suffixes,
+    # plus exact duplicate PNGs (1.png + 2.png) -> only first kept.
+    src_distinct = tmp_path / "distinct"
+    src_distinct.mkdir()
+    sprite_a = _make_structured_sprite(32, 32)
+    Image.fromarray(sprite_a, mode="RGB").save(src_distinct / "1.png")
+    Image.fromarray(sprite_a, mode="RGB").save(src_distinct / "2.png")
+
+    sprite_b = sprite_a.copy()
+    sprite_b[20:26, 20:26] = [245, 245, 250]
+    Image.fromarray(sprite_b, mode="RGB").save(src_distinct / "36.png")
+
+    sprite_c = np.rot90(sprite_a).copy()
+    up2_c = np.repeat(np.repeat(sprite_c, 2, axis=0), 2, axis=1)
+    Image.fromarray(up2_c, mode="RGB").save(
+        src_distinct / "36.jpg", format="JPEG", quality=95, subsampling=0
+    )
+
+    out_distinct = tmp_path / "out_distinct"
+    rep = ingest_inbox_folder(
+        src_distinct,
+        out_distinct,
+        work_prefix="various",
+        jpeg_mode="classic_medoid",
+        jpeg_cell_size=2,
+        jpeg_colors=16,
+    )
+    assert rep.accepted_count == 3, [(r.source_file, r.reasons) for r in rep.rejected]
+    assert rep.rejected_count == 1
+    accepted_ids = {r.source_file: r.work_id for r in rep.accepted}
+    assert accepted_ids["1.png"] == "various_1"
+    assert accepted_ids["36.png"] == "various_36_png"
+    assert accepted_ids["36.jpg"] == "various_36_jpg"
+    assert rep.rejected[0].source_file == "2.png"
+    assert any("Duplicate pixel content" in reason for reason in rep.rejected[0].reasons)
+
+    # Case 2: Same stem (36.png + 36.jpg) with identical 1x pixel content -> lossless wins, JPEG rejected.
+    src_dup = tmp_path / "dup_stem"
+    src_dup.mkdir()
+    Image.fromarray(sprite_a, mode="RGB").save(src_dup / "36.png")
+    up2_a = np.repeat(np.repeat(sprite_a, 2, axis=0), 2, axis=1)
+    Image.fromarray(up2_a, mode="RGB").save(
+        src_dup / "36.jpg", format="JPEG", quality=95, subsampling=0
+    )
+    out_dup = tmp_path / "out_dup"
+    rep_dup = ingest_inbox_folder(
+        src_dup,
+        out_dup,
+        work_prefix="various",
+        jpeg_mode="classic_medoid",
+        jpeg_cell_size=2,
+        jpeg_colors=16,
+    )
+    assert rep_dup.accepted_count == 1
+    assert rep_dup.accepted[0].source_file == "36.png"
+    assert rep_dup.accepted[0].work_id == "various_36_png"
+    assert rep_dup.rejected_count == 1
+    assert rep_dup.rejected[0].source_file == "36.jpg"
