@@ -1,61 +1,128 @@
-# PixelArt Image Format (.pixelart) v1-alpha
+# PixelArt image format
 
-The `.pixelart` format is the canonical representation of pixel art within the `pixelarter` project.
+A logical cell holds a palette index. The file also records the artist's intended
+display size for that cell. A 32×24 drawing with `pixel_size=3` has 768 indices
+and opens at 96×72. Training, grid analysis, evaluation and deduplication always
+work at 32×24. The source sampling step (`--cell-size`) is independent.
 
-## Logical Representation
-Unlike common raster formats (such as PNG or JPEG), a `.pixelart` file stores **logical pixel data**, not physical display pixels.
-The format operates on the principle that the core essence of pixel art is a matrix of indices mapped to a specific palette.
+## Reading and writing
 
-The canonical entity consists of:
-- `palette` (colors)
-- `indices` (2D grid of palette indices)
-- `metadata`
+New files use binary v2. `load_pixelart` reads both v1 and v2. Python and the
+Windows imaging codec 0.2.0 share a versioned registry. Older decoders require
+an upgrade to open v2. Opening an existing work never rewrites it.
 
-Display factors like scaling, filtering, or physical screen dimensions are intentionally omitted from the core data structure. They are considered rendering concerns.
-
-## JSON Implementation
-In its current `v1-alpha` version, the format is implemented as a simple JSON file. This allows for easy inspection, debugging, and parsing without requiring complex binary decoders. While PNG is supported for importing and exporting, it is not the canonical form inside the `pixelarter` pipeline.
-
-Future versions of this format may implement more efficient encodings (such as binary packing or RLE), but `v1-alpha` prioritizes simplicity.
-
-## Palette Modes
-The format supports two palette modes:
-
-### Builtin Palette (`"builtin"`)
-In this mode, the image uses a palette that is predefined and known to the `pixelarter` project. The JSON file will store a `palette_id` string (e.g., `"pxa-16-v1"`), rather than the raw color data. This ensures consistency and enforces standard palettes across multiple assets.
-
-### Embedded Palette (`"embedded"`)
-In this mode, the exact colors used by the image are stored directly within the JSON file under the `palette` field as an array of hex color strings (e.g., `["#000000", "#FFFFFF"]`). This allows for custom pixel art that does not conform to a builtin palette.
-
-## Structure
-A valid `.pixelart` JSON file must contain the following fields:
-
-```json
-{
-  "format": "pixelart",
-  "version": 1,
-  "width": 16,
-  "height": 16,
-  "palette_mode": "builtin",
-  "palette_id": "pxa-16-v1",
-  "transparent_index": null,
-  "encoding": "rows",
-  "rows": [
-    [0, 0, 1, 1, ...],
-    ...
-  ],
-  "metadata": {}
-}
+```sh
+pixelarter palettes --colors
+pixelarter convert examples/small_builtin.pixelart -o sprite.pixelart --pixel-size 5
+pixelarter inspect sprite.pixelart
+pixelarter export-png -i sprite.pixelart -o sprite.png
+pixelarter export-png -i sprite.pixelart -o grid.png --scale 1
 ```
 
-### Fields:
-- `format`: Must be exactly `"pixelart"`.
-- `version`: Format version integer. Currently `1`.
-- `width`, `height`: Logical dimensions of the image.
-- `palette_mode`: `"builtin"` or `"embedded"`.
-- `palette_id`: The ID of the builtin palette (required if mode is `"builtin"`).
-- `palette`: Array of hex color strings (required if mode is `"embedded"`).
-- `transparent_index`: Integer representing the palette index used for transparency, or `null`.
-- `encoding`: Method used to store the indices. Currently `"rows"`.
-- `rows`: A list of integer lists, where each sublist represents a horizontal row of logical palette indices.
-- `metadata`: Key-value store for arbitrary data (e.g., source info, tags).
+`convert` preserves the source pixel size unless overridden. Use a separate
+output path. A conversion changes file hashes, so keep existing training
+manifests paired with their original files. Generate fresh manifests for any
+new corpus. A folder containing both versions of one work can sample it twice.
+
+## Binary v2
+
+All multi-byte integers are unsigned and little-endian. The fixed header is
+28 bytes, equivalent to Python `struct.Struct("<4sBBBBIIHHHHI")`.
+
+| Offset | Bytes | Meaning |
+| ---: | ---: | --- |
+| 0 | 4 | ASCII `PXAR` (50 58 41 52 hex) |
+| 4 | 1 | Version 2 |
+| 5 | 1 | Compression, 0 for raw or 1 for one zlib stream |
+| 6 | 1 | Traversal, 0 for rows or 1 for clipped 8×8 tiles |
+| 7 | 1 | Index width, `max(1, (K - 1).bit_length())` bits |
+| 8 | 4 | Logical width W |
+| 12 | 4 | Logical height H |
+| 16 | 2 | Display pixels per side of one square cell, 2–65535, default 2 |
+| 18 | 2 | Palette code, 0 for embedded RGB or a registered nonzero code |
+| 20 | 2 | Number of palette slots K, 1–65535 |
+| 22 | 2 | Transparent slot, 0–K−1, or 65535 for an opaque image |
+| 24 | 4 | Metadata byte length M |
+
+The following sections are contiguous.
+
+1. For code 0, write K consecutive RGB triples, one byte per channel. For a
+   registered palette write no color bytes. K must match the registered count.
+   Slot order, duplicates, unused entries and RGB under transparency are significant.
+2. Write M bytes of a UTF-8 JSON object with application metadata. M=0 means
+   an empty object. Writers omit the empty object. Metadata has no effect on
+   decoding or presentation.
+3. Write the raw or compressed index stream. It ends four bytes before EOF.
+4. Write the little-endian CRC-32 (as in `zlib.crc32`) over every preceding
+   byte, including the header and the stored, possibly compressed, stream.
+
+The uncompressed stream contains exactly `ceil(W * H * bits / 8)` bytes.
+Write each index most significant bit first. Fill a byte from bit 7 down to
+bit 0. There is no padding between rows or tiles. Unused low bits of the final
+byte must be zero. With 16 colors the two rows `[0,15,1]` and `[2,3,4]` yield
+the three bytes `0f 12 34`. A transparent index consumes one existing slot.
+All other slots are opaque.
+
+Row traversal visits increasing y then x. Tile traversal visits bands from
+top to bottom, tiles from left to right within each band, then cells in row
+order inside each tile. Clip the final column and band to the image bounds.
+The logical image and the global palette remain identical under both traversals.
+
+`--compression auto` (default) compares raw rows, zlib rows and zlib tiles and
+keeps the shortest payload in that tie order. `none` selects raw rows. `zlib`
+selects the smaller of the two compressed streams. Identical traversals need
+only one attempt. Any standalone zlib stream with the specified uncompressed
+length is valid. Trailing bytes, extra streams and preset dictionaries are invalid.
+
+The reference implementations require positive dimensions, up to 16,777,216
+cells, up to 1 MiB of metadata and a maximum v2 file size of 36 MiB. They reject
+unknown codes and methods, inconsistent counts, bad CRC, invalid indices,
+invalid padding and malformed compression. Decompression is bounded by the
+expected number of index bytes. Presentation has a separate 67,108,864-pixel
+limit. Python accepts a smaller explicit scale for oversized previews. WIC
+falls back to 1× for those images to bound client allocations.
+
+## Palette registry
+
+The numeric code, string ID and RGB order form a permanent mapping. Add
+entries with fresh codes. Never renumber entries or reorder existing slots.
+The table links to the source RGB variants. Vintage hardware has multiple
+possible RGB interpretations. These codes select the listed variants and
+do not impose the machines' other graphics restrictions.
+
+| Code | ID | Palette and source | Colors | Bits |
+| ---: | --- | --- | ---: | ---: |
+| 1 | `pxa-16-v1` | [DawnBringer 16](https://lospec.com/palette-list/dawnbringer-16) | 16 | 4 |
+| 2 | `pxa-32-v1` | [DawnBringer 32](https://lospec.com/palette-list/dawnbringer-32) | 32 | 5 |
+| 3 | `mono-v1` | Black and white | 2 | 1 |
+| 4 | `gb-bgb-v1` | [Game Boy (BGB)](https://lospec.com/palette-list/nintendo-gameboy-bgb) | 4 | 2 |
+| 5 | `zx-spectrum-v1` | [ZX Spectrum (D8/FF)](https://lospec.com/palette-list/zx-spectrum) | 15 | 4 |
+| 6 | `msx-v1` | [MSX](https://lospec.com/palette-list/msx) | 15 | 4 |
+| 7 | `c64-v1` | [Commodore 64](https://lospec.com/palette-list/commodore64) | 16 | 4 |
+| 8 | `pico-8-v1` | [PICO-8](https://lospec.com/palette-list/pico-8) | 16 | 4 |
+| 9 | `sweetie-16-v1` | [Sweetie 16 (GrafxKid)](https://lospec.com/palette-list/sweetie-16) | 16 | 4 |
+| 10 | `endesga-32-v1` | [ENDESGA 32](https://lospec.com/palette-list/endesga-32) | 32 | 5 |
+| 11 | `aap-64-v1` | [AAP-64 (Adigun A. Polack)](https://lospec.com/palette-list/aap-64) | 64 | 6 |
+
+The complete data lives in [registry.py](../src/pixelarter/palette/registry.py).
+CMake generates the native tables from that module. Use `pixelarter palettes
+--colors` to inspect the exact slot order offline. Adding an entry requires
+a new codec build for Windows readers of that code.
+
+`import-png -p ID` and `ingest-png --builtin-palette ID` require matching
+visible RGB values. The default is an embedded palette. `restore --palette ID`
+projects the prediction onto the chosen palette. With transparency these
+operations use the highest unused slot and fail if all slots are visible.
+Use an embedded palette when a separate transparent slot is needed.
+
+## Legacy JSON v1
+
+The UTF-8 document carries `format: "pixelart"`, `version: 1`,
+`encoding: "rows"`, logical `width` and `height`, and a list of rows of
+integer indices. `palette_mode: "builtin"` selects a string `palette_id`.
+`palette_mode: "embedded"` carries a `palette` array of `#RRGGBB` strings.
+`transparent_index` defaults to null and `metadata` to an empty object.
+Legacy drawings have an implied display size of 2 px. The original
+[builtin](../examples/small_builtin.pixelart) and
+[embedded](../examples/small_embedded.pixelart) examples are retained.
+Their binary counterparts are generated by `scripts/generate_examples.py`.

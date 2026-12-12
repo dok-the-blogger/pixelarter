@@ -67,7 +67,10 @@ HRESULT read_image(IStream* stream, pixelart::Image* image) try {
             std::string_view prefix(block.data(), count);
             if (prefix.substr(0, 3) == "\xef\xbb\xbf") prefix.remove_prefix(3);
             const auto start = prefix.find_first_not_of(" \t\r\n");
-            if (start != prefix.npos && prefix[start] != '{') return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
+            if (start != prefix.npos && prefix[start] != '{' &&
+                prefix.substr(0, pixelart::magic.size()) != pixelart::magic.substr(0, prefix.size())) {
+                return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
+            }
         }
         bytes.append(block.data(), count);
         if (!count || hr == S_FALSE) break;
@@ -107,8 +110,8 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetSize(UINT* width, UINT* height) override {
         if (!width || !height) return E_POINTER;
-        *width = image_.width;
-        *height = image_.height;
+        *width = image_.width * image_.scale();
+        *height = image_.height * image_.scale();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetPixelFormat(WICPixelFormatGUID* format) override {
@@ -125,7 +128,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE CopyPixels(const WICRect* rect, UINT stride, UINT size, BYTE* buffer) override {
         if (!buffer) return E_POINTER;
-        const int width = static_cast<int>(image_.width), height = static_cast<int>(image_.height);
+        const int width = int(image_.width * image_.scale()), height = int(image_.height * image_.scale());
         const WICRect area = rect ? *rect : WICRect{0, 0, width, height};
         if (area.X < 0 || area.Y < 0 || area.Width <= 0 || area.Height <= 0 ||
             area.X > width - area.Width || area.Y > height - area.Height) return E_INVALIDARG;
@@ -135,8 +138,7 @@ public:
             return WINCODEC_ERR_INSUFFICIENTBUFFER;
         }
         for (int y = 0; y < area.Height; ++y) {
-            const auto offset = std::size_t(area.Y + y) * image_.width + area.X;
-            std::memcpy(buffer + std::size_t(y) * stride, image_.pixels.data() + offset, row_bytes);
+            image_.copy_row(area.X, area.Y + y, area.Width, buffer + std::size_t(y) * stride);
         }
         return S_OK;
     }
@@ -152,7 +154,7 @@ public:
             return std::max(1u, static_cast<UINT>(std::uint64_t(n) * extent / longest));
         };
         const UINT w = scaled(image_.width), h = scaled(image_.height);
-        if (w == image_.width && h == image_.height) return QueryInterface(IID_PPV_ARGS(result));
+        if (w == image_.width * image_.scale() && h == image_.height * image_.scale()) return QueryInterface(IID_PPV_ARGS(result));
         ComPtr<IWICImagingFactory> factory;
         HRESULT hr = imaging_factory(&factory);
         if (FAILED(hr)) return hr;

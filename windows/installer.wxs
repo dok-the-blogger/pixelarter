@@ -5,7 +5,7 @@
   <?define ThumbnailInterface = "{E357FCCD-A995-4576-B01F-234630154E96}" ?>
   <?define WicThumbnailProvider = "{C7657C4A-9F68-40FA-A4DF-96BC08EB3551}" ?>
   <Product Id="*" Name="Pixelarter Windows Imaging Codec (x64)" Language="1033"
-           Version="0.1.1" Manufacturer="Pixelarter" UpgradeCode="{17D1282F-5343-4A66-85CD-71736260DA8B}">
+           Version="0.2.0" Manufacturer="Pixelarter" UpgradeCode="{17D1282F-5343-4A66-85CD-71736260DA8B}">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"/>
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer Pixelarter codec is installed."/>
     <MediaTemplate EmbedCab="yes"/>
@@ -25,15 +25,16 @@
           <Component Id="Codec" Guid="{3159F9B4-0125-49C8-9B8D-8B1005F3A5ED}" Win64="yes">
             <File Id="DecoderFile" Source="$(var.Stage)\PixelArtCodec.dll" KeyPath="yes"/>
             <File Id="ProjectLicense" Source="$(var.Stage)\pixelarter-LICENSE.txt"/>
+            <File Id="ZlibLicense" Source="$(var.Stage)\zlib-LICENSE.txt"/>
             <File Id="ParserLicense" Source="$(var.Stage)\yyjson-LICENSE.txt"/>
             <RegistryKey Root="HKLM" Key="Software\Classes\CLSID\$(var.Decoder)">
-              <RegistryValue Type="string" Value="Pixel Art v1 decoder"/>
-              <RegistryValue Name="FriendlyName" Type="string" Value="Pixel Art v1 decoder"/>
+              <RegistryValue Type="string" Value="Pixel Art v1/v2 decoder"/>
+              <RegistryValue Name="FriendlyName" Type="string" Value="Pixel Art v1/v2 decoder"/>
               <RegistryValue Name="Author" Type="string" Value="Pixelarter"/>
               <RegistryValue Name="Vendor" Type="string" Value="{9ED1FD63-DAD1-4230-97F8-4A71BC5F2812}"/>
               <RegistryValue Name="ContainerFormat" Type="string" Value="{EBC71424-2CA8-4B9F-8B45-B6D191873337}"/>
-              <RegistryValue Name="Version" Type="string" Value="0.1.0.0"/>
-              <RegistryValue Name="SpecVersion" Type="string" Value="1.0.0.0"/>
+              <RegistryValue Name="Version" Type="string" Value="0.2.0.0"/>
+              <RegistryValue Name="SpecVersion" Type="string" Value="2.0.0.0"/>
               <RegistryValue Name="MimeTypes" Type="string" Value="image/x-pixelart"/>
               <RegistryValue Name="FileExtensions" Type="string" Value=".pixelart"/>
               <RegistryValue Name="SupportLossless" Type="integer" Value="1"/>
@@ -44,7 +45,7 @@
               </RegistryKey>
               <RegistryKey Key="Formats\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}" ForceCreateOnInstall="yes"/>
               <!-- JSON has no fixed magic. These are candidate prefixes only.
-                   Both QueryCapability and Initialize validate the complete v1 document. -->
+                   Both QueryCapability and Initialize validate the full file. Pattern 6 handles PXAR v2. -->
               <RegistryKey Key="Patterns\0">
                 <RegistryValue Name="Position" Type="integer" Value="0"/>
                 <RegistryValue Name="Length" Type="integer" Value="1"/>
@@ -81,10 +82,16 @@
                 <RegistryValue Name="Pattern" Type="binary" Value="EFBBBF"/>
                 <RegistryValue Name="Mask" Type="binary" Value="FFFFFF"/>
               </RegistryKey>
+              <RegistryKey Key="Patterns\6">
+                <RegistryValue Name="Position" Type="integer" Value="0"/>
+                <RegistryValue Name="Length" Type="integer" Value="4"/>
+                <RegistryValue Name="Pattern" Type="binary" Value="50584152"/>
+                <RegistryValue Name="Mask" Type="binary" Value="FFFFFFFF"/>
+              </RegistryKey>
             </RegistryKey>
             <RegistryKey Root="HKLM" Key="Software\Classes\CLSID\$(var.DecoderCategory)\Instance\$(var.Decoder)">
               <RegistryValue Name="CLSID" Type="string" Value="$(var.Decoder)"/>
-              <RegistryValue Name="FriendlyName" Type="string" Value="Pixel Art v1 decoder"/>
+              <RegistryValue Name="FriendlyName" Type="string" Value="Pixel Art v1/v2 decoder"/>
             </RegistryKey>
             <RegistryKey Root="HKLM" Key="Software\Classes\.pixelart">
               <RegistryValue Name="Content Type" Type="string" Value="image/x-pixelart"/>

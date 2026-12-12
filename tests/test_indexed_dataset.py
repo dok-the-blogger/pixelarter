@@ -213,9 +213,12 @@ def test_cache_detects_replaced_invalid_and_removed_files(tmp_path):
     data = dataset(tmp_path)
     assert not data[0]["palette"].any()
     stat = path.stat()
-    updated = path.read_bytes().replace(b"#000000", b"#ffffff")
+    work = load_pixelart(path)
+    work.palette = ["#ffffff"]
     replacement = tmp_path / "replacement"
-    replacement.write_bytes(updated)
+    save_pixelart(work, replacement)
+    updated = replacement.read_bytes()
+    assert len(updated) == stat.st_size
     os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     replacement.replace(path)
     assert data[0]["palette"].eq(1).all()

@@ -8,9 +8,9 @@ import numpy as np
 from PIL import Image
 
 from pixelarter.formats.pixelart import save_pixelart
-from pixelarter.formats.png import hex_to_rgb, rgb_to_hex
+from pixelarter.formats.png import hex_to_rgb, rgb_to_hex, unused_slot
 from pixelarter.inference.grid import DEFAULT_CELL_METHOD, sample_grid
-from pixelarter.models.pixelart import PixelArtImage
+from pixelarter.models.pixelart import DEFAULT_PIXEL_SIZE, PixelArtImage
 from pixelarter.palette.projection import nearest_indices
 from pixelarter.palette.registry import get_builtin_palette
 
@@ -53,6 +53,8 @@ def restore_image(
     cell_size: int = 1,
     cell_method: str = DEFAULT_CELL_METHOD,
     colors: int = DEFAULT_COLORS,
+    palette_id: str | None = None,
+    pixel_size: int = DEFAULT_PIXEL_SIZE,
 ) -> PixelArtImage:
     """Sample the grid, restore its RGB with the supplied model, then index its colors."""
     if type(colors) is not int or not 1 <= colors <= 256:
@@ -61,14 +63,17 @@ def restore_image(
     rgba = np.asarray(means)
     visible = rgba[:, :, 3] > 0
     indices = np.zeros(visible.shape, dtype=np.uint8)
-    palette = []
+    palette = get_builtin_palette(palette_id) if palette_id is not None else []
     transparent_index = None
     if visible.any():
         limit = colors - int(not visible.all())
         if not limit:
             raise ValueError("Visible and transparent cells need at least two palette entries.")
-        rgb_palette = _source_palette(image, rgba[visible, :3], limit)
-        palette = [rgb_to_hex(*color) for color in rgb_palette]
+        if palette_id is not None:
+            rgb_palette = np.asarray([hex_to_rgb(c) for c in palette], dtype=np.uint8)
+        else:
+            rgb_palette = _source_palette(image, rgba[visible, :3], limit)
+            palette = [rgb_to_hex(*color) for color in rgb_palette]
         prediction = predict(sampled.convert("RGB"))
         if prediction.mode != "RGB" or prediction.size != sampled.size:
             raise ValueError("Expected an RGB model output on the chosen logical grid.")
@@ -77,18 +82,25 @@ def restore_image(
         for region, slots in nearest_indices(pixels, rgb_palette):
             flat[region] = slots
     if not visible.all():
-        transparent_index = len(palette)
-        palette.append("#000000")
+        if palette_id is not None:
+            transparent_index = unused_slot(len(palette), set(indices[visible].tolist()))
+        else:
+            transparent_index = len(palette)
+            palette.append("#000000")
         indices[~visible] = transparent_index
     return PixelArtImage(
-        width=sampled.width, height=sampled.height, palette_mode="embedded", palette_id=None,
-        palette=palette, indices=indices, transparent_index=transparent_index,
+        width=sampled.width, height=sampled.height, pixel_size=pixel_size,
+        palette_mode="builtin" if palette_id is not None else "embedded", palette_id=palette_id,
+        palette=None if palette_id is not None else palette,
+        indices=indices, transparent_index=transparent_index,
         metadata={"cell_size": cell_size, "cell_method": cell_method},
     )
 
 
-def save_restoration(art: PixelArtImage, output: Path) -> None:
-    """Publish both supported formats from the same index buffer and embedded palette."""
+def save_restoration(
+    art: PixelArtImage, output: Path, *, compression: str = "auto", png_scale: int = 1
+) -> None:
+    """Publish both supported formats from the same index buffer and palette."""
     suffix = output.suffix.lower()
     if suffix not in {".pixelart", ".png"}:
         raise ValueError("Choose an output ending in .png or .pixelart.")
@@ -96,7 +108,7 @@ def save_restoration(art: PixelArtImage, output: Path) -> None:
         temporary = Path(stream.name)
     try:
         if suffix == ".pixelart":
-            save_pixelart(art, str(temporary))
+            save_pixelart(art, temporary, compression=compression)
         else:
             colors = get_builtin_palette(art.palette_id) if art.palette_mode == "builtin" else art.palette
             if len(colors) > 256 or art.indices.min() < 0 or art.indices.max() >= len(colors):
@@ -106,6 +118,8 @@ def save_restoration(art: PixelArtImage, output: Path) -> None:
             image.putpalette([c for color in colors for c in hex_to_rgb(color)])
             if art.transparent_index is not None:
                 image.info["transparency"] = art.transparent_index
+            if art.display_scale(png_scale) > 1:
+                image = image.resize((art.width * png_scale, art.height * png_scale), Image.Resampling.NEAREST)
             image.save(temporary, format="PNG")
         temporary.replace(output)
     finally:

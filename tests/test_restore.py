@@ -50,7 +50,7 @@ def test_alpha_coverage_excludes_hidden_rgb_and_uses_real_edge_cells(method):
     expected = np.zeros((2, 3, 4), dtype=np.uint8)
     expected[0, 0] = (240, 4, 2, 255)
     expected[1, 2] = (5, 8, 120, 255)
-    np.testing.assert_array_equal(render_preview(art), expected)
+    np.testing.assert_array_equal(render_preview(art, scale=1), expected)
 
 
 def test_transparent_canvas_and_native_grid():
@@ -58,7 +58,7 @@ def test_transparent_canvas_and_native_grid():
     art = restore_image(transparent, lambda _: pytest.fail("no visible cells"), colors=1)
     assert art.transparent_index == 0
     assert art.indices.shape == (3, 2)
-    assert not np.asarray(render_preview(art)).any()
+    assert not np.asarray(render_preview(art, scale=1)).any()
     with pytest.raises(ValueError, match="positive integer"):
         sample_grid(transparent, 0)
     with pytest.raises(ValueError, match="Unknown cell method"):
@@ -115,7 +115,7 @@ def test_cli_default_and_override_with_real_checkpoint(tmp_path, monkeypatch):
     run(native, "--cell-method", "medoid")
     explicit = load_pixelart(str(native))
     assert explicit.metadata["cell_method"] == "medoid"
-    np.testing.assert_array_equal(render_preview(explicit), default)
+    np.testing.assert_array_equal(render_preview(explicit, scale=1), default)
     save_restoration(explicit, output)
     with Image.open(output) as reencoded:
         np.testing.assert_array_equal(reencoded.convert("RGBA"), default)

@@ -89,7 +89,7 @@ def test_serialize_deserialize_embedded(tmp_path):
 
     loaded = load_pixelart(str(filepath))
     assert loaded.palette_mode == "embedded"
-    assert loaded.palette == palette
+    assert loaded.palette == [color.lower() for color in palette]  # v2 stores RGB bytes
     assert np.array_equal(loaded.indices, indices)
 
 def test_png_roundtrip(tmp_path):

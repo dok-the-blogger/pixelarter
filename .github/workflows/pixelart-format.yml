@@ -1,0 +1,44 @@
+name: Pixelart format
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/pixelart-format.yml'
+      - 'src/pixelarter/formats/**'
+      - 'src/pixelarter/models/pixelart.py'
+      - 'src/pixelarter/palette/registry.py'
+      - 'src/pixelarter/view/**'
+      - 'src/pixelarter/inference/restoration.py'
+      - 'src/pixelarter/cli.py'
+      - 'examples/*.pixelart'
+      - 'tests/test_pixelart*.py'
+      - 'windows/codec/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-and-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU runtime and test dependencies
+        run: |
+          python -m pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e '.[dev]'
+      - name: Run Python regressions including mixed datasets and DataLoader workers
+        run: python -m pytest -q
+      - name: Cross-check the native decoder
+        run: |
+          cmake -S windows -B build/codec -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/codec --parallel
+          ctest --test-dir build/codec --output-on-failure

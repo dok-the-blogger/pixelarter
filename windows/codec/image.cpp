@@ -3,6 +3,7 @@
 #include <yyjson.h>
 
 #include <charconv>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <utility>
@@ -15,7 +16,7 @@ bool read_palette(yyjson_val* root, std::vector<std::uint32_t>& colors) {
     if (yyjson_equals_str(mode, "builtin")) {
         auto* id = yyjson_obj_get(root, "palette_id");
         return yyjson_is_str(id) &&
-               load_builtin({yyjson_get_str(id), yyjson_get_len(id)}, colors);
+               load_builtin({yyjson_get_str(id), yyjson_get_len(id)}, 0, colors);
     }
     if (!yyjson_equals_str(mode, "embedded")) return false;
     auto* list = yyjson_obj_get(root, "palette");
@@ -37,8 +38,18 @@ bool read_palette(yyjson_val* root, std::vector<std::uint32_t>& colors) {
 
 } // namespace
 
+void Image::copy_row(std::uint32_t x, std::uint32_t y, std::uint32_t n, unsigned char* out) const {
+    const auto factor = scale();
+    const auto* row = pixels.data() + std::size_t(y / factor) * width;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        std::memcpy(out + 4 * i, row + (x + i) / factor, 4);
+    }
+}
+
 Result decode(std::string_view bytes, Image* destination) try {
     if (bytes.empty() || bytes.size() > max_file_bytes) return Result::unknown_format;
+    if (bytes.substr(0, magic.size()) == magic) return decode_v2(bytes, destination);
+    if (bytes.size() > 16 * 1024 * 1024) return Result::unknown_format;
     if (bytes.substr(0, 3) == "\xef\xbb\xbf") bytes.remove_prefix(3);
     yyjson_read_err error{};
     // Without YYJSON_READ_INSITU yyjson copies the input before parsing.
@@ -76,7 +87,7 @@ Result decode(std::string_view bytes, Image* destination) try {
         colors[static_cast<std::size_t>(yyjson_get_uint(transparent))] = 0;
     }
 
-    Image image{static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), {}};
+    Image image{static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 2, {}};
     if (destination) image.pixels.reserve(static_cast<std::size_t>(w * h));
     std::size_t y, count;
     yyjson_val* row;

@@ -1,81 +1,61 @@
+"""Read legacy JSON and binary files. All normal saves write PXAR v2."""
+
 import json
+from pathlib import Path
 
 import numpy as np
 
-from pixelarter.models.pixelart import PixelArtImage
+from pixelarter.formats import binary
+from pixelarter.models.pixelart import DEFAULT_PIXEL_SIZE, PixelArtImage
 
 
-def save_pixelart(image: PixelArtImage, filepath: str) -> None:
-    """
-    Serialize a PixelArtImage to a .pixelart JSON file.
-    """
-    data = {
-        "format": "pixelart",
-        "version": 1,
-        "width": image.width,
-        "height": image.height,
-        "palette_mode": image.palette_mode,
-        "transparent_index": image.transparent_index,
-        "encoding": "rows",
-        "rows": image.indices.tolist(),
-        "metadata": image.metadata,
+def save_pixelart(image: PixelArtImage, filepath: str | Path, *, compression: str = "auto") -> None:
+    data = binary.encode(image, compression)
+    Path(filepath).write_bytes(data)
+
+
+def _load_v1(data: bytes) -> PixelArtImage:
+    obj = json.loads(data.decode("utf-8-sig"))
+    if not isinstance(obj, dict) or obj.get("format") != "pixelart":
+        raise ValueError("Not a .pixelart file")
+    if obj.get("version") != 1 or obj.get("encoding") != "rows":
+        raise ValueError("Expected .pixelart v1 rows")
+    try:
+        rows = np.asarray(obj["rows"])
+        if rows.dtype.kind not in "iu" or (
+            rows.size and (rows.min() < 0 or rows.max() > np.iinfo(np.int32).max)
+        ):
+            raise ValueError("Invalid v1 index type or range")
+        return PixelArtImage(
+            obj["width"],
+            obj["height"],
+            obj["palette_mode"],
+            obj.get("palette_id"),
+            obj.get("palette"),
+            obj.get("transparent_index"),
+            rows.astype(np.int32),
+            obj.get("metadata", {}),
+            DEFAULT_PIXEL_SIZE,
+        )
+    except KeyError as exc:
+        raise ValueError(f"Missing v1 field: {exc}") from exc
+
+
+def read_pixelart(filepath: str | Path) -> tuple[PixelArtImage, dict]:
+    """Return storage information separately from the artwork and its metadata."""
+    with Path(filepath).open("rb") as stream:
+        prefix = stream.read(len(binary.MAGIC))
+        if prefix != binary.MAGIC:
+            return _load_v1(prefix + stream.read()), {"version": 1, "encoding": "rows"}
+        data = prefix + stream.read(binary.MAX_FILE + 1 - len(prefix))
+    image = binary.decode(data)
+    return image, {
+        "version": 2,
+        "encoding": "tiles8" if data[6] else "rows",
+        "compression": "zlib" if data[5] else "none",
+        "bits": data[7],
     }
 
-    if image.palette_mode == "builtin":
-        data["palette_id"] = image.palette_id
-    elif image.palette_mode == "embedded":
-        data["palette"] = image.palette
 
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-
-
-def load_pixelart(filepath: str) -> PixelArtImage:
-    """
-    Deserialize a .pixelart JSON file into a PixelArtImage.
-    """
-    with open(filepath, encoding="utf-8") as f:
-        try:
-            data = json.load(f)
-        except json.JSONDecodeError as e:
-            raise ValueError(f"Failed to parse .pixelart file as JSON: {e}")
-
-    # Validate basic format metadata
-    if data.get("format") != "pixelart":
-        raise ValueError(f"Invalid format identifier: '{data.get('format')}'. Expected 'pixelart'.")
-    if data.get("version") != 1:
-        raise ValueError(f"Unsupported format version: {data.get('version')}. Expected 1.")
-    if data.get("encoding") != "rows":
-        raise ValueError(f"Unsupported encoding: '{data.get('encoding')}'. Expected 'rows'.")
-
-    # Extract required fields with basic validation
-    try:
-        width = int(data["width"])
-        height = int(data["height"])
-        palette_mode = data["palette_mode"]
-        rows = data["rows"]
-    except KeyError as e:
-        raise ValueError(f"Missing required field in .pixelart file: {e}")
-
-    # Process optional fields
-    transparent_index = data.get("transparent_index")
-    metadata = data.get("metadata", {})
-    palette_id = data.get("palette_id")
-    palette = data.get("palette")
-
-    # Convert rows back to numpy array
-    try:
-        indices = np.array(rows, dtype=np.int32)
-    except Exception as e:
-        raise ValueError(f"Failed to parse 'rows' into numpy array: {e}")
-
-    return PixelArtImage(
-        width=width,
-        height=height,
-        palette_mode=palette_mode,
-        palette_id=palette_id,
-        palette=palette,
-        transparent_index=transparent_index,
-        indices=indices,
-        metadata=metadata
-    )
+def load_pixelart(filepath: str | Path) -> PixelArtImage:
+    return read_pixelart(filepath)[0]

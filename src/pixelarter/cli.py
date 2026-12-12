@@ -5,23 +5,48 @@ from pathlib import Path
 
 from pixelarter.data.corpus import DEFAULT_DHASH_THRESHOLD, merge_corpora
 from pixelarter.data.grid_audit import audit_corpus_paths
-from pixelarter.formats.pixelart import load_pixelart, save_pixelart
+from pixelarter.formats.pixelart import load_pixelart, read_pixelart, save_pixelart
 from pixelarter.formats.png import export_to_png, import_from_png
 from pixelarter.inference.grid import CELL_METHODS, DEFAULT_CELL_METHOD
 from pixelarter.inference.restoration import DEFAULT_COLORS, restore_image, save_restoration
 from pixelarter.ingest.pipeline import inspect_image, load_image_rgba, process_ingest
 from pixelarter.lab.cli import register_lab_subcommands
+from pixelarter.models.pixelart import DEFAULT_PIXEL_SIZE, validate_pixel_size
+from pixelarter.palette.registry import PALETTES, builtin_palette
 from pixelarter.view.render import get_sidecar_path, render_preview
+
+
+def cmd_palettes(args):
+    for p in PALETTES:
+        print(f"{p.code:>3}  {p.key:<18} {len(p.colors):>2}  {p.name}")
+        if args.colors:
+            print("     " + " ".join(p.colors))
+
+
+def cmd_convert(args):
+    try:
+        if args.input.resolve() == args.output.resolve() or (
+            args.output.exists() and args.input.samefile(args.output)
+        ):
+            raise ValueError("Choose a separate output to preserve the original")
+        image = load_pixelart(args.input)
+        if args.pixel_size is not None:
+            image.pixel_size = args.pixel_size
+        save_pixelart(image, args.output, compression=args.compression)
+        print(f"Saved v2 to {args.output} ({image.pixel_size} px per cell)")
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Conversion failed: {exc}")
 
 
 def cmd_import_png(args):
     print(f"Importing PNG: {args.input}")
     try:
         img = import_from_png(args.input, palette_id=args.palette)
-        save_pixelart(img, args.output)
+        img.pixel_size = args.pixel_size or DEFAULT_PIXEL_SIZE
+        save_pixelart(img, args.output, compression=args.compression)
         print(f"Successfully saved .pixelart to {args.output}")
         if args.write_preview:
-            preview_img = render_preview(img, scale=8)  # Default scale 8 for sidecars
+            preview_img = render_preview(img)
             sidecar_path = get_sidecar_path(args.output)
             preview_img.save(sidecar_path, format="PNG")
             print(f"Successfully saved sidecar preview to {sidecar_path}")
@@ -35,7 +60,7 @@ def cmd_export_png(args):
     try:
         img = load_pixelart(args.input)
         export_to_png(img, args.output, scale=args.scale)
-        print(f"Successfully exported PNG to {args.output} (scale x{args.scale})")
+        print(f"Successfully exported PNG to {args.output} (scale x{img.display_scale(args.scale)})")
     except Exception as e:
         print(f"Error during export: {e}", file=sys.stderr)
         sys.exit(1)
@@ -43,13 +68,16 @@ def cmd_export_png(args):
 
 def cmd_inspect(args):
     try:
-        img = load_pixelart(args.input)
+        img, storage = read_pixelart(args.input)
         print("--- PixelArtImage Inspector ---")
         print(f"File:         {args.input}")
         print(f"Dimensions:   {img.width} x {img.height}")
+        print(f"Pixel size:   {img.pixel_size} px")
+        print(f"Display:      {img.width * img.pixel_size} x {img.height * img.pixel_size}")
         print(f"Palette Mode: {img.palette_mode}")
         if img.palette_mode == "builtin":
-            print(f"Palette ID:   {img.palette_id}")
+            palette = builtin_palette(img.palette_id)
+            print(f"Palette ID:   {img.palette_id} ({palette.name}, #{palette.code})")
         elif img.palette_mode == "embedded":
             print(f"Palette Size: {len(img.palette) if img.palette else 0} colors")
 
@@ -58,9 +86,11 @@ def cmd_inspect(args):
         else:
             print("Transparency: none")
 
-        # Standard encoding info for v1-alpha
-        print("Version:      1")
-        print("Encoding:     rows")
+        print(f"Version:      {storage['version']}")
+        print(f"Encoding:     {storage['encoding']}")
+        if storage["version"] == 2:
+            print(f"Index width:  {storage['bits']} bits")
+            print(f"Compression:  {storage['compression']}")
 
         if img.metadata:
             print(f"Metadata:     {img.metadata}")
@@ -195,14 +225,15 @@ def cmd_ingest_png(args):
             print(f"Ingest rejected. Verdict: {res.verdict.value}", file=sys.stderr)
             sys.exit(1)
 
-        save_pixelart(pixelart, args.output)
+        pixelart.pixel_size = args.pixel_size or DEFAULT_PIXEL_SIZE
+        save_pixelart(pixelart, args.output, compression=args.compression)
         print(f"Successfully ingested and saved .pixelart to {args.output}")
         print(f"Verdict: {res.verdict.value}")
         if res.applied_normalizations:
             print(f"Applied normalizations: {', '.join(res.applied_normalizations)}")
 
         if args.write_preview and pixelart is not None:
-            preview_img = render_preview(pixelart, scale=8)  # Default scale 8 for sidecars
+            preview_img = render_preview(pixelart)
             sidecar_path = get_sidecar_path(args.output)
             preview_img.save(sidecar_path, format="PNG")
             print(f"Successfully saved sidecar preview to {sidecar_path}")
@@ -240,7 +271,7 @@ def cmd_preview(args):
             bg_color=args.bg_color,
         )
         preview_img.save(args.output, format="PNG")
-        print(f"Successfully exported preview PNG to {args.output} (scale x{args.scale})")
+        print(f"Successfully exported preview PNG to {args.output} (scale x{img.display_scale(args.scale)})")
     except Exception as e:
         print(f"Error generating preview: {e}", file=sys.stderr)
         sys.exit(1)
@@ -286,10 +317,11 @@ def cmd_restore(args):
         with Image.open(args.input) as image:
             art = restore_image(
                 ImageOps.exif_transpose(image), predict, cell_size=args.cell_size,
-                cell_method=args.cell_method, colors=args.colors,
+                cell_method=args.cell_method, colors=args.colors, palette_id=args.palette,
+                pixel_size=args.pixel_size or DEFAULT_PIXEL_SIZE,
             )
         art.metadata["checkpoint_sha256"] = model_info["checkpoint_sha256"]
-        save_restoration(art, args.output)
+        save_restoration(art, args.output, compression=args.compression, png_scale=args.pixel_size or 1)
         print(f"Saved {art.width}x{art.height} ({args.cell_method}) to {args.output}")
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         sys.exit(f"Restoration failed: {error}")
@@ -387,9 +419,37 @@ def cmd_corpus_audit(args):
         sys.exit(1)
 
 
+def _pixel_size(value: str) -> int:
+    try:
+        return validate_pixel_size(int(value))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _add_save_options(parser):
+    parser.add_argument(
+        "--pixel-size", type=_pixel_size,
+        help="Artist's display pixel size in px (2..65535, default 2 for new .pixelart files)",
+    )
+    parser.add_argument(
+        "--compression", choices=("auto", "none", "zlib"), default="auto",
+        help="v2 index compression (auto saves the smallest lossless representation)",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="pixelarter CLI tool")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    palettes = subparsers.add_parser("palettes", help="List builtin palette codes, IDs and sizes")
+    palettes.add_argument("--colors", action="store_true", help="Print RGB values in index order")
+    palettes.set_defaults(func=cmd_palettes)
+
+    convert = subparsers.add_parser("convert", help="Convert v1 or v2 to a separate v2 file")
+    convert.add_argument("input", type=Path)
+    convert.add_argument("-o", "--output", type=Path, required=True)
+    _add_save_options(convert)
+    convert.set_defaults(func=cmd_convert)
 
     restore = subparsers.add_parser("restore", help="Restore near-pixel-art to an indexed PNG or .pixelart")
     restore.add_argument("input", type=Path, help="Source raster, e.g. PNG or JPEG")
@@ -400,7 +460,11 @@ def main():
     restore.add_argument("--cell-size", type=int, default=1, help="Source pixels per logical cell side (default: 1)")
     restore.add_argument("--cell-method", choices=CELL_METHODS, default=DEFAULT_CELL_METHOD,
                          help="How to sample each input cell (default: %(default)s)")
-    restore.add_argument("--colors", type=int, default=DEFAULT_COLORS, help="Maximum palette size (default: %(default)s)")
+    palette_options = restore.add_mutually_exclusive_group()
+    palette_options.add_argument("-p", "--palette", choices=[p.key for p in PALETTES],
+                                 help="Project the prediction onto this builtin palette")
+    palette_options.add_argument("--colors", type=int, default=DEFAULT_COLORS, help="Maximum palette size (default: %(default)s)")
+    _add_save_options(restore)
     restore.set_defaults(func=cmd_restore)
 
     # import-png command
@@ -417,6 +481,7 @@ def main():
         action="store_true",
         help="Automatically generate a sidecar preview PNG",
     )
+    _add_save_options(parser_import)
     parser_import.set_defaults(func=cmd_import_png)
 
     # export-png command
@@ -426,9 +491,7 @@ def main():
     parser_export.add_argument(
         "-s",
         "--scale",
-        type=int,
-        default=1,
-        help="Integer scale factor for the output PNG (default 1)",
+        type=int, help="Absolute integer pixel size (default: file setting, 1 for native grid)",
     )
     parser_export.set_defaults(func=cmd_export_png)
 
@@ -542,13 +605,14 @@ def main():
         action="store_true",
         help="Automatically generate a sidecar preview PNG",
     )
+    _add_save_options(parser_ingest_png)
     parser_ingest_png.set_defaults(func=cmd_ingest_png)
 
     # view command
     parser_view = subparsers.add_parser("view", help="View a .pixelart file")
     parser_view.add_argument("input", help="The .pixelart file to view")
     parser_view.add_argument(
-        "-s", "--scale", type=int, default=8, help="Integer scale factor for viewing (default 8)"
+        "-s", "--scale", type=int, help="Absolute integer pixel size (default: file setting, 1 for native grid)"
     )
     parser_view.add_argument("--grid", action="store_true", help="Show grid overlay")
     parser_view.add_argument(
@@ -567,7 +631,7 @@ def main():
     parser_preview.add_argument("input", help="Input .pixelart file")
     parser_preview.add_argument("-o", "--output", required=True, help="Output PNG file")
     parser_preview.add_argument(
-        "-s", "--scale", type=int, default=1, help="Integer scale factor for the output PNG (default 1)"
+        "-s", "--scale", type=int, help="Absolute integer pixel size (default: file setting, 1 for native grid)"
     )
     parser_preview.add_argument("--grid", action="store_true", help="Show grid overlay")
     parser_preview.add_argument(
@@ -589,9 +653,7 @@ def main():
     parser_preview_sidecar.add_argument(
         "-s",
         "--scale",
-        type=int,
-        default=8,
-        help="Integer scale factor for the sidecar PNG (default 8)",
+        type=int, help="Absolute integer pixel size (default: file setting, 1 for native grid)",
     )
     parser_preview_sidecar.add_argument("--grid", action="store_true", help="Show grid overlay")
     parser_preview_sidecar.add_argument(
