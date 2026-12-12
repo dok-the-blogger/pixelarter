@@ -1,4 +1,4 @@
-"""Compact Paired benchmark suite loader/manifest for Pixelarter Lab (calib43 / calib45)."""
+"""Compact Paired benchmark suite loader/manifest for Pixelarter Lab (calib43 / calib45 / calib_art)."""
 
 from __future__ import annotations
 
@@ -6,17 +6,20 @@ import hashlib
 import io
 import json
 import zipfile
+from collections.abc import Sequence
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from pixelarter.calib43.evaluator import select_works as select_calib43_works
 from pixelarter.calib45.evaluator import CASES as CALIB_CASES
 from pixelarter.calib45.evaluator import load_works as load_calib45_works
+from pixelarter.formats.pixelart import load_pixelart
 from pixelarter.lab.registry import atomic_write_json, sha256_file
+from pixelarter.palette.registry import builtin_palette
 
 PAIRED_SUITE_SCHEMA_VERSION = 1
 
@@ -46,6 +49,108 @@ DEFAULT_COMPACT_CASES: tuple[str, ...] = (
 )
 
 
+def _jpeg_roundtrip(img: Image.Image, quality: int, subsampling: int) -> Image.Image:
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, subsampling=subsampling)
+    buf.seek(0)
+    with Image.open(buf) as decoded:
+        return decoded.convert("RGB")
+
+
+def _synthesize_paired_case(rgb_img: Image.Image, case: str) -> np.ndarray:
+    w, h = rgb_img.size
+    if case == "clean":
+        out = rgb_img
+    elif case == "x":
+        out = rgb_img.resize((max(1, w // 2), h), resample=Image.Resampling.BILINEAR).resize(
+            (w, h), resample=Image.Resampling.BILINEAR
+        )
+    elif case == "y":
+        out = rgb_img.resize((w, max(1, h // 2)), resample=Image.Resampling.BILINEAR).resize(
+            (w, h), resample=Image.Resampling.BILINEAR
+        )
+    elif case == "xy":
+        out = rgb_img.resize(
+            (max(1, w // 2), max(1, h // 2)), resample=Image.Resampling.BILINEAR
+        ).resize((w, h), resample=Image.Resampling.BILINEAR)
+    elif case == "jpeg70_420":
+        out = _jpeg_roundtrip(rgb_img, quality=70, subsampling=2)
+    elif case == "jpeg80_444":
+        out = _jpeg_roundtrip(rgb_img, quality=80, subsampling=0)
+    elif case == "blur05":
+        out = rgb_img.filter(ImageFilter.GaussianBlur(radius=0.5))
+    elif case == "blur08":
+        out = rgb_img.filter(ImageFilter.GaussianBlur(radius=0.8))
+    elif case == "blur05_jpeg70_420":
+        out = _jpeg_roundtrip(
+            rgb_img.filter(ImageFilter.GaussianBlur(radius=0.5)), quality=70, subsampling=2
+        )
+    else:
+        raise ValueError(f"Unknown paired benchmark case: {case!r}")
+    return np.ascontiguousarray(np.array(out.convert("RGB"), dtype=np.uint8))
+
+
+def load_pixelart_dir_works(
+    works_dir: Path,
+    cases: Sequence[str] = DEFAULT_COMPACT_CASES,
+) -> tuple[list[Any], str]:
+    """Load local `.pixelart` works from a directory and synthesize paired degradation cases."""
+    works_dir = Path(works_dir)
+    if not works_dir.is_dir():
+        raise FileNotFoundError(f"Paired works directory not found: {works_dir}")
+    pixelart_files = sorted(works_dir.glob("*.pixelart"))
+    if not pixelart_files:
+        raise ValueError(f"Paired works directory contains no .pixelart files: {works_dir}")
+
+    hasher = hashlib.sha256()
+    hasher.update(f"cases={','.join(cases)}\n".encode("utf-8"))
+    works: list[Any] = []
+    for path in pixelart_files:
+        hasher.update(f"{path.name}:{sha256_file(path)}\n".encode("utf-8"))
+        work_id = path.stem
+        family = work_id.split("_", 1)[0]
+        px = load_pixelart(path)
+        colors = (
+            builtin_palette(px.palette_id).colors
+            if px.palette_mode == "builtin"
+            else list(px.palette or ())
+        )
+        rgb_lut = np.array(
+            [list(bytes.fromhex(c.lstrip("#"))) for c in colors], dtype=np.uint8
+        )
+        rgba = np.zeros((px.height, px.width, 4), dtype=np.uint8)
+        rgba[:, :, :3] = rgb_lut[px.indices]
+        rgba[:, :, 3] = 255
+        if px.transparent_index is not None:
+            mask = px.indices == px.transparent_index
+            rgba[mask, :3] = 0
+            rgba[mask, 3] = 0
+
+        visible = rgba[:, :, 3] != 0
+        opaque_palette: list[list[int]] = []
+        seen: set[str] = set()
+        for idx, col in enumerate(colors):
+            if px.transparent_index is not None and idx == px.transparent_index:
+                continue
+            hex6 = col.lstrip("#").lower()
+            if hex6 not in seen:
+                seen.add(hex6)
+                opaque_palette.append(list(bytes.fromhex(hex6)))
+
+        rgb_img = Image.fromarray(rgba[:, :, :3], mode="RGB")
+        inputs = {case: _synthesize_paired_case(rgb_img, case) for case in cases}
+        palette = np.array(opaque_palette, dtype=np.int32)
+        info = {
+            "id": work_id,
+            "title": work_id,
+            "artist": family,
+            "width": px.width,
+            "height": px.height,
+            "visible": int(visible.sum()),
+        }
+        works.append((info, rgba, visible, palette, inputs))
+
+    return works, hasher.hexdigest()
 
 
 def _archive_image(archive: zipfile.ZipFile, name: str, mode: str, expected_sha: str) -> np.ndarray:
@@ -187,24 +292,34 @@ def load_paired_suite(suite_path: Path) -> tuple[str, str, list[dict[str, Any]]]
     if benchmark not in ("calib43", "calib45", "calib_art"):
         raise ValueError(f"Unsupported paired benchmark: {benchmark!r}")
 
-    archive_path, actual_archive_sha = _resolve_verified_archive(suite_path, spec)
-    if benchmark == "calib_art":
-        works = load_reference_archive_works(archive_path)
-    else:
-        works = load_calib45_works(archive_path)
-    if benchmark == "calib43":
-        calib43_manifest, benchmark_sha = _calib43_manifest_and_sha()
-        if actual_archive_sha != calib43_manifest["archive_sha256"]:
-            raise ValueError("Paired archive SHA-256 does not match frozen calib43 benchmark.json")
-        works = select_calib43_works(works, calib43_manifest)
-    else:
-        benchmark_sha = actual_archive_sha
-
-    works = _select_requested_works(works, spec.get("work_ids") or [], benchmark)
     requested_cases = spec.get("cases") or list(CALIB_CASES)
     invalid_cases = [c for c in requested_cases if c not in CALIB_CASES]
     if invalid_cases:
         raise ValueError(f"Unknown paired cases: {invalid_cases}")
+
+    raw_works_dir = spec.get("works_dir")
+    if raw_works_dir:
+        works_dir = Path(raw_works_dir)
+        if not works_dir.is_absolute():
+            works_dir = (suite_path.parent / works_dir).resolve()
+        works, benchmark_sha = load_pixelart_dir_works(works_dir, requested_cases)
+    else:
+        archive_path, actual_archive_sha = _resolve_verified_archive(suite_path, spec)
+        if benchmark == "calib_art":
+            works = load_reference_archive_works(archive_path)
+        else:
+            works = load_calib45_works(archive_path)
+        if benchmark == "calib43":
+            calib43_manifest, benchmark_sha = _calib43_manifest_and_sha()
+            if actual_archive_sha != calib43_manifest["archive_sha256"]:
+                raise ValueError(
+                    "Paired archive SHA-256 does not match frozen calib43 benchmark.json"
+                )
+            works = select_calib43_works(works, calib43_manifest)
+        else:
+            benchmark_sha = actual_archive_sha
+
+    works = _select_requested_works(works, spec.get("work_ids") or [], benchmark)
 
     paired_works: list[dict[str, Any]] = []
     for info, rgba, _visible, palette, inputs in works:
