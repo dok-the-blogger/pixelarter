@@ -236,11 +236,11 @@ class PolishedGatedCNN(nn.Module):
             s_tensor = s_tensor.reshape(-1, 1, 1, 1)
         return s_tensor.to(dtype=x.dtype), s_tensor.to(dtype=torch.float32)
 
-    def forward(
+    def forward_with_features(
         self,
         x: torch.Tensor,
         polish_strength: float | torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         s_feat, s_f32 = self._format_strength(x, polish_strength)
         zero_fast = isinstance(s_feat, float) and s_feat == 0.0
 
@@ -264,8 +264,16 @@ class PolishedGatedCNN(nn.Module):
                 out = x[:, : self.out_channels].float() + delta
             if not self.training:
                 out = out.clamp(0.0, 1.0)
-            return out
+            return out, features
         out = self.head(features)
         if not zero_fast:
             out = out + s_feat * self.polish_head(features)
+        return out, features
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        polish_strength: float | torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out, _ = self.forward_with_features(x, polish_strength=polish_strength)
         return out

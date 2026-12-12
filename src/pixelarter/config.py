@@ -52,6 +52,7 @@ class ModelConfig:
             "gated_residual_cnn",
             "polished_gated_cnn",
             "palette_refiner_cnn",
+            "unified_palette_cnn",
         ):
             raise ValueError(f"Unknown model name: {self.name!r}")
         if self.base_channels < 1:
@@ -94,6 +95,7 @@ class TrainingConfig:
         "structural_v3",
         "structural_v4",
         "structural_v5",
+        "structural_v6",
     ] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
@@ -102,6 +104,7 @@ class TrainingConfig:
     lr_decay_end_epoch: int = 100
     warmup_epochs: int = 0
     init_weights: str | None = None
+    tail_init_weights: str | None = None
     amp: Literal["auto", "bf16", "fp16", "off"] = "auto"
     max_grad_norm: float | None = 1.0
 
@@ -122,6 +125,7 @@ class TrainingConfig:
             "structural_v3",
             "structural_v4",
             "structural_v5",
+            "structural_v6",
         ):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
@@ -132,6 +136,10 @@ class TrainingConfig:
             not isinstance(self.init_weights, str) or not self.init_weights.strip()
         ):
             raise ValueError("training.init_weights must be a non-empty path string or None")
+        if self.tail_init_weights is not None and (
+            not isinstance(self.tail_init_weights, str) or not self.tail_init_weights.strip()
+        ):
+            raise ValueError("training.tail_init_weights must be a non-empty path string or None")
         if self.amp not in ("auto", "bf16", "fp16", "off"):
             raise ValueError(f"Unknown training.amp mode: {self.amp!r}")
         if self.max_grad_norm is not None and (
@@ -170,6 +178,7 @@ class DegradationConfig:
         "pass2_palette_v1",
         "pass2_palette_v2",
         "pass2_palette_v3",
+        "unified_art_v1",
     ] = "baseline"
 
     def __post_init__(self):
@@ -188,6 +197,7 @@ class DegradationConfig:
             "pass2_palette_v1",
             "pass2_palette_v2",
             "pass2_palette_v3",
+            "unified_art_v1",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 

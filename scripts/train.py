@@ -32,6 +32,13 @@ def main():
         metavar="CHECKPOINT",
         help="Optional frozen Pass-1 teacher checkpoint (preserved across --resume for Pass-2 distillation).",
     )
+    parser.add_argument(
+        "--tail-init-weights",
+        type=Path,
+        default=None,
+        metavar="CHECKPOINT",
+        help="Optional Stage 8.2 tail checkpoint for UnifiedPaletteCNN dual warm-start.",
+    )
 
     args = parser.parse_args()
 
@@ -51,6 +58,7 @@ def main():
             resume_from=resume_from,
             init_from=args.init_weights,
             teacher_from=args.teacher_weights,
+            tail_init_from=args.tail_init_weights,
         )
     except (FileNotFoundError, ValueError) as error:
         parser.exit(1, f"Error: {error}\n")

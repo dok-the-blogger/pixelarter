@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import zipfile
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from PIL import Image
 
 from pixelarter.calib43.evaluator import select_works as select_calib43_works
 from pixelarter.calib45.evaluator import CASES as CALIB_CASES
@@ -41,6 +44,46 @@ DEFAULT_COMPACT_CASES: tuple[str, ...] = (
     "blur08",
     "blur05_jpeg70_420",
 )
+
+
+
+
+def _archive_image(archive: zipfile.ZipFile, name: str, mode: str, expected_sha: str) -> np.ndarray:
+    with Image.open(io.BytesIO(archive.read(name))) as img:
+        raster = np.array(img.convert(mode))
+    if expected_sha and hashlib.sha256(raster.tobytes()).hexdigest() != expected_sha:
+        raise ValueError(f"Reference archive image SHA-256 mismatch for {name!r}")
+    return raster
+
+
+def load_reference_archive_works(archive_path: Path) -> list[Any]:
+    """Load arbitrary-size calib45-format reference ZIP archive (e.g. strictly local calib_art)."""
+    works: list[Any] = []
+    with zipfile.ZipFile(archive_path) as archive:
+        manifest = json.loads(archive.read("reference.json"))
+        for info in manifest["works"]:
+            key = str(info["id"])
+            rgba = _archive_image(
+                archive, f"targets/{key}.png", "RGBA", str(info.get("target_rgba_sha256", ""))
+            )
+            visible = rgba[:, :, 3] != 0
+            if "visible" in info and int(visible.sum()) != int(info["visible"]):
+                raise ValueError(f"Reference archive visible count mismatch for {key!r}")
+            input_shas = info.get("input_rgb_sha256", {})
+            inputs = {
+                case: _archive_image(
+                    archive, f"inputs/{key}/{case}.png", "RGB", str(input_shas.get(case, ""))
+                )
+                for case in CALIB_CASES
+                if f"inputs/{key}/{case}.png" in archive.namelist()
+            }
+            palette = np.array(
+                [list(bytes.fromhex(color)) for color in info["palette"]], dtype=np.int32
+            )
+            works.append((info, rgba, visible, palette, inputs))
+    if not works:
+        raise ValueError(f"Reference archive contains no works: {archive_path}")
+    return works
 
 
 def _calib43_manifest_and_sha() -> tuple[dict[str, Any], str]:
@@ -91,7 +134,7 @@ def write_paired_suite_manifest(
     cases: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Create a verified `paired_suite.json` pointing to a calib43/calib45 reference archive."""
-    if benchmark not in ("calib43", "calib45"):
+    if benchmark not in ("calib43", "calib45", "calib_art"):
         raise ValueError(f"Unsupported paired benchmark: {benchmark!r}")
     if preset not in ("compact", "full"):
         raise ValueError(f"Unsupported paired preset: {preset!r}")
@@ -141,11 +184,14 @@ def load_paired_suite(suite_path: Path) -> tuple[str, str, list[dict[str, Any]]]
     suite_path = Path(suite_path)
     spec = json.loads(suite_path.read_text(encoding="utf-8"))
     benchmark = str(spec.get("benchmark", "calib43"))
-    if benchmark not in ("calib43", "calib45"):
+    if benchmark not in ("calib43", "calib45", "calib_art"):
         raise ValueError(f"Unsupported paired benchmark: {benchmark!r}")
 
     archive_path, actual_archive_sha = _resolve_verified_archive(suite_path, spec)
-    works = load_calib45_works(archive_path)
+    if benchmark == "calib_art":
+        works = load_reference_archive_works(archive_path)
+    else:
+        works = load_calib45_works(archive_path)
     if benchmark == "calib43":
         calib43_manifest, benchmark_sha = _calib43_manifest_and_sha()
         if actual_archive_sha != calib43_manifest["archive_sha256"]:

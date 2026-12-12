@@ -22,6 +22,7 @@ _SPARSE_REPLACEMENT_PROBS = {
     "near_pixelart_v4": 0.08,
     "pseudo_pixelart_v1": 0.06,
     "pseudo_pixelart_v2": 0.06,
+    "unified_art_v1": 0.05,
 }
 _RESCALE_PROBS = {
     "near_pixelart_rescale_v1": 0.30,
@@ -30,6 +31,7 @@ _RESCALE_PROBS = {
     "near_pixelart_v4": 0.25,
     "pseudo_pixelart_v1": 0.12,
     "pseudo_pixelart_v2": 0.12,
+    "unified_art_v1": 0.14,
 }
 _QUASI_GRID_SPECS: tuple[tuple[int, int], ...] = (
     (2, 2),
@@ -236,6 +238,7 @@ class DegradationPipeline:
                 "pseudo_pixelart_v2",
                 "pass2_palette_v2",
                 "pass2_palette_v3",
+                "unified_art_v1",
             )
         )
 
@@ -251,6 +254,7 @@ class DegradationPipeline:
                 "pseudo_pixelart_v2",
                 "pass2_palette_v2",
                 "pass2_palette_v3",
+                "unified_art_v1",
             )
         )
 
@@ -283,7 +287,7 @@ class DegradationPipeline:
             subsampling = 2 if random.random() < 0.75 else 0
             return _jpeg(resampled, quality, subsampling=subsampling)
         if (
-            profile in ("near_pixelart_v4", "pseudo_pixelart_v1", "pseudo_pixelart_v2")
+            profile in ("near_pixelart_v4", "pseudo_pixelart_v1", "pseudo_pixelart_v2", "unified_art_v1")
             and random.random() < 0.12
         ):
             quality = random.randint(72, 95)
@@ -316,6 +320,7 @@ class DegradationPipeline:
             "pass2_palette_v1": self._pass2_palette_v1,
             "pass2_palette_v2": self._pass2_palette_v2,
             "pass2_palette_v3": self._pass2_palette_v3,
+            "unified_art_v1": self._unified_art_v1,
             "clean_weak_mix": self._clean_weak_mix,
             "restoration_v1": self._restoration_v1,
         }
@@ -515,6 +520,27 @@ class DegradationPipeline:
         if p < 0.90:
             return apply_pass2_v2_craft(img, rng, protect_subtle_ramps=True)
         return apply_pass2_v2_mild_ringing(img, rng)
+
+
+    def _unified_art_v1(self, img: Image.Image) -> Image.Image:
+        """
+        Stage 8.3 unified single-pass degradation mix across raw, quasi, and subtle palette drift:
+        - 18% clean 1x identity lock (protects clean art, manual AA, 1px strokes, subtle ramps)
+        - 24% classic near_pixelart_v4 (blur/JPEG/quasi-medoid for calib43)
+        - 38% pseudo_pixelart_v2 (AI pseudo-pixelart + quasi-medoid for calib43_quasi)
+        - 20% mild Pass-1 palette drift / halo / L-corner craft residual
+        """
+        p = random.random()
+        if p < 0.18:
+            return img
+        if p < 0.42:
+            return self._near_pixelart_v4(img)
+        if p < 0.80:
+            return self._pseudo_pixelart_v2(img)
+        rng = np.random.default_rng(random.getrandbits(64))
+        if random.random() < 0.65:
+            return apply_pass2_v3_drift_and_halo(img, rng)
+        return apply_pass2_v2_craft(img, rng, protect_subtle_ramps=True)
 
     def _baseline(self, img):
         scale = random.uniform(self.cfg.scale_range[0], self.cfg.scale_range[1])

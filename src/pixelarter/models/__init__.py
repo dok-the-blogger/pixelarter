@@ -23,6 +23,7 @@ __all__ = [
     "GlobalCanvasPalette",
     "PalettePointerHead",
     "PaletteRefinerCNN",
+    "UnifiedPaletteCNN",
     "PolishedGatedCNN",
     "PolishedGatedResidualBlock",
     "ResidualBlock",
