@@ -40,7 +40,7 @@ MAX_DITHERING_PALETTE_SIZE = 64
 _ORPHAN_REASON_PREFIX = "High ratio of isolated 1px orphan pixels"
 _AA_REASON_PREFIX = "Opaque-background RGB anti-aliasing"
 _ADAPTIVE_K_LADDER = (16, 20, 24, 32, 48, 64, 96, 128, 256)
-_AUTO_JPEG_SCALES = (2, 3, 4, 5, 6, 7, 8)
+_AUTO_JPEG_SCALES = (2, 3, 4, 5, 6, 7, 8, 9, 10)
 _MAX_AUTO_SCALE_CANDIDATES = 3
 
 
@@ -119,10 +119,13 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _sanitize_work_id(prefix: str, stem: str, used: set[str]) -> str:
+def _sanitize_work_id(
+    prefix: str, stem: str, used: set[str], *, ext_suffix: str | None = None
+) -> str:
     clean_prefix = re.sub(r"[^a-zA-Z0-9_-]+", "_", prefix).strip("_") or "work"
     clean_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", stem).strip("_") or "item"
-    base = f"{clean_prefix}_{clean_stem}"
+    clean_ext = re.sub(r"[^a-zA-Z0-9]+", "", ext_suffix or "").lower()
+    base = f"{clean_prefix}_{clean_stem}_{clean_ext}" if clean_ext else f"{clean_prefix}_{clean_stem}"
     candidate = base
     suffix = 2
     while candidate.casefold() in used:
@@ -274,6 +277,37 @@ def _is_clean_manual_dithering(res: PngInspectionResult, *, palette_size: int) -
     return noise_orphans == 0 and orphan_ratio <= MAX_DITHERING_ORPHAN_RATIO and res.score >= 80
 
 
+def _is_clean_lossless_manual_aa(
+    res: PngInspectionResult,
+    *,
+    palette_size: int,
+    non_upscale_warnings: list[str],
+) -> bool:
+    """True when a lossless PNG/GIF has clean manual 1px AA (+optional 1x1 dither) on a sharp grid."""
+    if not (
+        res.has_rgb_antialiasing
+        and not non_upscale_warnings
+        and res.reasons
+        and palette_size <= MAX_DITHERING_PALETTE_SIZE
+    ):
+        return False
+    structure = res.metadata.get("structure", {})
+    noise_orphans = int(structure.get("noise_orphan_count", 1))
+    orphan_ratio = float(structure.get("orphan_ratio", 1.0))
+    if noise_orphans != 0:
+        return False
+    for reason in res.reasons:
+        if reason.startswith(_AA_REASON_PREFIX):
+            continue
+        if (
+            reason.startswith(_ORPHAN_REASON_PREFIX)
+            and orphan_ratio <= MAX_DITHERING_ORPHAN_RATIO
+        ):
+            continue
+        return False
+    return True
+
+
 def _resolve_max_aa_mae(
     *,
     jpeg_colors: int,
@@ -397,6 +431,8 @@ def _evaluate_lossless(
     source_sha256: str,
     work_id: str,
     max_scale: int,
+    *,
+    allow_manual_aa: bool = True,
 ) -> tuple[PixelArtImage | None, InboxFileRecord]:
     img_rgba = load_image_rgba(str(path))
     orig_h, orig_w = img_rgba.shape[:2]
@@ -422,9 +458,9 @@ def _evaluate_lossless(
         strict=True,
         allow_strict_upscale=True,
     )
-    color_info = res.metadata.get("color", {})
-    rec.aa_pixel_count = int(color_info.get("aa_pixel_count", 0))
-    rec.aa_edge_ratio = round(float(color_info.get("aa_edge_ratio", 0.0)), 4)
+    aa_info = res.metadata.get("rgb_antialiasing", {})
+    rec.aa_pixel_count = int(aa_info.get("aa_pixel_count", 0))
+    rec.aa_edge_ratio = round(float(aa_info.get("aa_edge_ratio", 0.0)), 4)
     rec.inspect_verdict = res.verdict.value
     rec.inspect_score = res.score
     rec.pixel_perfect = res.pixel_perfect
@@ -438,8 +474,10 @@ def _evaluate_lossless(
     non_upscale_warnings = [
         w for w in res.warnings if not w.startswith("Strict integer upscale detected")
     ]
-    dither_ok = _is_clean_manual_dithering(
-        res, palette_size=int(color_info.get("unique_colors", 999))
+    unique_colors = int(res.unique_colors or len(np.unique(img_rgba.reshape(-1, 4), axis=0)))
+    dither_ok = _is_clean_manual_dithering(res, palette_size=unique_colors)
+    aa_ok = allow_manual_aa and _is_clean_lossless_manual_aa(
+        res, palette_size=unique_colors, non_upscale_warnings=non_upscale_warnings
     )
     strict_ok = (
         res.verdict in (Verdict.ACCEPTED, Verdict.ACCEPTED_WITH_NORMALIZATION)
@@ -448,21 +486,27 @@ def _evaluate_lossless(
         and not non_upscale_warnings
         and not res.reasons
     )
-    if not (strict_ok or (dither_ok and not non_upscale_warnings)):
+    if not (strict_ok or (dither_ok and not non_upscale_warnings) or aa_ok):
         return None, rec
 
     cell_size = int(res.suspected_integer_scale or 1)
     working_img = img_rgba
-    dithering_relaxed = dither_ok and not strict_ok
+    aa_relaxed = aa_ok and not strict_ok and not dither_ok
+    dithering_relaxed = (dither_ok and not strict_ok) or (
+        aa_relaxed and any(r.startswith(_ORPHAN_REASON_PREFIX) for r in res.reasons)
+    )
     if cell_size > 1:
         working_img, collapsed = collapse_integer_upscale(img_rgba, cell_size)
         if not collapsed:
             rec.reasons.append(f"Failed to collapse integer upscale {cell_size}x.")
             return None, rec
         check_1x = inspect_image(working_img, max_scale=max_scale, strict=True)
-        c1_color = check_1x.metadata.get("color", {})
-        rec.aa_pixel_count = int(c1_color.get("aa_pixel_count", 0))
-        rec.aa_edge_ratio = round(float(c1_color.get("aa_edge_ratio", 0.0)), 4)
+        c1_aa_info = check_1x.metadata.get("rgb_antialiasing", {})
+        c1_unique = int(
+            check_1x.unique_colors or len(np.unique(working_img.reshape(-1, 4), axis=0))
+        )
+        rec.aa_pixel_count = int(c1_aa_info.get("aa_pixel_count", 0))
+        rec.aa_edge_ratio = round(float(c1_aa_info.get("aa_edge_ratio", 0.0)), 4)
         rec.inspect_verdict = check_1x.verdict.value
         rec.inspect_score = check_1x.score
         rec.pixel_perfect = check_1x.pixel_perfect
@@ -475,12 +519,16 @@ def _evaluate_lossless(
             and not check_1x.warnings
             and not check_1x.reasons
         )
-        c1_dither = _is_clean_manual_dithering(
-            check_1x, palette_size=int(c1_color.get("unique_colors", 999))
+        c1_dither = _is_clean_manual_dithering(check_1x, palette_size=c1_unique)
+        c1_aa = allow_manual_aa and _is_clean_lossless_manual_aa(
+            check_1x, palette_size=c1_unique, non_upscale_warnings=list(check_1x.warnings)
         )
-        if not (c1_strict or c1_dither):
+        if not (c1_strict or c1_dither or c1_aa):
             return None, rec
-        dithering_relaxed = c1_dither and not c1_strict
+        aa_relaxed = c1_aa and not c1_strict and not c1_dither
+        dithering_relaxed = (c1_dither and not c1_strict) or (
+            aa_relaxed and any(r.startswith(_ORPHAN_REASON_PREFIX) for r in check_1x.reasons)
+        )
 
     pil_img = Image.fromarray(working_img, mode="RGBA")
     palette, indices_list, trans_idx = _build_palette_from_image(pil_img)
@@ -499,6 +547,7 @@ def _evaluate_lossless(
             "cell_size": cell_size,
             "ingest_mode": "lossless",
             "dithering_relaxed": dithering_relaxed,
+            "aa_relaxed": aa_relaxed,
         },
     )
 
@@ -526,7 +575,8 @@ def _evaluate_lossless(
     rgb = working_img[:, :, :3]
     visible = working_img[:, :, 3] > 0
     rec.dithering_relaxed = dithering_relaxed
-    if dithering_relaxed:
+    rec.aa_relaxed = aa_relaxed
+    if dithering_relaxed or aa_relaxed:
         rec.reasons = []
     rec.dhash = f"{dhash64(rgb):016x}"
     rec.content_sha256 = pixel_content_sha256(rgb, visible)
@@ -925,6 +975,60 @@ def _render_summary_markdown(report: InboxIngestReport) -> str:
     return "\n".join(lines)
 
 
+def _collect_source_images(src: Path) -> tuple[list[Path], dict[str, int]]:
+    image_paths = sorted(
+        (p for p in src.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS),
+        key=lambda p: (p.suffix.lower() not in LOSSLESS_EXTENSIONS, p.name.casefold(), p.name),
+    )
+    stem_counts: dict[str, int] = {}
+    for p_item in image_paths:
+        key = p_item.stem.casefold()
+        stem_counts[key] = stem_counts.get(key, 0) + 1
+    return image_paths, stem_counts
+
+
+def _register_accepted_dedup(
+    rec: InboxFileRecord,
+    *,
+    is_lossless: bool,
+    seen_content_sha256: dict[str, tuple[str, str]],
+    accepted_lossless_hashes: list[tuple[int, int, int, str, str]],
+) -> None:
+    if rec.content_sha256 is not None and rec.work_id is not None:
+        seen_content_sha256[rec.content_sha256] = (rec.work_id, rec.source_file)
+    if is_lossless and rec.dhash and rec.width and rec.height and rec.work_id:
+        accepted_lossless_hashes.append(
+            (int(rec.dhash, 16), rec.width, rec.height, rec.work_id, rec.source_file)
+        )
+
+
+def _find_duplicate_reason(
+    rec: InboxFileRecord,
+    *,
+    is_lossless: bool,
+    seen_content_sha256: dict[str, tuple[str, str]],
+    accepted_lossless_hashes: list[tuple[int, int, int, str, str]],
+) -> str | None:
+    if rec.content_sha256 is not None and rec.content_sha256 in seen_content_sha256:
+        prev_work_id, prev_file = seen_content_sha256[rec.content_sha256]
+        return f"Duplicate pixel content of {prev_work_id} ({prev_file})."
+    if (
+        not is_lossless
+        and rec.dhash is not None
+        and rec.width is not None
+        and rec.height is not None
+    ):
+        cur_dhash = int(rec.dhash, 16)
+        for prev_dhash, prev_w, prev_h, prev_work_id, prev_file in accepted_lossless_hashes:
+            if (
+                prev_w == rec.width
+                and prev_h == rec.height
+                and (cur_dhash ^ prev_dhash).bit_count() <= 2
+            ):
+                return f"Near-duplicate JPEG of lossless {prev_work_id} ({prev_file})."
+    return None
+
+
 def ingest_inbox_folder(
     source_dir: str | Path,
     output_dir: str | Path,
@@ -961,25 +1065,28 @@ def ingest_inbox_folder(
     works_dir = out / "works"
     works_dir.mkdir(parents=True, exist_ok=True)
 
-    image_paths = sorted(
-        (p for p in src.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS),
-        key=lambda p: (p.name.casefold(), p.name),
-    )
+    # Process lossless formats before JPEG so exact duplicates automatically keep lossless copies.
+    image_paths, stem_counts = _collect_source_images(src)
 
     accepted: list[InboxFileRecord] = []
     rejected: list[InboxFileRecord] = []
     manifest_rows: list[str] = []
     used_ids: set[str] = set()
+    seen_content_sha256: dict[str, tuple[str, str]] = {}
+    accepted_lossless_hashes: list[tuple[int, int, int, str, str]] = []
     dataset_hasher = hashlib.sha256()
 
     for path in image_paths:
         raw_bytes = path.read_bytes()
         source_sha256 = _sha256_bytes(raw_bytes)
-        work_id = _sanitize_work_id(prefix, path.stem, used_ids)
         ext = path.suffix.lower()
+        ext_suffix = ext.lstrip(".") if stem_counts.get(path.stem.casefold(), 0) > 1 else None
+        work_id = _sanitize_work_id(prefix, path.stem, used_ids, ext_suffix=ext_suffix)
 
         if ext in LOSSLESS_EXTENSIONS:
-            art, rec = _evaluate_lossless(path, source_sha256, work_id, max_scale)
+            art, rec = _evaluate_lossless(
+                path, source_sha256, work_id, max_scale, allow_manual_aa=allow_manual_aa
+            )
         else:
             art, rec = _evaluate_jpeg(
                 path,
@@ -996,7 +1103,30 @@ def ingest_inbox_folder(
                 max_aa_outlier_pct=max_aa_outlier_pct,
             )
 
+        dup_reason = (
+            _find_duplicate_reason(
+                rec,
+                is_lossless=ext in LOSSLESS_EXTENSIONS,
+                seen_content_sha256=seen_content_sha256,
+                accepted_lossless_hashes=accepted_lossless_hashes,
+            )
+            if art is not None and rec.accepted
+            else None
+        )
+        if dup_reason is not None:
+            rec.accepted = False
+            rec.work_id = None
+            rec.output_path = None
+            rec.reasons.append(dup_reason)
+            art = None
+
         if art is not None and rec.accepted and rec.output_path is not None:
+            _register_accepted_dedup(
+                rec,
+                is_lossless=ext in LOSSLESS_EXTENSIONS,
+                seen_content_sha256=seen_content_sha256,
+                accepted_lossless_hashes=accepted_lossless_hashes,
+            )
             dest = out / rec.output_path
             save_pixelart(art, str(dest))
             saved_bytes = dest.read_bytes()
