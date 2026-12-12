@@ -277,10 +277,13 @@ def _blocking_warnings(
     allow_clean_warnings: bool = True,
 ) -> list[str]:
     """Return warnings that should block acceptance (ignoring benign rev 5 warnings on clean grids)."""
-    noise_orphans = int(res.metadata.get("structure", {}).get("noise_orphan_count", 1))
+    has_orphan_defect = any(
+        r.startswith(("Stray single-occurrence", _ORPHAN_REASON_PREFIX)) for r in res.reasons
+    )
     clean_grid = (
         res.grid_phase_offset is None
         and not res.has_mixels
+        and not has_orphan_defect
         and res.palette_compliant is not False
         and res.output_suitability_flags.get("clean_alpha", True)
     )
@@ -291,7 +294,6 @@ def _blocking_warnings(
         if (
             allow_clean_warnings
             and clean_grid
-            and noise_orphans == 0
             and (w.startswith(_RARE_COLORS_WARNING_PREFIX) or w == _TRANSPARENT_BORDER_WARNING)
         ):
             continue

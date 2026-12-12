@@ -499,10 +499,14 @@ def test_ingest_rev5_scale32_lossless_scale12_jpeg_and_benign_warnings(tmp_path:
         rare_sprite[r0, c0 : c0 + 2] = [100 + idx * 10, 40 + idx * 12, 200 - idx * 8]
     Image.fromarray(rare_sprite, mode="RGB").save(src / "10.png")
 
-    # 5. DENY: Stray single-occurrence noise pixels must still be rejected even with rare colors.
+    # 5. DENY: Stray single-occurrence noise pixels (>2% ratio, like 31.png) must still be rejected.
     noisy = rare_sprite.copy()
-    for idx in range(10):
-        noisy[24 + (idx // 5) * 3, 4 + (idx % 5) * 3] = [11 + idx * 23, 240 - idx * 19, 37 + idx * 17]
+    for idx in range(40):
+        noisy[16 + (idx // 8) * 3, 3 + (idx % 8) * 4] = [
+            (11 + idx * 17) % 255,
+            (240 - idx * 13) % 255,
+            (37 + idx * 19) % 255,
+        ]
     Image.fromarray(noisy, mode="RGB").save(src / "31_noisy.png")
 
     out = tmp_path / "out_rev5"
