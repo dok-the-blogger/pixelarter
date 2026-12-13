@@ -466,7 +466,7 @@ def test_stage86b_train_loop_smoke_cpu(tmp_path: Path):
     base.dataset.data_dir = str(manifest)
     base.dataset.epoch_length = 16
     base.dataset.pixelart_cache_mib = 8
-    base.dataloader.batch_size = 8
+    base.dataloader.batch_size = 4
     base.dataloader.num_workers = 0
     base.dataloader.persistent_workers = False
     base.dataloader.pin_memory = False
@@ -512,3 +512,14 @@ def test_stage86b_train_loop_smoke_cpu(tmp_path: Path):
     assert s_25["targets_sha256"] == s_0["targets_sha256"]
     assert s_25["gaps_sha256"] == s_0["gaps_sha256"]
     assert s_25["actual_sha256"] == s_0["actual_sha256"]
+
+    # 4 steps -> 3 Pass-1 weighted steps + 1 skipped self-refine step; exact pixel conservation.
+    sl = s_25["stroke_loss"]
+    assert sl["weighted_steps"] == 3
+    assert sl["skipped_self_refine_steps"] == 1
+    assert 0 <= sl["weighted_nonempty_steps"] <= 3
+    assert sl["weighted_pixels"] + sl["skipped_self_refine_pixels"] == s_25["events"].get(
+        "gap_pixels", 0
+    )
+    assert "stroke_loss" not in s_0
+    assert "stroke_loss" not in m_ctrl["epoch_history"][-1]["strokes"]

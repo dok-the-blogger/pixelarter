@@ -728,6 +728,16 @@ def _run_epoch(
                     stroke_loss_weight=stroke_loss_weight,
                     stroke_mask=stroke_trial.last_mask if stroke_trial is not None else None,
                 )
+            if stroke_trial is not None:
+                stroke_trial.finish_step(
+                    applied=(
+                        stem_aux_criterion is not None
+                        and rgb_mid is not None
+                        and active_inputs is inputs
+                    ),
+                    self_refine=active_inputs is not inputs,
+                    active=stroke_loss_weight > 0.0,
+                )
             if uses_unified_aux and barrier_map is not None and active_inputs is inputs:
                 barrier_cropped = (
                     barrier_map[:, :, h_start : h_start + th, w_start : w_start + tw]
