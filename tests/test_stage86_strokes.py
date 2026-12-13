@@ -24,8 +24,10 @@ from pixelarter.models.factory import build_model
 from pixelarter.models.pixelart import PixelArtImage
 from pixelarter.training import loop
 from pixelarter.training.strokes import StrokeTrial
+from pixelarter.training.structural_loss import stroke_edit_loss
 
 CFG = "configs/unified_palette_stage86_train.yaml"
+CFG_86B = "configs/unified_palette_stage86b_train.yaml"
 
 
 def draw(kind="lines"):
@@ -337,3 +339,176 @@ def test_unrepresentable_fade_is_skipped():
         limit=96,
     )
     assert not gaps and np.array_equal(result, img)
+
+
+def test_stroke_trial_last_mask_matches_edited_pixels():
+    x = torch.from_numpy(draw()).permute(2, 0, 1).float().div(255).repeat(96, 1, 1, 1)
+    y = x[:, :, 4:-4, 4:-4].clone()
+    valid = torch.ones((96, 16, 16), dtype=torch.bool)
+    masks = {}
+    reports = {}
+    for arm in STROKE_ARMS:
+        trial = StrokeTrial(arm, 42, 0)
+        out, _ = trial.apply(x.clone(), y, valid)
+        mask = trial.last_mask
+        assert mask is not None and mask.shape == (96, 1, 16, 16)
+        changed = (out[:, :, 4:-4, 4:-4] != x[:, :, 4:-4, 4:-4]).any(dim=1, keepdim=True)
+        assert torch.equal(mask.bool(), changed)
+        masks[arm] = mask
+        reports[arm] = trial.report()["events"]
+    assert masks["control"].sum().item() == 0.0
+    assert masks["gaps"].sum().item() == reports["gaps"]["gap_pixels"]
+    assert masks["bidirectional"].sum().item() == (
+        reports["bidirectional"]["gap_pixels"] + reports["bidirectional"]["bridge_pixels"]
+    )
+    assert torch.all(masks["bidirectional"][masks["gaps"].bool()] == 1.0)
+
+
+def test_stroke_edit_loss_zero_at_target_safe_empty_and_masked_grad():
+    target = torch.full((2, 3, 8, 8), 0.25)
+    mask = torch.zeros((2, 1, 8, 8))
+    mask[0, 0, 3, 4] = 1.0
+    mask[1, 0, 5, 2] = 1.0
+
+    pred_exact = target.clone().requires_grad_(True)
+    loss_exact = stroke_edit_loss(pred_exact, target, mask)
+    assert loss_exact.item() == pytest.approx(0.0, abs=1e-7)
+    loss_exact.backward()
+    assert pred_exact.grad is not None and pred_exact.grad.abs().max().item() == pytest.approx(
+        0.0, abs=1e-7
+    )
+
+    pred_empty = (target + 0.5).detach().requires_grad_(True)
+    loss_empty = stroke_edit_loss(pred_empty, target, torch.zeros_like(mask))
+    assert loss_empty.item() == 0.0
+    loss_empty.backward()
+    assert pred_empty.grad is not None and pred_empty.grad.abs().max().item() == 0.0
+
+    pred_err = (target + 0.4).detach().requires_grad_(True)
+    loss_err = stroke_edit_loss(pred_err, target, mask)
+    assert loss_err.item() > 0.0
+    loss_err.backward()
+    assert pred_err.grad is not None
+    grad_mag = pred_err.grad.abs().sum(dim=1, keepdim=True)
+    assert torch.all(grad_mag[mask.bool()] > 0.0)
+    assert grad_mag[~mask.bool()].max().item() == 0.0
+
+    # Normalization over edited pixels keeps uniform per-pixel error independent of mask count.
+    mask_one = torch.zeros_like(mask)
+    mask_one[0, 0, 3, 4] = 1.0
+    loss_one = stroke_edit_loss(target + 0.4, target, mask_one)
+    assert loss_one.item() == pytest.approx(loss_err.item(), rel=1e-6)
+
+
+def test_stage86b_config_validation_and_resume_guard():
+    base = load_config(CFG_86B)
+    assert base.training.stroke_loss_weight == 0.03
+    assert base.training.save_dir == "runs/unified_palette_stage86b"
+
+    ctrl = base.with_stroke_arm("control")
+    gaps = base.with_stroke_arm("gaps")
+    bi = base.with_stroke_arm("bidirectional")
+    assert ctrl.training.stroke_loss_weight == 0.0
+    assert gaps.training.stroke_loss_weight == 0.03
+    assert bi.training.stroke_loss_weight == 0.03
+
+    tuned = base.with_stroke_loss_weight(0.08).with_stroke_arm("gaps").with_save_dir("runs/custom")
+    assert tuned.training.stroke_loss_weight == 0.08
+    assert tuned.training.save_dir == "runs/custom"
+    assert (
+        base.with_stroke_loss_weight(0.08).with_stroke_arm("control").training.stroke_loss_weight
+        == 0.0
+    )
+    with pytest.raises(ValueError, match="save_dir"):
+        base.with_save_dir("   ")
+
+    for bad in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="stroke_loss_weight"):
+            base.with_stroke_loss_weight(bad)
+
+    old = load_config("configs/unified_palette_stage85_train.yaml")
+    with pytest.raises(ValueError, match="stroke_loss_weight requires training.stroke_arm"):
+        old.with_stroke_loss_weight(25.0)
+
+    # Resume guard blocks changing stroke_loss_weight, preserves legacy checkpoints with 0.0.
+    from dataclasses import asdict
+
+    saved_86 = asdict(load_config(CFG).with_stroke_arm("gaps").training)
+    saved_86.pop("stroke_loss_weight")
+    loop._validate_resume_schedule(saved_86, load_config(CFG).with_stroke_arm("gaps").training, 2)
+    loop._validate_resume_schedule(asdict(gaps.training), gaps.training, 2)
+    with pytest.raises(ValueError, match="stroke_loss_weight"):
+        loop._validate_resume_schedule(saved_86, gaps.training, 2)
+    with pytest.raises(ValueError, match="stroke_loss_weight"):
+        loop._validate_resume_schedule(
+            {**asdict(gaps.training), "stroke_loss_weight": 10.0}, gaps.training, 2
+        )
+
+
+def test_stage86b_train_loop_smoke_cpu(tmp_path: Path):
+    art_dir = tmp_path / "art"
+    art_dir.mkdir()
+    canvas = np.full((64, 64, 3), 220, dtype=np.uint8)
+    for y_pos in range(8, 56, 8):
+        canvas[y_pos, 4:60] = 10
+    for y_pos in range(12, 56, 8):
+        canvas[y_pos, 4:60:2] = 10
+    indices = (canvas[:, :, 0] < 100).astype(np.uint8)
+    pa_path = art_dir / "lines.pixelart"
+    save_pixelart(
+        PixelArtImage(64, 64, "embedded", None, ["#dcdcdc", "#0a0a0a"], None, indices),
+        pa_path,
+    )
+    manifest = tmp_path / "corpus.jsonl"
+    manifest.write_text(json.dumps({"path": str(pa_path), "weight": 1.0}) + "\n", encoding="utf-8")
+
+    base = load_config(CFG_86B)
+    base.dataset.data_dir = str(manifest)
+    base.dataset.epoch_length = 16
+    base.dataset.pixelart_cache_mib = 8
+    base.dataloader.batch_size = 8
+    base.dataloader.num_workers = 0
+    base.dataloader.persistent_workers = False
+    base.dataloader.pin_memory = False
+    base.dataloader.prefetch_factor = None
+    base.model.base_channels = 8
+    base.model.num_blocks = 1
+    base.training.epochs = 1
+    base.training.lr_decay_end_epoch = 2
+    base.training.device = "cpu"
+    base.training.amp = "off"
+    base.training.save_dir = str(tmp_path / "run")
+
+    init_ckpt = tmp_path / "init.pth"
+    torch.manual_seed(0)
+    torch.save({"model_state_dict": build_model(base.model).state_dict()}, init_ckpt)
+
+    cfg_gaps_25 = base.with_stroke_arm("gaps")
+    cfg_gaps_0 = base.with_stroke_loss_weight(0.0).with_stroke_arm("gaps")
+    cfg_gaps_0.training.save_dir = str(tmp_path / "run_gaps_zero")
+    cfg_ctrl = base.with_stroke_arm("control")
+
+    for cfg in (cfg_gaps_25, cfg_gaps_0, cfg_ctrl):
+        loop.train_loop(cfg, init_from=init_ckpt)
+
+    m_25 = json.loads((Path(cfg_gaps_25.training.save_dir) / "training_metrics.json").read_text())
+    m_0 = json.loads((Path(cfg_gaps_0.training.save_dir) / "training_metrics.json").read_text())
+    m_ctrl = json.loads((Path(cfg_ctrl.training.save_dir) / "training_metrics.json").read_text())
+
+    assert m_25["stroke_loss_weight"] == 0.03
+    assert m_0["stroke_loss_weight"] == 0.0
+    assert m_ctrl["stroke_loss_weight"] == 0.0
+
+    assert m_25["last_gradients"]["nonfinite_grad_norms"] == 0
+    assert m_25["last_gradients"]["skipped_updates"] == 0
+    assert "stroke" in m_25["last_loss_components"]
+    assert m_25["last_loss_components"]["stroke"] >= 0.0
+    assert "stroke" not in m_0["last_loss_components"]
+    assert "stroke" not in m_ctrl["last_loss_components"]
+
+    s_25 = m_25["epoch_history"][-1]["strokes"]
+    s_0 = m_0["epoch_history"][-1]["strokes"]
+    assert s_25["base_sha256"] == s_0["base_sha256"]
+    assert s_25["targets_sha256"] == s_0["targets_sha256"]
+    assert s_25["gaps_sha256"] == s_0["gaps_sha256"]
+    assert s_25["actual_sha256"] == s_0["actual_sha256"]

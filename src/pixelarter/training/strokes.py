@@ -20,6 +20,7 @@ class StrokeTrial:
         self.targets = hashlib.sha256()
         self.gaps = hashlib.sha256()
         self.actual = hashlib.sha256()
+        self.last_mask: torch.Tensor | None = None
 
     @staticmethod
     def _update(digest, tensor):
@@ -31,6 +32,7 @@ class StrokeTrial:
         h, w = targets.shape[-2:]
         top, left = (inputs.shape[-2] - h) // 2, (inputs.shape[-1] - w) // 2
         centers = inputs[:, :, top : top + h, left : left + w]
+        mask = torch.zeros((len(inputs), 1, h, w), dtype=torch.float32)
         for i in range(len(inputs)):
             index = self.count
             self.count += 1
@@ -59,6 +61,7 @@ class StrokeTrial:
             points = [point for event in events for point in event.path()[1:-1]]
             yy, xx = np.array(points).T
             centers[i, :, yy, xx] = torch.from_numpy(changed[yy, xx]).float().T / 255
+            mask[i, 0, yy, xx] = 1.0
             self.events[kind + "_patches"] += 1
             self.events[kind + "_pixels"] += len(points)
             for event in events:
@@ -70,6 +73,7 @@ class StrokeTrial:
                 self.gaps.update(index.to_bytes(8, "little"))
                 self._update(self.gaps, centers[i])
         self._update(self.actual, inputs)
+        self.last_mask = mask
         return inputs, targets
 
     @staticmethod
