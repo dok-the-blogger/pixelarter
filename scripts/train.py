@@ -3,7 +3,7 @@ import os
 import sys
 from pathlib import Path
 
-from pixelarter.config import PRESERVATION_ARMS, load_config
+from pixelarter.config import PRESERVATION_ARMS, STROKE_ARMS, load_config
 from pixelarter.training.loop import LATEST_CHECKPOINT, train_loop
 
 
@@ -41,7 +41,11 @@ def main():
         metavar="CHECKPOINT",
         help="Optional Stage 8.2 tail checkpoint for UnifiedPaletteCNN dual warm-start.",
     )
-    parser.add_argument(
+    arms = parser.add_mutually_exclusive_group()
+    arms.add_argument(
+        "--stroke-arm", choices=STROKE_ARMS, help="Run one matched Stage 8.6 trial from 8.5 strong."
+    )
+    arms.add_argument(
         "--preservation-arm",
         choices=tuple(PRESERVATION_ARMS),
         help="Use the Stage 8.5 control, strong (2x) or soft (0.3x) ring in separate run directories.",
@@ -54,6 +58,11 @@ def main():
         sys.exit(1)
 
     config = load_config(args.config)
+    if args.stroke_arm:
+        try:
+            config = config.with_stroke_arm(args.stroke_arm)
+        except ValueError as error:
+            parser.error(str(error))
     if args.preservation_arm:
         if not (args.resume or args.init_weights or config.training.init_weights):
             parser.error("Start each arm with --init-weights or resume its own checkpoint")

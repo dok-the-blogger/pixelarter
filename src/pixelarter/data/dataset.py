@@ -85,6 +85,7 @@ class PixelartDataset(Dataset):
         if source_format not in {"auto", "pixelart", "raster"}:
             raise ValueError(f"Unknown dataset source_format: {source_format!r}")
         self.indexed_dataset = None
+        self.stroke_visibility = False
         has_manifest = bool(getattr(config, "manifest_path", None)) or (
             self.data_dir.is_file() and self.data_dir.suffix.lower() == ".jsonl"
         )
@@ -93,8 +94,7 @@ class PixelartDataset(Dataset):
             and (
                 has_manifest
                 or (
-                    self.data_dir.is_dir()
-                    and next(pixelart_files(self.data_dir), None) is not None
+                    self.data_dir.is_dir() and next(pixelart_files(self.data_dir), None) is not None
                 )
             )
         ):
@@ -237,12 +237,18 @@ class PixelartDataset(Dataset):
                 input_rgb = deg_sub[np.ix_(ys - cy0, xs - cx0)].copy()
         return _hwc_uint8_to_tensor(input_rgb), target_t
 
+    def _indexed_item(self, idx):
+        sample = self.indexed_dataset[idx]
+        if self.stroke_visibility:
+            visible = sample["valid_mask"] & ~sample["transparent_mask"]
+            return sample["input_rgb"], sample["target_rgb"], visible
+        if self._return_candidate_palette:
+            return sample["input_rgb"], sample["target_rgb"], sample["candidate_palette"]
+        return sample["input_rgb"], sample["target_rgb"]
+
     def __getitem__(self, idx):
         if self.indexed_dataset is not None:
-            sample = self.indexed_dataset[idx]
-            if self._return_candidate_palette:
-                return sample["input_rgb"], sample["target_rgb"], sample["candidate_palette"]
-            return sample["input_rgb"], sample["target_rgb"]
+            return self._indexed_item(idx)
 
         path = random.choice(self.image_paths)
         with Image.open(path) as source:

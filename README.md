@@ -39,6 +39,7 @@ The project uses a standard `pyproject.toml` setup.
 ### Training
 
 See [Unified Stage 8.5](docs/stage85.md) for the matched restoration experiments and offline Lab Metrics v2.
+See [Unified Stage 8.6](docs/stage86.md) for matched thin-stroke experiments and Lab diagnostics.
 
 To run the baseline training on synthetic degraded pairs:
 1. Put your clean pixel-art target images in a folder (e.g., `data/raw/`).
