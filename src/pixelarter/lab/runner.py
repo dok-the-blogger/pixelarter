@@ -505,6 +505,26 @@ class LabRunner:
             "pair_regressions": top_pair_regressions,
             "works": ui_works,
         }
+        digest_works = [
+            {
+                "id": w["id"],
+                "title": w["title"],
+                "artist": w["artist"],
+                "width": w["width"],
+                "height": w["height"],
+                "cases": {
+                    case_name: {
+                        "models": {
+                            alias: {"accuracy": m["accuracy"]}
+                            for alias, m in case_data["models"].items()
+                        },
+                        "ab": case_data["ab"],
+                    }
+                    for case_name, case_data in w["cases"].items()
+                },
+            }
+            for w in ui_works
+        ]
         dig_paired = {
             "benchmark": benchmark_name,
             "benchmark_sha256": benchmark_sha256,
@@ -513,6 +533,7 @@ class LabRunner:
             "leaderboard": leaderboard,
             "ab_summary": ab_totals,
             "top_regressions": regressions[:20],
+            "works": digest_works,
         }
         return ui_paired, dig_paired
 
