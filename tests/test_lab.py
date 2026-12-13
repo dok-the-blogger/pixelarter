@@ -617,3 +617,131 @@ def test_paired_suite_loads_local_pixelart_works_dir(tmp_path: Path) -> None:
     assert works[0]["target_rgba"].shape == (4, 4, 4)
     assert works[0]["palette_rgb"].shape == (3, 3)
     assert set(works[0]["inputs"].keys()) == set(DEFAULT_COMPACT_CASES)
+
+
+def test_paired_dir_palette_excludes_unused_slots_and_rejects_fully_transparent(
+    tmp_path: Path,
+) -> None:
+    from pixelarter.formats.pixelart import save_pixelart
+    from pixelarter.lab.paired import load_pixelart_dir_works
+    from pixelarter.models.pixelart import PixelArtImage
+
+    # 1) Embedded palette has 4 colors, but visible pixels only use 2 (indices 0 and 2).
+    works_dir = tmp_path / "used_only"
+    works_dir.mkdir()
+    indices = np.array([[0, 2, 0, 2], [2, 0, 2, 0], [0, 0, 2, 2], [2, 2, 0, 0]], dtype=np.int32)
+    img = PixelArtImage(
+        width=4,
+        height=4,
+        palette_mode="embedded",
+        palette_id=None,
+        palette=["#112233", "#ff0000", "#44aa66", "#00ff00"],
+        transparent_index=None,
+        indices=indices,
+    )
+    save_pixelart(img, works_dir / "sparse_work.pixelart")
+    works, _sha = load_pixelart_dir_works(works_dir, cases=("clean",))
+    assert len(works) == 1
+    _info, _rgba, _vis, palette, _inputs = works[0]
+    assert palette.shape == (2, 3)
+    assert palette.tolist() == [[0x11, 0x22, 0x33], [0x44, 0xAA, 0x66]]
+
+    # 2) Fully transparent .pixelart work must be rejected explicitly.
+    empty_dir = tmp_path / "all_transparent"
+    empty_dir.mkdir()
+    empty_img = PixelArtImage(
+        width=4,
+        height=4,
+        palette_mode="embedded",
+        palette_id=None,
+        palette=["#000000"],
+        transparent_index=0,
+        indices=np.zeros((4, 4), dtype=np.int32),
+    )
+    save_pixelart(empty_img, empty_dir / "empty_work.pixelart")
+    with pytest.raises(ValueError, match="no visible pixels"):
+        load_pixelart_dir_works(empty_dir, cases=("clean",))
+
+
+def test_write_paired_dir_suite_manifest_resolves_relative_works_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixelarter.formats.pixelart import save_pixelart
+    from pixelarter.lab.paired import (
+        QUASI_ART_CASES,
+        load_paired_suite,
+        write_paired_dir_suite_manifest,
+    )
+    from pixelarter.models.pixelart import PixelArtImage
+
+    works_dir = tmp_path / "works"
+    works_dir.mkdir()
+    indices = np.array([[0, 1, 0, 1], [1, 0, 1, 0], [0, 1, 0, 1], [1, 0, 1, 0]], dtype=np.int32)
+    img = PixelArtImage(
+        width=4,
+        height=4,
+        palette_mode="embedded",
+        palette_id=None,
+        palette=["#102030", "#d0e0f0"],
+        transparent_index=None,
+        indices=indices,
+    )
+    save_pixelart(img, works_dir / "demo_rel.pixelart")
+
+    # Call with a relative works_dir while writing the manifest into a sibling subdirectory.
+    monkeypatch.chdir(tmp_path)
+    manifest_path = Path("lab") / "paired_suite.json"
+    manifest = write_paired_dir_suite_manifest(Path("works"), manifest_path)
+    assert Path(manifest["works_dir"]).is_absolute()
+    assert Path(manifest["works_dir"]) == works_dir.resolve()
+
+    bench, _sha, loaded = load_paired_suite(manifest_path)
+    assert bench == "calib_art_quasi"
+    assert len(loaded) == 1
+    assert set(loaded[0]["inputs"].keys()) == set(QUASI_ART_CASES)
+
+
+def test_paired_archive_suite_synthesizes_quasi_art_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixelarter.lab import paired as paired_mod
+    from pixelarter.lab.paired import (
+        QUASI_ART_CASES,
+        load_paired_suite,
+        write_paired_suite_manifest,
+    )
+
+    fake_archive = tmp_path / "fake-calib45.zip"
+    fake_archive.write_bytes(b"mock-calib45-archive-quasi")
+
+    rgba = np.zeros((16, 16, 4), dtype=np.uint8)
+    rgba[:, :, 3] = 255
+    rgba[2:14, 2:14, :3] = [200, 60, 40]
+    rgba[4:12:2, 4:12:2, :3] = [40, 180, 90]
+    vis = rgba[:, :, 3] != 0
+    palette = np.array([[0, 0, 0], [200, 60, 40], [40, 180, 90]], dtype=np.int32)
+    fake_works = [
+        (
+            {"id": "demo__quasi", "title": "Demo Quasi", "artist": "Test"},
+            rgba,
+            vis,
+            palette,
+            {"clean": rgba[:, :, :3].copy()},
+        )
+    ]
+    monkeypatch.setattr(paired_mod, "load_calib45_works", lambda _path: fake_works)
+
+    suite_path = tmp_path / "lab" / "paired_suite.json"
+    write_paired_suite_manifest(
+        fake_archive,
+        suite_path,
+        benchmark="calib45",
+        preset="quasi_art",
+        work_ids=["demo__quasi"],
+    )
+    bench, _sha, loaded = load_paired_suite(suite_path)
+    assert bench == "calib45"
+    assert len(loaded) == 1
+    assert set(loaded[0]["inputs"].keys()) == set(QUASI_ART_CASES)
+    for case in QUASI_ART_CASES:
+        assert loaded[0]["inputs"][case].shape == (16, 16, 3)
