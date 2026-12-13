@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "pixelarter_ref": "49caed921f30e2eb2b7d55f3361caeba33295494",
+  "config": "configs/unified_palette_stage86_train.yaml",
+  "config_sha256": "19cd1c991c64ac08719e31e6d4dd03496882d2074d66bad4be6dc299f1b657f5",
+  "parent_sha256": "30b8f465d62805745168eadeff1c3e2fc678bfc91692c752b11eb8c7e0a9813e",
+  "parent_bytes": 103295245,
+  "epochs": 8,
+  "arms": [
+    {"name": "control", "args": ["--stroke-arm", "control"], "output": "run_control/latest_model.pth"},
+    {"name": "gaps", "args": ["--stroke-arm", "gaps"], "output": "run_gaps/latest_model.pth"},
+    {"name": "bidirectional", "args": ["--stroke-arm", "bidirectional"], "output": "run_bidirectional/latest_model.pth"}
+  ],
+  "match": [
+    {"arms": ["control", "gaps", "bidirectional"], "fields": ["strokes.base_sha256", "strokes.targets_sha256"]},
+    {"arms": ["gaps", "bidirectional"], "fields": ["strokes.gaps_sha256"]}
+  ]
+}
