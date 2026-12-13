@@ -17,6 +17,8 @@ from PIL import Image, ImageFilter
 from pixelarter.calib43.evaluator import select_works as select_calib43_works
 from pixelarter.calib43_quasi.degradations import (
     _quasi_grid_3x_medoid,
+)
+from pixelarter.calib43_quasi.degradations import (
     _rng_for as _quasi_rng_for,
 )
 from pixelarter.calib45.evaluator import CASES as CALIB_CASES
@@ -140,10 +142,10 @@ def load_pixelart_dir_works(
         raise ValueError(f"Paired works directory contains no .pixelart files: {works_dir}")
 
     hasher = hashlib.sha256()
-    hasher.update(f"cases={','.join(cases)}\n".encode("utf-8"))
+    hasher.update(f"cases={','.join(cases)}\n".encode())
     works: list[Any] = []
     for path in pixelart_files:
-        hasher.update(f"{path.name}:{sha256_file(path)}\n".encode("utf-8"))
+        hasher.update(f"{path.name}:{sha256_file(path)}\n".encode())
         work_id = path.stem
         family = work_id.split("_", 1)[0]
         px = load_pixelart(path)
@@ -164,15 +166,21 @@ def load_pixelart_dir_works(
             rgba[mask, 3] = 0
 
         visible = rgba[:, :, 3] != 0
+        if not np.any(visible):
+            raise ValueError(f"Paired work {work_id!r} ({path.name}) has no visible pixels")
+
+        used_indices = np.unique(px.indices[visible])
         opaque_palette: list[list[int]] = []
         seen: set[str] = set()
-        for idx, col in enumerate(colors):
+        for idx in used_indices.tolist():
             if px.transparent_index is not None and idx == px.transparent_index:
                 continue
-            hex6 = col.lstrip("#").lower()
+            hex6 = colors[idx].lstrip("#").lower()
             if hex6 not in seen:
                 seen.add(hex6)
                 opaque_palette.append(list(bytes.fromhex(hex6)))
+        if not opaque_palette:
+            raise ValueError(f"Paired work {work_id!r} ({path.name}) has no visible opaque pixels")
 
         rgb_img = Image.fromarray(rgba[:, :, :3], mode="RGB")
         inputs = {case: _synthesize_paired_case(rgb_img, case, work_id=work_id) for case in cases}
@@ -281,7 +289,7 @@ def write_paired_suite_manifest(
     if preset not in ("compact", "full", "quasi_art"):
         raise ValueError(f"Unsupported paired preset: {preset!r}")
 
-    resolved_archive = Path(archive_path)
+    resolved_archive = Path(archive_path).resolve()
     if not resolved_archive.is_file():
         raise FileNotFoundError(f"Paired benchmark archive not found: {resolved_archive}")
     archive_sha = sha256_file(resolved_archive)
@@ -319,6 +327,28 @@ def write_paired_suite_manifest(
     return manifest
 
 
+
+def _resolve_work_inputs(
+    rgba: np.ndarray,
+    inputs: dict[str, np.ndarray],
+    requested_cases: Sequence[str],
+    work_id: str,
+) -> dict[str, np.ndarray]:
+    rgb_img: Image.Image | None = None
+    resolved: dict[str, np.ndarray] = {}
+    for case in requested_cases:
+        if case in inputs:
+            resolved[case] = np.ascontiguousarray(inputs[case], dtype=np.uint8)
+        else:
+            if rgb_img is None:
+                rgb_img = Image.fromarray(rgba[:, :, :3], mode="RGB")
+            resolved[case] = np.ascontiguousarray(
+                _synthesize_paired_case(rgb_img, case, work_id=work_id),
+                dtype=np.uint8,
+            )
+    return resolved
+
+
 def load_paired_suite(suite_path: Path) -> tuple[str, str, list[dict[str, Any]]]:
     """Load and verify a Paired benchmark suite from `paired_suite.json`.
 
@@ -345,7 +375,7 @@ def load_paired_suite(suite_path: Path) -> tuple[str, str, list[dict[str, Any]]]
         works, benchmark_sha = load_pixelart_dir_works(works_dir, requested_cases)
     else:
         archive_path, actual_archive_sha = _resolve_verified_archive(suite_path, spec)
-        if benchmark == "calib_art":
+        if benchmark in ("calib_art", "calib_art_quasi"):
             works = load_reference_archive_works(archive_path)
         else:
             works = load_calib45_works(archive_path)
@@ -371,10 +401,7 @@ def load_paired_suite(suite_path: Path) -> tuple[str, str, list[dict[str, Any]]]
                 "artist": str(info.get("artist") or info.get("source") or ""),
                 "target_rgba": np.ascontiguousarray(rgba, dtype=np.uint8),
                 "palette_rgb": np.ascontiguousarray(palette, dtype=np.uint8),
-                "inputs": {
-                    case: np.ascontiguousarray(inputs[case], dtype=np.uint8)
-                    for case in requested_cases
-                },
+                "inputs": _resolve_work_inputs(rgba, inputs, requested_cases, work_id),
             }
         )
 
@@ -396,7 +423,7 @@ def write_paired_dir_suite_manifest(
     if preset not in ("compact", "full", "quasi_art"):
         raise ValueError(f"Unsupported paired preset: {preset!r}")
 
-    resolved_dir = Path(works_dir)
+    resolved_dir = Path(works_dir).resolve()
     if not resolved_dir.is_dir():
         raise FileNotFoundError(f"Paired works directory not found: {resolved_dir}")
 
