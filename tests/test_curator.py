@@ -410,6 +410,32 @@ def test_prior_corpora_metadata_and_stage_digest(folder):
     assert sample.exists()
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_catalog_keeps_same_filename_credits_disjoint(folder, legacy):
+    root = folder.parent
+    corpus = "corpus-v3" if legacy else "datasets/corpus-v4"
+    train = f"datasets/{Path(corpus).name}/train/pixelart"
+    protect = f"{corpus}/holdout/pixelart"
+    write_art(root / train / "001.pixelart", 10)
+    write_art(root / protect / "001.pixelart", 20)
+    write_art(folder / "inbox/001.pixelart", 30)
+    rows = [
+        {"path": "holdout/pixelart/001.pixelart", "artist": "Alice"},
+        {"path": "train/pixelart/001.pixelart", "artist": "Bob"},
+    ]
+    manifest = corpus + ("/manifest.json" if legacy else "/manifest.jsonl")
+    if legacy:
+        dump(root / manifest, {"samples": rows})
+    else:
+        (root / manifest).write_text("".join(json.dumps(row) + "\n" for row in rows))
+    config = {"catalogs": [manifest], "train": [train], "protect": [protect]}
+    ref, pool, _, guard = scan(folder, config)
+    assert ref[0]["author"] == "Bob" and not pool[0]["author"]
+    assert guard["reserved"] == ["alice"] and not guard["author_overlap"]
+    pool[0].update(author_id="alice", source="x", license="CC0", rating="use")
+    assert plan(ref, pool, config, guard) == {"protected": 1}
+
+
 def test_local_vision_features_match_torchvision():
     import torch
     from torchvision.models import squeezenet1_1

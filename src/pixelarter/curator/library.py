@@ -62,7 +62,8 @@ def _catalog(root, folder, config):
             raise ValueError("Unexpected metadata manifest")
         if path.suffix == ".jsonl":
             for row in _items(path):
-                sources[(path.parent.name, Path(row["path"]).name)] = {
+                work = inside(path.parent, path.parent / row["path"]).relative_to(root)
+                sources[("catalog", work)] = {
                     "source": row.get("source_repo", ""),
                     "source_file": row.get("source_file", ""),
                     "platform": row.get("pool", ""),
@@ -73,7 +74,8 @@ def _catalog(root, folder, config):
             groups = {r["id"]: r for r in raw.get("sources", [])}
             for row in raw.get("samples", raw.get("works", [])):
                 group = groups.get(row.get("source_group"), {})
-                sources[(path.parent.name, Path(row["path"]).name)] = {
+                work = inside(path.parent, path.parent / row["path"]).relative_to(root)
+                sources[("catalog", work)] = {
                     "author": row.get("artist") or group.get("listed_author", ""),
                     "source": row.get("source_url") or group.get("page_url", ""),
                     "license": ", ".join(row.get("licenses") or group.get("licenses") or []),
@@ -95,9 +97,19 @@ def _catalog(root, folder, config):
 
 
 def _metadata(path, base, sources, rec, config):
-    name = path.relative_to(base).as_posix()
-    group = next((s for s in path.relative_to(base).parts if s.startswith("corpus-")), "")
-    meta = sources.get(name, sources.get((group, path.name), {}))
+    relative = path.relative_to(base)
+    name = relative.as_posix()
+    meta = sources.get(name)
+    if meta is None and base.name != "inbox":
+        meta = sources.get(("catalog", relative))
+        # The merged manifest uses copies of v2/v3 under datasets/. Keep the
+        # entire split and subdirectory path when matching the original credits.
+        if meta is None and relative.parts[:2] in (
+            ("datasets", "corpus-v2"),
+            ("datasets", "corpus-v3"),
+        ):
+            meta = sources.get(("catalog", relative.relative_to("datasets")))
+    meta = meta or {}
     if meta.get("sha256") and meta["sha256"] != rec["sha256"]:
         raise ValueError("metadata_hash_mismatch")
     edit = sources.get(("edit", rec.get("id", "")), {})
