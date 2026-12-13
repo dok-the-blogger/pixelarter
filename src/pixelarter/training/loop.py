@@ -2,7 +2,7 @@ import json
 import math
 import random
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -333,6 +333,42 @@ def _build_criterion(
     return nn.MSELoss(), None
 
 
+@dataclass
+class _EpochGradients:
+    norms: list[float | None] = field(default_factory=list)
+    skipped_steps: list[int] = field(default_factory=list)
+
+    def record(self, norm: float, skipped: bool) -> None:
+        self.norms.append(norm if math.isfinite(norm) else None)
+        if skipped:
+            self.skipped_steps.append(len(self.norms))
+
+    def summary(self, limit: float | None) -> dict:
+        finite = [n for n in self.norms if n is not None]
+        return {
+            "steps": len(self.norms),
+            "grad_norm_mean": math.fsum(finite) / len(finite) if finite else None,
+            "grad_norm_max": max(finite, default=None),
+            "nonfinite_grad_norms": len(self.norms) - len(finite),
+            "clipped_steps": sum(n > limit for n in finite) if limit is not None else 0,
+            "skipped_updates": len(self.skipped_steps),
+        }
+
+
+def _scaled_step_skipped(scaler: torch.amp.GradScaler, optimizer: torch.optim.Optimizer) -> bool:
+    # Adam returns None even on success. Observe whether GradScaler actually called step.
+    skipped = True
+
+    def on_step(*_):
+        nonlocal skipped
+        skipped = False
+
+    with optimizer.register_step_post_hook(on_step):
+        scaler.step(optimizer)
+    scaler.update()
+    return skipped
+
+
 def _backward_and_step(
     loss: torch.Tensor,
     model_or_params: nn.Module | list[nn.Parameter],
@@ -340,27 +376,35 @@ def _backward_and_step(
     scaler: torch.amp.GradScaler | None,
     *,
     max_grad_norm: float | None = 1.0,
-) -> None:
+) -> tuple[float, bool]:
+    """Return the unscaled, pre-clipping global L2 norm and whether the update was skipped."""
     trainable_params = (
         [p for p in model_or_params.parameters() if p.requires_grad]
         if isinstance(model_or_params, nn.Module)
         else model_or_params
     )
-    if scaler is not None and scaler.is_enabled():
+    if scaler is not None and not scaler.is_enabled():
+        scaler = None
+    if scaler is not None:
         scaler.scale(loss).backward()
-        if max_grad_norm is not None:
-            scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-        scaler.step(optimizer)
-        scaler.update()
-        return
-    loss.backward()
+        scaler.unscale_(optimizer)
+    else:
+        loss.backward()
+
     if max_grad_norm is not None:
-        grad_norm = nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-        if not torch.isfinite(grad_norm):
-            optimizer.zero_grad(set_to_none=True)
-            return
+        norm = nn.utils.clip_grad_norm_(trainable_params, max_grad_norm).item()
+    else:
+        # Measuring with clipping disabled must never write back to gradients.
+        norms = [torch.linalg.vector_norm(p.grad) for p in trainable_params if p.grad is not None]
+        norm = torch.linalg.vector_norm(torch.stack(norms)).item() if norms else 0.0
+
+    if scaler is not None:
+        return norm, _scaled_step_skipped(scaler, optimizer)
+    if max_grad_norm is not None and not math.isfinite(norm):
+        optimizer.zero_grad(set_to_none=True)
+        return norm, True
     optimizer.step()
+    return norm, False
 
 
 def _sample_batch_polish_strength(
@@ -528,8 +572,9 @@ def _run_epoch(
     scaler: torch.amp.GradScaler | None = None,
     non_blocking: bool = False,
     max_grad_norm: float | None = 1.0,
-) -> tuple[float, dict[str, float] | None]:
+) -> tuple[float, dict[str, float] | None, _EpochGradients]:
     model.train()
+    gradients = _EpochGradients()
     total_loss = 0.0
     comp_sums: dict[str, float] = {}
     use_amp = amp_dtype is not None
@@ -615,16 +660,22 @@ def _run_epoch(
                 comp_sums[k] = comp_sums.get(k, 0.0) + v
         else:
             loss = criterion(cropped, targets)
-        _backward_and_step(loss, trainable_params, optimizer, scaler, max_grad_norm=max_grad_norm)
+        norm, skipped = _backward_and_step(
+            loss, trainable_params, optimizer, scaler, max_grad_norm=max_grad_norm
+        )
+        gradients.record(norm, skipped)
 
-        total_loss += loss.item()
+        batch_loss = loss.item()
+        total_loss += batch_loss
         if (i + 1) % log_every_n_steps == 0:
-            progress_bar.set_postfix({"loss": loss.item()})
+            progress_bar.set_postfix(
+                loss=batch_loss, grad_norm=norm, skipped=len(gradients.skipped_steps)
+            )
 
     steps = len(dataloader)
     avg_loss = float(total_loss / steps)
     avg_comps = {k: float(v / steps) for k, v in comp_sums.items()} if comp_sums else None
-    return avg_loss, avg_comps
+    return avg_loss, avg_comps, gradients
 
 
 def _extract_prior_history(prior_timing: dict, start_epoch: int) -> list[dict]:
@@ -654,6 +705,7 @@ def _build_timing_summary(
     current_lr: float,
     avg_loss: float,
     avg_components: dict[str, float] | None,
+    gradients: _EpochGradients,
     epoch_history: list[dict],
 ) -> dict:
     epochs_ran = epochs_completed - start_epoch
@@ -665,15 +717,20 @@ def _build_timing_summary(
         if device.type == "cuda"
         else None
     )
+    summary = gradients.summary(config.training.max_grad_norm)
     entry: dict = {
         "epoch": epochs_completed,
         "lr": current_lr,
         "loss": avg_loss,
         "epoch_seconds": round(epoch_seconds, 4),
+        "gradients": summary,
+        "grad_norms": gradients.norms,
+        "skipped_update_steps": gradients.skipped_steps,
     }
     if avg_components is not None:
         entry["loss_components"] = {k: round(v, 6) for k, v in avg_components.items()}
     epoch_history.append(entry)
+    measured = [row["gradients"] for row in epoch_history if "gradients" in row]
     avg_epoch_sec = float(cumulative_train_seconds / max(1, len(epoch_history)))
 
     return {
@@ -697,6 +754,9 @@ def _build_timing_summary(
         "loss_function": str(config.training.loss),
         "last_loss": avg_loss,
         "last_loss_components": avg_components,
+        "last_gradients": summary,
+        "recorded_gradient_steps": sum(g["steps"] for g in measured),
+        "recorded_skipped_updates": sum(g["skipped_updates"] for g in measured),
         "epoch_history": epoch_history,
     }
 
@@ -945,7 +1005,7 @@ def train_loop(
         current_lr = _update_epoch_lr(model, optimizer, config.training, epoch + 1)
         print(f"Epoch [{epoch + 1}/{config.training.epochs}] lr={current_lr:.12g}")
 
-        avg_loss, avg_comps = _run_epoch(
+        avg_loss, avg_comps, gradients = _run_epoch(
             model,
             trainable_params,
             dataloader,
@@ -980,9 +1040,16 @@ def train_loop(
             current_lr=current_lr,
             avg_loss=avg_loss,
             avg_components=avg_comps,
+            gradients=gradients,
             epoch_history=epoch_history,
         )
         print(f"Epoch [{epoch + 1}/{config.training.epochs}] Average Loss: {avg_loss:.4f}")
+        stats = timing["last_gradients"]
+        print(
+            f"Gradient L2: mean={stats['grad_norm_mean']}, max={stats['grad_norm_max']}, "
+            f"nonfinite={stats['nonfinite_grad_norms']}, clipped={stats['clipped_steps']}, "
+            f"skipped_updates={stats['skipped_updates']}/{stats['steps']}"
+        )
         print(
             f"Epoch [{epoch + 1}/{config.training.epochs}] Timing: "
             f"{epoch_sec:.2f}s ({timing['samples_per_second']:.1f} samples/s, "

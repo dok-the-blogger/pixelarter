@@ -111,6 +111,24 @@ Every completed epoch also records wall-clock timing, throughput (`samples_per_s
 resumable `cumulative_train_seconds`, peak CUDA memory, and per-epoch history in both
 `latest_model.pth["timing"]` and `training_metrics.json`.
 
+The trainer records one global L2 gradient norm per batch after AMP unscaling
+and before clipping. Each row in `epoch_history` includes the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `grad_norms` | Norms in batch order. A non-finite norm is stored as `null`. |
+| `skipped_update_steps` | One-based batch numbers where Adam skipped the update, including AMP overflow. |
+| `gradients` | Summary with `steps`, `grad_norm_mean`, `grad_norm_max`, `nonfinite_grad_norms`, `clipped_steps` and `skipped_updates`. |
+
+The mean and maximum use finite norms only. Both are `null` when none are finite.
+`clipped_steps` counts finite norms above `training.max_grad_norm` and is zero
+when clipping is disabled. A clipped gradient can still produce an update.
+
+For a compact progress report, read `last_gradients` after each epoch. The totals
+`recorded_skipped_updates` and `recorded_gradient_steps` cover the epochs with
+measurements, including those restored by `--resume`. Older rows retain their
+original fields. Use the summary for remote status messages and keep the full
+batch history in the training artifacts.
 
 New checkpoints also preserve random state for sampling and degradation. Checkpoints from
 older runs resume with fresh randomness, and those containing a `Config` object require
