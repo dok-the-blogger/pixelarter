@@ -1,5 +1,6 @@
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Literal
 
 import yaml
@@ -121,6 +122,8 @@ class TrainingConfig:
     amp: Literal["auto", "bf16", "fp16", "off"] = "auto"
     max_grad_norm: float | None = 1.0
     stem_lr_mult: float | None = None
+    preservation_weight: float = 0.0
+    preservation_ring_mult: float = 1.0
 
     def __post_init__(self):
         if self.lr_schedule not in ("constant", "cosine"):
@@ -167,6 +170,9 @@ class TrainingConfig:
                 "training.max_grad_norm must be a finite positive number or None, "
                 f"got {self.max_grad_norm!r}"
             )
+        self._validate_unified_options()
+
+    def _validate_unified_options(self) -> None:
         if self.stem_lr_mult is not None and (
             isinstance(self.stem_lr_mult, bool)
             or not isinstance(self.stem_lr_mult, (int, float))
@@ -177,6 +183,15 @@ class TrainingConfig:
                 "training.stem_lr_mult must be a finite float in (0, 2.0] or None, "
                 f"got {self.stem_lr_mult!r}"
             )
+        for key in ("preservation_weight", "preservation_ring_mult"):
+            value = getattr(self, key)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                raise ValueError(f"training.{key} must be finite and non-negative")
 
 
 @dataclass
@@ -229,6 +244,9 @@ class DegradationConfig:
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 
 
+PRESERVATION_ARMS = {"control": 1.0, "strong": 2.0, "soft": 0.3}
+
+
 @dataclass
 class Config:
     dataset: DatasetConfig
@@ -236,6 +254,29 @@ class Config:
     model: ModelConfig
     training: TrainingConfig
     degradation: DegradationConfig = field(default_factory=DegradationConfig)
+
+    def __post_init__(self) -> None:
+        if self.training.preservation_weight and (
+            self.model.name != "unified_palette_cnn"
+            or self.model.head_type != "rgb"
+            or self.training.loss != "structural_v7"
+        ):
+            raise ValueError(
+                "preservation_weight requires unified_palette_cnn with RGB and structural_v7"
+            )
+
+    def with_preservation_arm(self, arm: str) -> "Config":
+        """Derive each independent trial from the same recipe, including for non-CLI runners."""
+        if arm not in PRESERVATION_ARMS or not self.training.preservation_weight:
+            raise ValueError("Select a known arm and a positive training.preservation_weight")
+        output = Path(self.training.save_dir)
+        training = replace(
+            self.training,
+            preservation_weight=0.0 if arm == "control" else self.training.preservation_weight,
+            preservation_ring_mult=PRESERVATION_ARMS[arm],
+            save_dir=str(output.with_name(f"{output.name}_{arm}")),
+        )
+        return replace(self, training=training)
 
 
 def load_config(path: str) -> Config:

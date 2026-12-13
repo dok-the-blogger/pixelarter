@@ -13,6 +13,7 @@ from pixelarter.lab.paired import (
 )
 from pixelarter.lab.registry import ModelEntry, ModelRegistry
 from pixelarter.lab.runner import LabRunner
+from pixelarter.lab.selective import selective_report
 from pixelarter.lab.server import DEFAULT_LAB_HOST, DEFAULT_LAB_PORT, serve_lab
 from pixelarter.lab.wild import import_wild_manifest
 
@@ -125,6 +126,11 @@ def cmd_lab_build(args: argparse.Namespace) -> None:
     print(json.dumps(stats.__dict__, ensure_ascii=False, indent=2))
 
 
+def cmd_lab_selective(args: argparse.Namespace) -> None:
+    report = selective_report(args.lab_dir, args.model_a, args.model_b)
+    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+
+
 def cmd_lab_serve(args: argparse.Namespace) -> None:
     serve_lab(
         Path(args.lab_dir),
@@ -204,6 +210,14 @@ def register_lab_subcommands(subparsers: argparse._SubParsersAction) -> None:
     bld.add_argument("--batch-size", type=int, default=16)
     bld.add_argument("--skip-idempotency", action="store_true")
     bld.set_defaults(func=cmd_lab_build)
+
+    selective = lab_sub.add_parser(
+        "selective", help="Score restoration and preservation from published Paired PNGs on CPU"
+    )
+    selective.add_argument("--lab-dir", type=Path, required=True)
+    selective.add_argument("--model-a", help="Alias A (default from lab-data.js)")
+    selective.add_argument("--model-b", help="Alias B (default from lab-data.js)")
+    selective.set_defaults(func=cmd_lab_selective)
 
     srv = lab_sub.add_parser(
         "serve", help="Run loopback HTTP server for live Python/CUDA Wild uploads"
