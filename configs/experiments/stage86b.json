@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "pixelarter_ref": "e7dc3cb847e56f25d1354e20c06e72abcee7590c",
+  "config": "configs/unified_palette_stage86b_train.yaml",
+  "config_sha256": "552ceb4a41430a1f59287b0e48309b3ed39a038f46afb1089b59722b5e3e5519",
+  "parent_sha256": "1c1f42bea2972430e15e267b585bedb11f3ac5b0a4dcec85820be57da043cab1",
+  "parent_bytes": 103300045,
+  "epochs": 8,
+  "arms": [
+    {
+      "name": "gaps0",
+      "args": [
+        "--stroke-arm",
+        "gaps",
+        "--stroke-loss-weight",
+        "0.0",
+        "--save-dir",
+        "run_gaps0"
+      ],
+      "output": "run_gaps0/latest_model.pth"
+    },
+    {
+      "name": "gaps03",
+      "args": [
+        "--stroke-arm",
+        "gaps",
+        "--stroke-loss-weight",
+        "0.03",
+        "--save-dir",
+        "run_gaps03"
+      ],
+      "output": "run_gaps03/latest_model.pth"
+    },
+    {
+      "name": "gaps08",
+      "args": [
+        "--stroke-arm",
+        "gaps",
+        "--stroke-loss-weight",
+        "0.08",
+        "--save-dir",
+        "run_gaps08"
+      ],
+      "output": "run_gaps08/latest_model.pth"
+    },
+    {
+      "name": "bi03",
+      "args": [
+        "--stroke-arm",
+        "bidirectional",
+        "--stroke-loss-weight",
+        "0.03",
+        "--save-dir",
+        "run_bi03"
+      ],
+      "output": "run_bi03/latest_model.pth"
+    }
+  ],
+  "match": [
+    {
+      "arms": [
+        "gaps0",
+        "gaps03",
+        "gaps08",
+        "bi03"
+      ],
+      "fields": [
+        "strokes.base_sha256",
+        "strokes.targets_sha256",
+        "strokes.gaps_sha256"
+      ]
+    },
+    {
+      "arms": [
+        "gaps0",
+        "gaps03",
+        "gaps08"
+      ],
+      "fields": [
+        "strokes.actual_sha256"
+      ]
+    }
+  ]
+}
