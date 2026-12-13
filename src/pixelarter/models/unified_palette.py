@@ -132,10 +132,18 @@ class UnifiedPaletteCNN(nn.Module):
             self.load_stem_weights(base_state)
 
     @staticmethod
-    def stem_lr_mult_for_epoch(epoch_1b: int) -> float:
+    def stem_lr_mult_for_epoch(epoch_1b: int, override: float | None = None) -> float:
+        if override is not None:
+            return float(override)
         return STEM_PHASE1_LR_MULT if epoch_1b <= STEM_PHASE1_END_EPOCH else STEM_PHASE2_LR_MULT
 
-    def build_optimizer_param_groups(self, base_lr: float, epoch_1b: int = 1) -> list[dict]:
+    def build_optimizer_param_groups(
+        self,
+        base_lr: float,
+        epoch_1b: int = 1,
+        *,
+        stem_lr_mult: float | None = None,
+    ) -> list[dict]:
         """Build 2-group Adam params: group 0 = bridge+tail (lr_mult=1.0), group 1 = stem."""
         stem_params: list[nn.Parameter] = []
         bridge_tail_params: list[nn.Parameter] = []
@@ -146,7 +154,7 @@ class UnifiedPaletteCNN(nn.Module):
                 stem_params.append(param)
             else:
                 bridge_tail_params.append(param)
-        stem_mult = self.stem_lr_mult_for_epoch(epoch_1b)
+        stem_mult = self.stem_lr_mult_for_epoch(epoch_1b, override=stem_lr_mult)
         groups: list[dict] = [
             {
                 "params": bridge_tail_params,
@@ -167,10 +175,15 @@ class UnifiedPaletteCNN(nn.Module):
         return groups
 
     def update_optimizer_lrs(
-        self, optimizer: torch.optim.Optimizer, base_lr: float, epoch_1b: int
+        self,
+        optimizer: torch.optim.Optimizer,
+        base_lr: float,
+        epoch_1b: int,
+        *,
+        stem_lr_mult: float | None = None,
     ) -> None:
-        """Update per-group learning rates according to the two-phase stem schedule."""
-        stem_mult = self.stem_lr_mult_for_epoch(epoch_1b)
+        """Update per-group learning rates according to override or two-phase stem schedule."""
+        stem_mult = self.stem_lr_mult_for_epoch(epoch_1b, override=stem_lr_mult)
         for group in optimizer.param_groups:
             if group.get("group_name") == "stem":
                 group["lr_mult"] = stem_mult

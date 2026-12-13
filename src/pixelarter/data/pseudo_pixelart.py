@@ -572,3 +572,212 @@ def apply_pseudo_pixelart_v2_defects(img: Image.Image) -> Image.Image:
         corrupted = fn2(corrupted)
     corrupted[locked_1px] = arr[locked_1px]
     return Image.fromarray(corrupted, mode="RGB")
+
+
+def detect_dither_zones(packed: np.ndarray) -> np.ndarray:
+    """Detect authentic 2x2 structural dithering zones (checkerboard / Bayer / 2D alternating).
+
+    Excludes isolated 1px dots, 1px horizontal/vertical strokes, and 1px diagonal contour lines
+    by requiring pixels to belong to an alternating 2x2 cell (`tl == br` & `tr == bl` & `tl != tr`)
+    and be connected to a core pixel with matching neighbors on both diagonal axes.
+    """
+    h, w = packed.shape
+    if h < 3 or w < 3:
+        return np.zeros((h, w), dtype=bool)
+
+    tl = packed[:-1, :-1]
+    tr = packed[:-1, 1:]
+    bl = packed[1:, :-1]
+    br = packed[1:, 1:]
+    alt_cell = (tl == br) & (tr == bl) & (tl != tr)
+    if not np.any(alt_cell):
+        return np.zeros((h, w), dtype=bool)
+
+    in_alt = np.zeros((h, w), dtype=bool)
+    in_alt[:-1, :-1] |= alt_cell
+    in_alt[:-1, 1:] |= alt_cell
+    in_alt[1:, :-1] |= alt_cell
+    in_alt[1:, 1:] |= alt_cell
+
+    pad = np.pad(packed, 1, mode="edge")
+    ul = pad[:-2, :-2]
+    ur = pad[:-2, 2:]
+    dl = pad[2:, :-2]
+    dr = pad[2:, 2:]
+    up = pad[:-2, 1:-1]
+    dn = pad[2:, 1:-1]
+    lt = pad[1:-1, :-2]
+    rt = pad[1:-1, 2:]
+    card_diff = (
+        (up != packed).astype(np.int8)
+        + (dn != packed).astype(np.int8)
+        + (lt != packed).astype(np.int8)
+        + (rt != packed).astype(np.int8)
+    )
+    both_diag = ((ul == packed) | (dr == packed)) & ((ur == packed) | (dl == packed))
+    core = in_alt & both_diag & (card_diff >= 3)
+    if not np.any(core):
+        return np.zeros((h, w), dtype=bool)
+
+    # 1-step 4-neighbor dilation restricted to alternating 2x2 cells captures patch corners/edges
+    c_pad = np.pad(core, 1, mode="constant", constant_values=False)
+    dilated = (
+        core
+        | c_pad[:-2, 1:-1]
+        | c_pad[2:, 1:-1]
+        | c_pad[1:-1, :-2]
+        | c_pad[1:-1, 2:]
+    )
+    return in_alt & dilated
+
+
+def apply_dither_to_gradient_mush(
+    arr: np.ndarray,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Replace authentic 2x2 dithering zones with smoothed/quantized gradient mush.
+
+    Teaches the restoration model to reconstruct true artistic dithering from AI/quasi-art
+    muddy intermediate gradients while strictly preserving isolated 1px accents.
+    """
+    h, w, _ = arr.shape
+    if h < 4 or w < 4:
+        return arr.copy()
+
+    orig_packed = _pack_rgb(arr)
+    orig_same8 = _same_8_neighbor_counts(orig_packed)
+    locked_1px = orig_same8 == 0
+    dither_mask = detect_dither_zones(orig_packed) & (~locked_1px)
+
+    if int(dither_mask.sum()) < 4:
+        if rng is None:
+            return apply_broken_dither_and_chatter(arr)
+        # Deterministic fallback when seeded rng is provided (e.g. benchmark synthesis)
+        out = arr.copy()
+        edge = (orig_same8 >= 1) & (orig_same8 <= 5) & (~locked_1px)
+        coords = np.argwhere(edge)
+        if len(coords) > 0:
+            p = np.pad(arr.astype(np.float32), ((1, 1), (1, 1), (0, 0)), mode="edge")
+            avg = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
+            sel = edge & (rng.random((h, w)) < 0.35)
+            blended = 0.40 * arr.astype(np.float32) + 0.60 * avg
+            out[sel] = np.clip(np.rint(blended[sel]), 0, 255).astype(np.uint8)
+        out[locked_1px] = arr[locked_1px]
+        return out
+
+    arr_f = arr.astype(np.float32)
+    pad = np.pad(arr_f, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    # 3x3 Gaussian-like kernel collapses 2x2 checkerboard into muddy intermediate tone
+    smooth = (
+        4.0 * arr_f
+        + 2.0 * (pad[:-2, 1:-1] + pad[2:, 1:-1] + pad[1:-1, :-2] + pad[1:-1, 2:])
+        + 1.0 * (pad[:-2, :-2] + pad[:-2, 2:] + pad[2:, :-2] + pad[2:, 2:])
+    ) / 16.0
+
+    # Optional second pass or coarse quantization for stronger gradient banding
+    r_val = float(rng.random()) if rng is not None else random.random()
+    if r_val < 0.45:
+        pad2 = np.pad(smooth, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        smooth = (
+            2.0 * smooth
+            + pad2[:-2, 1:-1]
+            + pad2[2:, 1:-1]
+            + pad2[1:-1, :-2]
+            + pad2[1:-1, 2:]
+        ) / 6.0
+
+    r_quant = float(rng.random()) if rng is not None else random.random()
+    if r_quant < 0.55:
+        step = float(int(rng.integers(10, 22)) if rng is not None else random.randint(10, 22))
+        smooth = np.rint(smooth / step) * step
+
+    alpha = float(rng.uniform(0.70, 1.0)) if rng is not None else random.uniform(0.70, 1.0)
+    mush = np.clip(np.rint((1.0 - alpha) * arr_f + alpha * smooth), 0, 255).astype(np.uint8)
+
+    out = arr.copy()
+    out[dither_mask] = mush[dither_mask]
+    out[locked_1px] = arr[locked_1px]
+    return out
+
+
+def apply_systemic_contour_defects(
+    arr: np.ndarray,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Synthesize denser systemic quasi-pixel-art contour flaws: L-doubles, jaggies, pillow-banding.
+
+    Strictly preserves isolated 1px accents (`orig_same8 == 0`).
+    """
+    h, w, _ = arr.shape
+    if h < 4 or w < 4:
+        return arr.copy()
+
+    out = arr.copy()
+    orig_packed = _pack_rgb(arr)
+    orig_same8 = _same_8_neighbor_counts(orig_packed)
+    locked_1px = orig_same8 == 0
+    dither_mask = detect_dither_zones(orig_packed)
+
+    pad = np.pad(arr, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    up, dn, lt, rt = pad[:-2, 1:-1], pad[2:, 1:-1], pad[1:-1, :-2], pad[1:-1, 2:]
+    p_pad = np.pad(orig_packed, 1, mode="edge")
+    pu, pd, pl, pr = p_pad[:-2, 1:-1], p_pad[2:, 1:-1], p_pad[1:-1, :-2], p_pad[1:-1, 2:]
+
+    # 1. Systemic 2px L-corner doubles along diagonal contours (excluding dither & 1px dots)
+    l_prob = float(rng.uniform(0.28, 0.52)) if rng is not None else random.uniform(0.28, 0.52)
+    for (pa, pb, col_a) in ((pu, pl, up), (pu, pr, up), (pd, pl, dn), (pd, pr, dn)):
+        cand = (pa == pb) & (orig_packed != pa) & (~locked_1px) & (~dither_mask)
+        if np.any(cand):
+            r_grid = rng.random((h, w)) if rng is not None else np.random.random((h, w))
+            hit = cand & (r_grid < l_prob)
+            out[hit] = col_a[hit]
+
+    # 2. Muddy 1px intermediate pillow-banding halo along remaining high-contrast edges
+    edge = (
+        ((pu != orig_packed) | (pd != orig_packed) | (pl != orig_packed) | (pr != orig_packed))
+        & (~locked_1px)
+        & (~dither_mask)
+    )
+    if np.any(edge):
+        nbr_avg = 0.25 * (
+            up.astype(np.float32)
+            + dn.astype(np.float32)
+            + lt.astype(np.float32)
+            + rt.astype(np.float32)
+        )
+        band_prob = float(rng.uniform(0.25, 0.45)) if rng is not None else random.uniform(0.25, 0.45)
+        band_alpha = float(rng.uniform(0.35, 0.62)) if rng is not None else random.uniform(0.35, 0.62)
+        r_band = rng.random((h, w)) if rng is not None else np.random.random((h, w))
+        hit_band = edge & (r_band < band_prob)
+        if np.any(hit_band):
+            blended = (1.0 - band_alpha) * out[hit_band].astype(np.float32) + band_alpha * nbr_avg[
+                hit_band
+            ]
+            out[hit_band] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+
+    out[locked_1px] = arr[locked_1px]
+    return out
+
+
+_OPERATORS_V3: tuple[tuple[float, Callable[[np.ndarray], np.ndarray]], ...] = (
+    (0.24, apply_dither_to_gradient_mush),
+    (0.24, apply_systemic_contour_defects),
+    (0.18, apply_anisotropic_contour_attractor),
+    (0.12, apply_l_doubles_and_jaggies),
+    (0.10, apply_flat_fill_neartone_dust),
+    (0.07, apply_muddy_banding),
+    (0.05, apply_cluster_encroach),
+)
+
+
+def apply_pseudo_pixelart_v3_defects(img: Image.Image) -> Image.Image:
+    """Synthesize Stage 8.4 quasi-pixel-art craft defects: dither mush, systemic contours, and dust."""
+    arr = np.asarray(img.convert("RGB"))
+    locked_1px = _same_8_neighbor_counts(_pack_rgb(arr)) == 0
+    idx1, fn1 = _pick_from_table(_OPERATORS_V3)
+    corrupted = fn1(arr)
+    if random.random() < 0.58:
+        _, fn2 = _pick_from_table(_OPERATORS_V3, exclude_idx=idx1)
+        corrupted = fn2(corrupted)
+    corrupted[locked_1px] = arr[locked_1px]
+    return Image.fromarray(corrupted, mode="RGB")

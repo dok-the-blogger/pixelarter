@@ -14,6 +14,18 @@ class DatasetConfig:
     source_format: Literal["auto", "pixelart", "raster"] = "auto"
     pixelart_cache_mib: int = 512
     manifest_path: str | None = None
+    art_v4_pool_prob: float = 0.35
+
+    def __post_init__(self):
+        if (
+            isinstance(self.art_v4_pool_prob, bool)
+            or not isinstance(self.art_v4_pool_prob, (int, float))
+            or not math.isfinite(self.art_v4_pool_prob)
+            or not 0.0 <= self.art_v4_pool_prob <= 1.0
+        ):
+            raise ValueError(
+                f"dataset.art_v4_pool_prob must be a finite float in [0, 1], got {self.art_v4_pool_prob!r}"
+            )
 
 
 @dataclass
@@ -96,6 +108,7 @@ class TrainingConfig:
         "structural_v4",
         "structural_v5",
         "structural_v6",
+        "structural_v7",
     ] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
@@ -107,6 +120,7 @@ class TrainingConfig:
     tail_init_weights: str | None = None
     amp: Literal["auto", "bf16", "fp16", "off"] = "auto"
     max_grad_norm: float | None = 1.0
+    stem_lr_mult: float | None = None
 
     def __post_init__(self):
         if self.lr_schedule not in ("constant", "cosine"):
@@ -126,6 +140,7 @@ class TrainingConfig:
             "structural_v4",
             "structural_v5",
             "structural_v6",
+            "structural_v7",
         ):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
@@ -151,6 +166,16 @@ class TrainingConfig:
             raise ValueError(
                 "training.max_grad_norm must be a finite positive number or None, "
                 f"got {self.max_grad_norm!r}"
+            )
+        if self.stem_lr_mult is not None and (
+            isinstance(self.stem_lr_mult, bool)
+            or not isinstance(self.stem_lr_mult, (int, float))
+            or not math.isfinite(self.stem_lr_mult)
+            or not 0.0 < self.stem_lr_mult <= 2.0
+        ):
+            raise ValueError(
+                "training.stem_lr_mult must be a finite float in (0, 2.0] or None, "
+                f"got {self.stem_lr_mult!r}"
             )
 
 
@@ -179,6 +204,7 @@ class DegradationConfig:
         "pass2_palette_v2",
         "pass2_palette_v3",
         "unified_art_v1",
+        "unified_art_v2",
     ] = "baseline"
 
     def __post_init__(self):
@@ -198,6 +224,7 @@ class DegradationConfig:
             "pass2_palette_v2",
             "pass2_palette_v3",
             "unified_art_v1",
+            "unified_art_v2",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 

@@ -15,8 +15,16 @@ import numpy as np
 from PIL import Image, ImageFilter
 
 from pixelarter.calib43.evaluator import select_works as select_calib43_works
+from pixelarter.calib43_quasi.degradations import (
+    _quasi_grid_3x_medoid,
+    _rng_for as _quasi_rng_for,
+)
 from pixelarter.calib45.evaluator import CASES as CALIB_CASES
 from pixelarter.calib45.evaluator import load_works as load_calib45_works
+from pixelarter.data.pseudo_pixelart import (
+    apply_dither_to_gradient_mush,
+    apply_systemic_contour_defects,
+)
 from pixelarter.formats.pixelart import load_pixelart
 from pixelarter.lab.registry import atomic_write_json, sha256_file
 from pixelarter.palette.registry import builtin_palette
@@ -48,6 +56,19 @@ DEFAULT_COMPACT_CASES: tuple[str, ...] = (
     "blur05_jpeg70_420",
 )
 
+# Stage 8.4 quasi-pixel-art focused benchmark cases (clean, moderate JPEG, light blur, quasi-grid, dither mush, contours).
+QUASI_ART_CASES: tuple[str, ...] = (
+    "clean",
+    "jpeg80_420",
+    "blur035",
+    "quasi_grid_3x_medoid",
+    "dither_mush",
+    "contour_craft",
+)
+
+ALL_PAIRED_CASES: tuple[str, ...] = tuple(dict.fromkeys((*CALIB_CASES, *QUASI_ART_CASES)))
+QUASI_ART_SEED_VERSION = "calib_art_quasi_v1"
+
 
 def _jpeg_roundtrip(img: Image.Image, quality: int, subsampling: int) -> Image.Image:
     buf = io.BytesIO()
@@ -57,7 +78,7 @@ def _jpeg_roundtrip(img: Image.Image, quality: int, subsampling: int) -> Image.I
         return decoded.convert("RGB")
 
 
-def _synthesize_paired_case(rgb_img: Image.Image, case: str) -> np.ndarray:
+def _synthesize_paired_case(rgb_img: Image.Image, case: str, *, work_id: str = "") -> np.ndarray:
     w, h = rgb_img.size
     if case == "clean":
         out = rgb_img
@@ -75,8 +96,12 @@ def _synthesize_paired_case(rgb_img: Image.Image, case: str) -> np.ndarray:
         ).resize((w, h), resample=Image.Resampling.BILINEAR)
     elif case == "jpeg70_420":
         out = _jpeg_roundtrip(rgb_img, quality=70, subsampling=2)
+    elif case == "jpeg80_420":
+        out = _jpeg_roundtrip(rgb_img, quality=80, subsampling=2)
     elif case == "jpeg80_444":
         out = _jpeg_roundtrip(rgb_img, quality=80, subsampling=0)
+    elif case == "blur035":
+        out = rgb_img.filter(ImageFilter.GaussianBlur(radius=0.35))
     elif case == "blur05":
         out = rgb_img.filter(ImageFilter.GaussianBlur(radius=0.5))
     elif case == "blur08":
@@ -85,6 +110,18 @@ def _synthesize_paired_case(rgb_img: Image.Image, case: str) -> np.ndarray:
         out = _jpeg_roundtrip(
             rgb_img.filter(ImageFilter.GaussianBlur(radius=0.5)), quality=70, subsampling=2
         )
+    elif case == "quasi_grid_3x_medoid":
+        arr = np.ascontiguousarray(np.array(rgb_img.convert("RGB"), dtype=np.uint8))
+        rng = _quasi_rng_for(QUASI_ART_SEED_VERSION, work_id, case)
+        return np.ascontiguousarray(_quasi_grid_3x_medoid(arr, rng), dtype=np.uint8)
+    elif case == "dither_mush":
+        arr = np.ascontiguousarray(np.array(rgb_img.convert("RGB"), dtype=np.uint8))
+        rng = _quasi_rng_for(QUASI_ART_SEED_VERSION, work_id, case)
+        return np.ascontiguousarray(apply_dither_to_gradient_mush(arr, rng=rng), dtype=np.uint8)
+    elif case == "contour_craft":
+        arr = np.ascontiguousarray(np.array(rgb_img.convert("RGB"), dtype=np.uint8))
+        rng = _quasi_rng_for(QUASI_ART_SEED_VERSION, work_id, case)
+        return np.ascontiguousarray(apply_systemic_contour_defects(arr, rng=rng), dtype=np.uint8)
     else:
         raise ValueError(f"Unknown paired benchmark case: {case!r}")
     return np.ascontiguousarray(np.array(out.convert("RGB"), dtype=np.uint8))
@@ -138,7 +175,7 @@ def load_pixelart_dir_works(
                 opaque_palette.append(list(bytes.fromhex(hex6)))
 
         rgb_img = Image.fromarray(rgba[:, :, :3], mode="RGB")
-        inputs = {case: _synthesize_paired_case(rgb_img, case) for case in cases}
+        inputs = {case: _synthesize_paired_case(rgb_img, case, work_id=work_id) for case in cases}
         palette = np.array(opaque_palette, dtype=np.int32)
         info = {
             "id": work_id,
@@ -239,9 +276,9 @@ def write_paired_suite_manifest(
     cases: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Create a verified `paired_suite.json` pointing to a calib43/calib45 reference archive."""
-    if benchmark not in ("calib43", "calib45", "calib_art"):
+    if benchmark not in ("calib43", "calib45", "calib_art", "calib_art_quasi"):
         raise ValueError(f"Unsupported paired benchmark: {benchmark!r}")
-    if preset not in ("compact", "full"):
+    if preset not in ("compact", "full", "quasi_art"):
         raise ValueError(f"Unsupported paired preset: {preset!r}")
 
     resolved_archive = Path(archive_path)
@@ -258,13 +295,15 @@ def write_paired_suite_manifest(
 
     if cases is not None:
         selected_cases = list(cases)
+    elif preset == "quasi_art" or benchmark == "calib_art_quasi":
+        selected_cases = list(QUASI_ART_CASES)
     elif preset == "compact":
         selected_cases = list(DEFAULT_COMPACT_CASES)
     else:
         selected_cases = list(CALIB_CASES)
 
     for case in selected_cases:
-        if case not in CALIB_CASES:
+        if case not in ALL_PAIRED_CASES:
             raise ValueError(f"Unknown paired benchmark case: {case!r}")
 
     manifest: dict[str, Any] = {
@@ -289,11 +328,12 @@ def load_paired_suite(suite_path: Path) -> tuple[str, str, list[dict[str, Any]]]
     suite_path = Path(suite_path)
     spec = json.loads(suite_path.read_text(encoding="utf-8"))
     benchmark = str(spec.get("benchmark", "calib43"))
-    if benchmark not in ("calib43", "calib45", "calib_art"):
+    if benchmark not in ("calib43", "calib45", "calib_art", "calib_art_quasi"):
         raise ValueError(f"Unsupported paired benchmark: {benchmark!r}")
 
-    requested_cases = spec.get("cases") or list(CALIB_CASES)
-    invalid_cases = [c for c in requested_cases if c not in CALIB_CASES]
+    default_cases = QUASI_ART_CASES if benchmark == "calib_art_quasi" else CALIB_CASES
+    requested_cases = spec.get("cases") or list(default_cases)
+    invalid_cases = [c for c in requested_cases if c not in ALL_PAIRED_CASES]
     if invalid_cases:
         raise ValueError(f"Unknown paired cases: {invalid_cases}")
 
@@ -339,3 +379,47 @@ def load_paired_suite(suite_path: Path) -> tuple[str, str, list[dict[str, Any]]]
         )
 
     return benchmark, benchmark_sha, paired_works
+
+
+def write_paired_dir_suite_manifest(
+    works_dir: Path,
+    output_manifest_path: Path,
+    *,
+    benchmark: str = "calib_art_quasi",
+    preset: str = "quasi_art",
+    work_ids: list[str] | tuple[str, ...] | None = None,
+    cases: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Create a `paired_suite.json` pointing to a local directory of `.pixelart` works."""
+    if benchmark not in ("calib_art", "calib_art_quasi"):
+        raise ValueError(f"Unsupported directory paired benchmark: {benchmark!r}")
+    if preset not in ("compact", "full", "quasi_art"):
+        raise ValueError(f"Unsupported paired preset: {preset!r}")
+
+    resolved_dir = Path(works_dir)
+    if not resolved_dir.is_dir():
+        raise FileNotFoundError(f"Paired works directory not found: {resolved_dir}")
+
+    if cases is not None:
+        selected_cases = list(cases)
+    elif preset == "quasi_art" or benchmark == "calib_art_quasi":
+        selected_cases = list(QUASI_ART_CASES)
+    elif preset == "compact":
+        selected_cases = list(DEFAULT_COMPACT_CASES)
+    else:
+        selected_cases = list(CALIB_CASES)
+
+    for case in selected_cases:
+        if case not in ALL_PAIRED_CASES:
+            raise ValueError(f"Unknown paired benchmark case: {case!r}")
+
+    manifest: dict[str, Any] = {
+        "schema_version": PAIRED_SUITE_SCHEMA_VERSION,
+        "benchmark": benchmark,
+        "preset": preset,
+        "works_dir": str(resolved_dir),
+        "cases": selected_cases,
+        "work_ids": list(work_ids) if work_ids is not None else [],
+    }
+    atomic_write_json(output_manifest_path, manifest)
+    return manifest

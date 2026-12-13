@@ -6,7 +6,11 @@ import argparse
 import json
 from pathlib import Path
 
-from pixelarter.lab.paired import load_paired_suite, write_paired_suite_manifest
+from pixelarter.lab.paired import (
+    load_paired_suite,
+    write_paired_dir_suite_manifest,
+    write_paired_suite_manifest,
+)
 from pixelarter.lab.registry import ModelEntry, ModelRegistry
 from pixelarter.lab.runner import LabRunner
 from pixelarter.lab.server import DEFAULT_LAB_HOST, DEFAULT_LAB_PORT, serve_lab
@@ -58,12 +62,22 @@ def cmd_lab_import_wild(args: argparse.Namespace) -> None:
 def cmd_lab_import_paired(args: argparse.Namespace) -> None:
     lab_dir = Path(args.lab_dir)
     out_path = lab_dir / "paired_suite.json"
-    manifest = write_paired_suite_manifest(
-        Path(args.archive),
-        out_path,
-        benchmark=args.benchmark,
-        preset=args.preset,
-    )
+    if args.works_dir is not None:
+        manifest = write_paired_dir_suite_manifest(
+            Path(args.works_dir),
+            out_path,
+            benchmark=args.benchmark,
+            preset=args.preset,
+        )
+    elif args.archive is not None:
+        manifest = write_paired_suite_manifest(
+            Path(args.archive),
+            out_path,
+            benchmark=args.benchmark,
+            preset=args.preset,
+        )
+    else:
+        raise ValueError("Provide either --archive or --works-dir")
     print(
         f"Configured paired suite ({manifest['benchmark']}, preset={manifest['preset']}, "
         f"{len(manifest['work_ids']) or 'all'} works × {len(manifest['cases'])} cases) in {out_path}"
@@ -169,9 +183,14 @@ def register_lab_subcommands(subparsers: argparse._SubParsersAction) -> None:
         "import-paired", help="Create lab/paired_suite.json pointing to a calib43/calib45 archive"
     )
     imp_p.add_argument("--lab-dir", type=Path, required=True)
-    imp_p.add_argument("--archive", type=Path, required=True)
-    imp_p.add_argument("--benchmark", choices=("calib43", "calib45"), default="calib43")
-    imp_p.add_argument("--preset", choices=("compact", "full"), default="compact")
+    imp_p.add_argument("--archive", type=Path, default=None)
+    imp_p.add_argument("--works-dir", type=Path, default=None)
+    imp_p.add_argument(
+        "--benchmark",
+        choices=("calib43", "calib45", "calib_art", "calib_art_quasi"),
+        default="calib43",
+    )
+    imp_p.add_argument("--preset", choices=("compact", "full", "quasi_art"), default="compact")
     imp_p.set_defaults(func=cmd_lab_import_paired)
 
     bld = lab_sub.add_parser(

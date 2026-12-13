@@ -22,6 +22,7 @@ from .structural_loss import (
     HybridStructuralPixelartLoss,
     PaletteRefinerLoss,
     StructuralPixelartLoss,
+    UnifiedArtDitherLoss,
     UnifiedContourArtLoss,
 )
 from .teacher_cache import (
@@ -324,6 +325,9 @@ def _build_criterion(
     if config.training.loss == "structural_v6":
         structural = UnifiedContourArtLoss().to(device)
         return structural, structural
+    if config.training.loss == "structural_v7":
+        structural = UnifiedArtDitherLoss().to(device)
+        return structural, structural
     if config.training.loss == "l1":
         return nn.L1Loss(), None
     return nn.MSELoss(), None
@@ -484,7 +488,12 @@ def _update_epoch_lr(
     )
     update_lrs = getattr(model, "update_optimizer_lrs", None)
     if callable(update_lrs):
-        update_lrs(optimizer, base_lr, epoch_1b)
+        update_lrs(
+            optimizer,
+            base_lr,
+            epoch_1b,
+            stem_lr_mult=getattr(training, "stem_lr_mult", None),
+        )
     elif training.lr_schedule == "cosine":
         for group in optimizer.param_groups:
             group["lr"] = base_lr
@@ -492,11 +501,15 @@ def _update_epoch_lr(
 
 
 def _build_optimizer(
-    model: nn.Module, trainable_params: list[nn.Parameter], lr: float
+    model: nn.Module,
+    trainable_params: list[nn.Parameter],
+    lr: float,
+    *,
+    stem_lr_mult: float | None = None,
 ) -> torch.optim.Adam:
     build_groups = getattr(model, "build_optimizer_param_groups", None)
     if callable(build_groups):
-        return torch.optim.Adam(build_groups(lr, epoch_1b=1))
+        return torch.optim.Adam(build_groups(lr, epoch_1b=1, stem_lr_mult=stem_lr_mult))
     return torch.optim.Adam(trainable_params, lr=lr)
 
 
@@ -877,7 +890,12 @@ def train_loop(
     model, trainable_params, teacher_cache = _prepare_model_and_params(
         config, device, seed, resume_from, resolved_init, resolved_tail_init
     )
-    optimizer = _build_optimizer(model, trainable_params, config.training.lr)
+    optimizer = _build_optimizer(
+        model,
+        trainable_params,
+        config.training.lr,
+        stem_lr_mult=getattr(config.training, "stem_lr_mult", None),
+    )
     criterion, structural_criterion = _build_criterion(config, device)
     checkpoint_path = Path(config.training.save_dir) / LATEST_CHECKPOINT
     start_epoch, prior_timing, saved_training, scaler_state = _prepare_resume(
