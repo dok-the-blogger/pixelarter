@@ -9,6 +9,7 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.resources import files
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +27,12 @@ from pixelarter.lab.cache import (
     RawPredKey,
     TwoLevelCache,
     hash_rgb_bytes,
+    project_to_palette,
 )
 from pixelarter.lab.metrics import (
     PairedTagSet,
     paired_ab_breakdown,
     paired_single_pixel_summary,
-    paired_vs_nearest_palette,
     wild_ab_diff,
     wild_model_metrics,
     worst_window_hotspot,
@@ -129,9 +130,7 @@ def _tiled_infer(
 ) -> np.ndarray:
     infer_full = getattr(model, "infer_full_canvas", None)
     if callable(infer_full):
-        return infer_full(
-            image, window=window, target=target, device=device, batch_size=batch_size
-        )
+        return infer_full(image, window=window, target=target, device=device, batch_size=batch_size)
     height, width = image.shape[:2]
     use_global = bool(getattr(model, "uses_global_canvas_palette", False))
     global_pal = extract_global_canvas_palette(image) if use_global else None
@@ -150,9 +149,7 @@ def _tiled_infer(
         tiles = torch.stack([tensor[:, y : y + window, x : x + window] for y, x in batch]).to(
             device
         )
-        preds = (
-            model(tiles, global_palette=global_pal).cpu() if use_global else model(tiles).cpu()
-        )
+        preds = model(tiles, global_palette=global_pal).cpu() if use_global else model(tiles).cpu()
         top = (preds.shape[-2] - target) // 2
         left = (preds.shape[-1] - target) // 2
         for pred, (y, x) in zip(preds, batch, strict=True):
@@ -298,6 +295,7 @@ class LabRunner:
             window=entry.input_size,
             target=entry.target_size,
             polish_strength=entry.polish_strength,
+            batch_size=self.batch_size,
         )
 
         def _compute() -> np.ndarray:
@@ -558,12 +556,19 @@ class LabRunner:
         vis = target_rgba[:, :, 3] != 0
         palette = np.asarray(work["palette_rgb"], dtype=np.uint8)
         target_pal_size = max(1, len(palette))
+        visible_pixels = int(np.count_nonzero(vis))
         ui_cases: dict[str, Any] = {}
 
         for case_name, input_rgb_raw in work["inputs"].items():
             input_rgb = np.asarray(input_rgb_raw, dtype=np.uint8)
             case_models: dict[str, Any] = {}
             preds: dict[str, np.ndarray] = {}
+            # The nearest-color reference depends on the input, never on the model.
+            nearest = project_to_palette(input_rgb, palette, vis)
+            nearest_ok = np.all(nearest == target_rgb, axis=-1) & vis
+            nearest_hits = int(np.count_nonzero(nearest_ok))
+            correct: dict[str, np.ndarray] = {}
+            hits: dict[str, int] = {}
             for entry in registry.models:
                 raw_rgb, proj = self.infer_cached(
                     entry,
@@ -577,14 +582,16 @@ class LabRunner:
                 raw_unique = _unique_rgb_count(raw_rgb[vis])
                 bloat_totals[entry.alias].append((raw_unique - target_pal_size) / target_pal_size)
 
-                matched = int((np.all(proj == target_rgb, axis=-1) & vis).sum())
-                acc = 100.0 * matched / max(1, int(vis.sum()))
+                ok = np.all(proj == target_rgb, axis=-1) & vis
+                correct[entry.alias] = ok
+                hits[entry.alias] = int(np.count_nonzero(ok))
+                acc = 100.0 * hits[entry.alias] / max(1, visible_pixels)
                 totals[entry.alias].setdefault(case_name, []).append(acc)
 
-                np_cmp = paired_vs_nearest_palette(proj, input_rgb, target_rgb, palette, vis)
-                np_totals[entry.alias]["visible_pixels"] += np_cmp["visible_pixels"]
-                np_totals[entry.alias]["a_right_b_wrong"] += np_cmp["a_right_b_wrong"]
-                np_totals[entry.alias]["a_wrong_b_right"] += np_cmp["a_wrong_b_right"]
+                common = int(np.count_nonzero(nearest_ok & ok))
+                np_totals[entry.alias]["visible_pixels"] += visible_pixels
+                np_totals[entry.alias]["a_right_b_wrong"] += nearest_hits - common
+                np_totals[entry.alias]["a_wrong_b_right"] += hits[entry.alias] - common
 
                 px1 = paired_single_pixel_summary(proj, target_rgb, vis)
                 px1_totals[entry.alias]["authorial_1px_total"] += int(
@@ -609,11 +616,7 @@ class LabRunner:
                 for k in ab_totals:
                     ab_totals[k] += ab_case[k]
                 if ab_case["a_right_b_wrong"] > 0:
-                    reg_mask = (
-                        vis
-                        & np.all(preds[alias_a] == target_rgb, axis=-1)
-                        & (~np.all(preds[alias_b] == target_rgb, axis=-1))
-                    )
+                    reg_mask = correct[alias_a] & ~correct[alias_b]
                     hs = worst_window_hotspot(reg_mask, window=32)
                     crop_name = _save_crop_png(
                         preds[alias_b],
@@ -636,23 +639,23 @@ class LabRunner:
                         }
                     )
 
-            aliases = list(preds.keys())
-            for cand_a in aliases:
-                for cand_b in aliases:
-                    if cand_a == cand_b:
-                        continue
-                    pair_cmp = paired_ab_breakdown(preds[cand_a], preds[cand_b], target_rgb, vis)
-                    if pair_cmp["a_right_b_wrong"] > 0 or pair_cmp["a_wrong_b_right"] > 0:
-                        pair_regressions.setdefault(f"{cand_a}->{cand_b}", []).append(
-                            {
-                                "work_id": work_id,
-                                "title": work.get("title", work_id),
-                                "case": case_name,
-                                "a_right_b_wrong": pair_cmp["a_right_b_wrong"],
-                                "a_wrong_b_right": pair_cmp["a_wrong_b_right"],
-                                "visible_pixels": pair_cmp["visible_pixels"],
-                            }
-                        )
+            # Each direction needs only its exclusive hits. Full RGB comparisons
+            # (including both-wrong colors) are reserved for the active A/B pair.
+            for a, b in combinations(correct, 2):
+                common = int(np.count_nonzero(correct[a] & correct[b]))
+                if hits[a] == hits[b] == common:
+                    continue
+                for left, right in ((a, b), (b, a)):
+                    pair_regressions.setdefault(f"{left}->{right}", []).append(
+                        {
+                            "work_id": work_id,
+                            "title": work.get("title", work_id),
+                            "case": case_name,
+                            "a_right_b_wrong": hits[left] - common,
+                            "a_wrong_b_right": hits[right] - common,
+                            "visible_pixels": visible_pixels,
+                        }
+                    )
 
             ui_cases[case_name] = {
                 "input": _png_data_uri(input_rgb),
@@ -938,9 +941,7 @@ class LabRunner:
         }
 
         template_html = (
-            files("pixelarter.lab")
-            .joinpath("templates/lab-index.html")
-            .read_text(encoding="utf-8")
+            files("pixelarter.lab").joinpath("templates/lab-index.html").read_text(encoding="utf-8")
         )
         data_js = (
             "window.__PIXELARTER_LAB_DATA__ = "

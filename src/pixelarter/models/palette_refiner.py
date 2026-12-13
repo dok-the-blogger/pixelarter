@@ -1,4 +1,5 @@
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -8,22 +9,23 @@ import torch.nn.functional as F
 
 from .gated_residual import GatedResidualBlock
 
-# 26 integer offsets of the 3x3x3 L_inf <= 1 cube (excluding (0, 0, 0)).
-# Suppresses +/-1 LSB Pass-1 float wobble across all 3 RGB channels while
-# keeping every authorial palette step with L_inf >= 2 (including dRGB = 2..4
-# dense 8-bit isometric ramps) as an exact, un-averaged modal peak.
-_LINF1_OFFSETS: tuple[tuple[int, int, int], ...] = tuple(
-    (dr, dg, db)
-    for dr in (-1, 0, 1)
-    for dg in (-1, 0, 1)
-    for db in (-1, 0, 1)
-    if dr != 0 or dg != 0 or db != 0
+# Packed offsets are safe only in the interior. For example, blue=255 must
+# never roll into green+1. The first peak to claim a color wins every tie.
+_CUBE_OFFSETS = tuple(
+    (r << 16) + (g << 8) + b for r in (-1, 0, 1) for g in (-1, 0, 1) for b in (-1, 0, 1)
 )
 
-_ALL27_OFFSETS: tuple[tuple[int, int, int], ...] = (
-    (0, 0, 0),
-    *_LINF1_OFFSETS,
-)
+
+def _cube_keys(key: int) -> Iterator[int]:
+    r, g, b = key >> 16, (key >> 8) & 255, key & 255
+    if 0 < r < 255 and 0 < g < 255 and 0 < b < 255:
+        for delta in _CUBE_OFFSETS:
+            yield key + delta
+    else:
+        for nr in range(max(0, r - 1), min(256, r + 2)):
+            for ng in range(max(0, g - 1), min(256, g + 2)):
+                for nb in range(max(0, b - 1), min(256, b + 2)):
+                    yield (nr << 16) | (ng << 8) | nb
 
 
 def _build_flatness_weight_lut() -> np.ndarray:
@@ -151,6 +153,7 @@ def _compute_exact_rgb_peaks_hwc(
     *,
     max_peaks: int,
     max_scan: int,
+    cube_owner: dict[int, int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Compute 4-neighbor plateau-weighted 24-bit RGB histogram and greedy L_inf <= 1 Peak NMS.
@@ -159,11 +162,16 @@ def _compute_exact_rgb_peaks_hwc(
         peak_keys (P,), peak_masses (P,), peak_conf (P,),
         uniq_k (U,), uniq_masses (U,), flat_keys (N,), flat_w_int (N,)
     """
-    padded = np.pad(u8, ((1, 1), (1, 1), (0, 0)), mode="edge")
-    du = np.max(np.abs(u8 - padded[:-2, 1:-1]), axis=2)
-    dd = np.max(np.abs(u8 - padded[2:, 1:-1]), axis=2)
-    dl = np.max(np.abs(u8 - padded[1:-1, :-2]), axis=2)
-    dr = np.max(np.abs(u8 - padded[1:-1, 2:]), axis=2)
+    # Adjacent pixels see the same distance in opposite directions. Leave
+    # zero at the outer edges to match the repeated-edge padding.
+    h, w = u8.shape[:2]
+    vertical = np.zeros((h + 1, w), dtype=np.int32)
+    horizontal = np.zeros((h, w + 1), dtype=np.int32)
+    for axis, out in ((0, vertical[1:-1]), (1, horizontal[:, 1:-1])):
+        diff = np.abs(np.diff(u8, axis=axis))
+        out[:] = np.maximum(np.maximum(diff[..., 0], diff[..., 1]), diff[..., 2])
+    du, dd = vertical[:-1], vertical[1:]
+    dl, dr = horizontal[:, :-1], horizontal[:, 1:]
     max_nbr = np.maximum(np.maximum(du, dd), np.maximum(dl, dr))
     same_cnt = (
         (du <= 1).astype(np.int32)
@@ -184,30 +192,23 @@ def _compute_exact_rgb_peaks_hwc(
     if len(order) > max_scan:
         order = order[:max_scan]
 
-    accepted_owner: dict[int, int] = {}
+    # Index only accepted peaks. A suppressed color contributes mass but
+    # cannot suppress another color. Keep scanning after reaching max_peaks.
+    owners = {} if cube_owner is None else cube_owner
     peak_keys_list: list[int] = []
     peak_masses_list: list[int] = []
-
     for idx in order:
         k = int(uniq_k[idx])
         m = int(uniq_masses[idx])
-        r = (k >> 16) & 255
-        g = (k >> 8) & 255
-        b = k & 255
-        best_p = -1
-        for dr_o, dg_o, db_o in _LINF1_OFFSETS:
-            nr, ng, nb = r + dr_o, g + dg_o, b + db_o
-            if 0 <= nr <= 255 and 0 <= ng <= 255 and 0 <= nb <= 255:
-                p_idx = accepted_owner.get((nr << 16) | (ng << 8) | nb, -1)
-                if p_idx != -1 and (best_p == -1 or p_idx < best_p):
-                    best_p = p_idx
-        if best_p != -1:
-            peak_masses_list[best_p] += m
+        owner = owners.get(k)
+        if owner is not None:
+            peak_masses_list[owner] += m
         elif len(peak_keys_list) < max_peaks:
-            p_idx = len(peak_keys_list)
-            accepted_owner[k] = p_idx
+            index = len(peak_keys_list)
             peak_keys_list.append(k)
             peak_masses_list.append(m)
+            for neighbor in _cube_keys(k):
+                owners.setdefault(neighbor, index)
 
     peak_keys = np.asarray(peak_keys_list, dtype=np.int32)
     peak_masses = np.asarray(peak_masses_list, dtype=np.int64)
@@ -244,20 +245,11 @@ def extract_global_canvas_palette(
     without averaging adjacent ramp shades) while preserving every dRGB >= 2 palette step.
     """
     u8, _ = _to_hwc_u8_and_f32(canvas)
+    cube_owner: dict[int, int] = {}
     peak_keys, peak_masses, peak_conf, _, _, _, _ = _compute_exact_rgb_peaks_hwc(
-        u8, max_peaks=max_peaks, max_scan=max_scan
+        u8, max_peaks=max_peaks, max_scan=max_scan, cube_owner=cube_owner
     )
     peak_rgb = _keys_to_rgb_f32(peak_keys)
-
-    # Map every cell of each accepted peak's 3x3x3 L_inf<=1 cube to the strongest owning peak.
-    cube_owner: dict[int, int] = {}
-    for p_idx in range(len(peak_keys) - 1, -1, -1):
-        k = int(peak_keys[p_idx])
-        r, g, b = (k >> 16) & 255, (k >> 8) & 255, k & 255
-        for dr_o, dg_o, db_o in _ALL27_OFFSETS:
-            nr, ng, nb = r + dr_o, g + dg_o, b + db_o
-            if 0 <= nr <= 255 and 0 <= ng <= 255 and 0 <= nb <= 255:
-                cube_owner[(nr << 16) | (ng << 8) | nb] = p_idx
 
     return GlobalCanvasPalette(
         peak_keys=peak_keys,
@@ -266,14 +258,6 @@ def extract_global_canvas_palette(
         peak_conf=peak_conf,
         cube_owner=cube_owner,
     )
-
-
-def _mark_cube_covered(covered: set[int], key24: int) -> None:
-    r, g, b = (key24 >> 16) & 255, (key24 >> 8) & 255, key24 & 255
-    for dr_o, dg_o, db_o in _ALL27_OFFSETS:
-        nr, ng, nb = r + dr_o, g + dg_o, b + db_o
-        if 0 <= nr <= 255 and 0 <= ng <= 255 and 0 <= nb <= 255:
-            covered.add((nr << 16) | (ng << 8) | nb)
 
 
 def _append_global_anchors(
@@ -310,7 +294,7 @@ def _append_global_anchors(
         sup_val = int(tile_sup[g_idx])
         l_conf = min(1.0, math.log1p(float(sup_val)) / max_local_log) if sup_val > 0 else 0.0
         anchors.append((float(rgb_g[0]), float(rgb_g[1]), float(rgb_g[2]), g_conf, l_conf))
-        _mark_cube_covered(covered_cube, gk)
+        covered_cube.update(_cube_keys(gk))
 
 
 def _collect_stage82_anchors(
@@ -331,6 +315,7 @@ def _collect_stage82_anchors(
         )
 
     cube_lookup = global_palette.cube_owner if global_palette is not None else None
+    # Local peaks have already passed the same radius-one suppression.
     for lk_val, l_conf_val in zip(local_keys.tolist(), local_confs.tolist(), strict=True):
         if len(anchors) >= k_anchors:
             break
@@ -348,7 +333,6 @@ def _collect_stage82_anchors(
                 float(l_conf_val),
             )
         )
-        _mark_cube_covered(covered_cube, lk)
 
     if not anchors:
         anchors.append((0.0, 0.0, 0.0, 0.0, 0.0))
@@ -389,7 +373,14 @@ def build_single_tile_stage82_palette(
         max(1e-8, math.log1p(float(local_masses.max()))) if len(local_masses) > 0 else 1.0
     )
     anchors = _collect_stage82_anchors(
-        local_keys, local_confs, uniq_k, uniq_m, max_local_log, k_anchors, k_global_cap, global_palette
+        local_keys,
+        local_confs,
+        uniq_k,
+        uniq_m,
+        max_local_log,
+        k_anchors,
+        k_global_cap,
+        global_palette,
     )
     cube_lookup = global_palette.cube_owner if global_palette is not None else None
 
@@ -400,14 +391,17 @@ def build_single_tile_stage82_palette(
     pixels_lab = _rgb_np_to_oklab(pixels_rgb)
     anchors_lab = _rgb_np_to_oklab(out[:k_anchors, :3])
 
-    diff = pixels_lab[:, None, :] - anchors_lab[None, :, :]
-    min_dist_sq = np.min(np.sum(diff * diff, axis=-1), axis=1)
+    # Contiguous pixel rows for SIMD. Preserve float32 (L² + a²) + b² and
+    # first-maximum selection; a dot-product identity changes close ties.
+    channels = np.ascontiguousarray(pixels_lab.T)
+    diff = channels[:, None, :] - anchors_lab.T[:, :, None]
+    np.square(diff, out=diff)
+    min_dist_sq = np.min((diff[0] + diff[1]) + diff[2], axis=0)
     min_dist_sq = np.where(min_dist_sq < np.float32(1e-10), np.float32(0.0), min_dist_sq)
 
     for step in range(k_fps):
         farthest_idx = int(np.argmax(min_dist_sq))
         chosen_rgb = pixels_rgb[farthest_idx]
-        chosen_lab = pixels_lab[farthest_idx]
         pk = int(flat_keys[farthest_idx])
         g_idx = cube_lookup.get(pk, -1) if cube_lookup is not None else -1
         g_conf = float(global_palette.peak_conf[g_idx]) if (g_idx != -1 and global_palette) else 0.0
@@ -419,8 +413,9 @@ def build_single_tile_stage82_palette(
         out[slot, 3] = g_conf
         out[slot, 4] = l_conf
         if step + 1 < k_fps:
-            d_new = pixels_lab - chosen_lab[None, :]
-            dist_sq_new = np.sum(d_new * d_new, axis=-1)
+            d_new = channels - channels[:, farthest_idx : farthest_idx + 1]
+            np.square(d_new, out=d_new)
+            dist_sq_new = (d_new[0] + d_new[1]) + d_new[2]
             dist_sq_new = np.where(dist_sq_new < np.float32(1e-10), np.float32(0.0), dist_sq_new)
             min_dist_sq = np.minimum(min_dist_sq, dist_sq_new)
 

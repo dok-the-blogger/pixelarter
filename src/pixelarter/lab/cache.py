@@ -56,6 +56,7 @@ class RawPredKey:
     target: int
     infer_version: str = RAW_INFER_VERSION
     polish_strength: float | None = None
+    batch_size: int = 16
 
     @property
     def digest(self) -> str:
@@ -68,6 +69,10 @@ class RawPredKey:
             "target": self.target,
             "infer_version": self.infer_version,
         }
+        # Preserve existing default entries. Different convolution batch shapes
+        # can round marginal pixels differently, so isolate any new experiments.
+        if self.batch_size != 16:
+            payload["batch_size"] = self.batch_size
         if self.polish_strength is not None:
             payload["polish_strength"] = round(float(self.polish_strength), 6)
         return _key_digest(payload)
@@ -115,7 +120,11 @@ def project_to_palette(
     arr = np.ascontiguousarray(rgb, dtype=np.uint8)
     pal = np.ascontiguousarray(palette, dtype=np.int32)
     h, w, _ = arr.shape
-    vis = np.ones((h, w), dtype=bool) if visible_mask is None else np.asarray(visible_mask, dtype=bool)
+    vis = (
+        np.ones((h, w), dtype=bool)
+        if visible_mask is None
+        else np.asarray(visible_mask, dtype=bool)
+    )
     pixels = arr[vis].astype(np.int32)
     norms = (pal**2).sum(axis=1, dtype=np.int32)
     restored = np.empty(pixels.shape, dtype=np.uint8)
@@ -190,7 +199,11 @@ class TwoLevelCache:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return (raw_rgb, projected_rgb), computing only missing levels."""
         h, w = raw_key.height, raw_key.width
-        vis = np.ones((h, w), dtype=bool) if visible_mask is None else np.asarray(visible_mask, dtype=bool)
+        vis = (
+            np.ones((h, w), dtype=bool)
+            if visible_mask is None
+            else np.asarray(visible_mask, dtype=bool)
+        )
         proj_key = ProjectedKey(
             raw_pred_digest=raw_key.digest,
             palette_sha256=hash_palette_ordered(palette),

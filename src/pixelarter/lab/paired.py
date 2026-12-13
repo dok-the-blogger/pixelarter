@@ -80,50 +80,39 @@ def _jpeg_roundtrip(img: Image.Image, quality: int, subsampling: int) -> Image.I
         return decoded.convert("RGB")
 
 
+_JPEG_CASES = {"jpeg70_420": (70, 2), "jpeg80_420": (80, 2), "jpeg80_444": (80, 0)}
+_BLUR_RADII = {"blur035": 0.35, "blur05": 0.5, "blur08": 0.8}
+
+
 def _synthesize_paired_case(rgb_img: Image.Image, case: str, *, work_id: str = "") -> np.ndarray:
     w, h = rgb_img.size
     if case == "clean":
         out = rgb_img
-    elif case == "x":
-        out = rgb_img.resize((max(1, w // 2), h), resample=Image.Resampling.BILINEAR).resize(
+    elif case in ("x", "y", "xy"):
+        size = (max(1, w // 2) if "x" in case else w, max(1, h // 2) if "y" in case else h)
+        out = rgb_img.resize(size, resample=Image.Resampling.BILINEAR).resize(
             (w, h), resample=Image.Resampling.BILINEAR
         )
-    elif case == "y":
-        out = rgb_img.resize((w, max(1, h // 2)), resample=Image.Resampling.BILINEAR).resize(
-            (w, h), resample=Image.Resampling.BILINEAR
-        )
-    elif case == "xy":
-        out = rgb_img.resize(
-            (max(1, w // 2), max(1, h // 2)), resample=Image.Resampling.BILINEAR
-        ).resize((w, h), resample=Image.Resampling.BILINEAR)
-    elif case == "jpeg70_420":
-        out = _jpeg_roundtrip(rgb_img, quality=70, subsampling=2)
-    elif case == "jpeg80_420":
-        out = _jpeg_roundtrip(rgb_img, quality=80, subsampling=2)
-    elif case == "jpeg80_444":
-        out = _jpeg_roundtrip(rgb_img, quality=80, subsampling=0)
-    elif case == "blur035":
-        out = rgb_img.filter(ImageFilter.GaussianBlur(radius=0.35))
-    elif case == "blur05":
-        out = rgb_img.filter(ImageFilter.GaussianBlur(radius=0.5))
-    elif case == "blur08":
-        out = rgb_img.filter(ImageFilter.GaussianBlur(radius=0.8))
+    elif case in _JPEG_CASES:
+        quality, subsampling = _JPEG_CASES[case]
+        out = _jpeg_roundtrip(rgb_img, quality=quality, subsampling=subsampling)
+    elif case in _BLUR_RADII:
+        out = rgb_img.filter(ImageFilter.GaussianBlur(radius=_BLUR_RADII[case]))
     elif case == "blur05_jpeg70_420":
         out = _jpeg_roundtrip(
             rgb_img.filter(ImageFilter.GaussianBlur(radius=0.5)), quality=70, subsampling=2
         )
-    elif case == "quasi_grid_3x_medoid":
+    elif case in ("quasi_grid_3x_medoid", "dither_mush", "contour_craft"):
         arr = np.ascontiguousarray(np.array(rgb_img.convert("RGB"), dtype=np.uint8))
         rng = _quasi_rng_for(QUASI_ART_SEED_VERSION, work_id, case)
-        return np.ascontiguousarray(_quasi_grid_3x_medoid(arr, rng), dtype=np.uint8)
-    elif case == "dither_mush":
-        arr = np.ascontiguousarray(np.array(rgb_img.convert("RGB"), dtype=np.uint8))
-        rng = _quasi_rng_for(QUASI_ART_SEED_VERSION, work_id, case)
-        return np.ascontiguousarray(apply_dither_to_gradient_mush(arr, rng=rng), dtype=np.uint8)
-    elif case == "contour_craft":
-        arr = np.ascontiguousarray(np.array(rgb_img.convert("RGB"), dtype=np.uint8))
-        rng = _quasi_rng_for(QUASI_ART_SEED_VERSION, work_id, case)
-        return np.ascontiguousarray(apply_systemic_contour_defects(arr, rng=rng), dtype=np.uint8)
+        if case == "quasi_grid_3x_medoid":
+            return np.ascontiguousarray(_quasi_grid_3x_medoid(arr, rng), dtype=np.uint8)
+        transform = (
+            apply_dither_to_gradient_mush
+            if case == "dither_mush"
+            else apply_systemic_contour_defects
+        )
+        return np.ascontiguousarray(transform(arr, rng=rng), dtype=np.uint8)
     else:
         raise ValueError(f"Unknown paired benchmark case: {case!r}")
     return np.ascontiguousarray(np.array(out.convert("RGB"), dtype=np.uint8))
@@ -132,6 +121,8 @@ def _synthesize_paired_case(rgb_img: Image.Image, case: str, *, work_id: str = "
 def load_pixelart_dir_works(
     works_dir: Path,
     cases: Sequence[str] = DEFAULT_COMPACT_CASES,
+    *,
+    defer_inputs: bool = False,
 ) -> tuple[list[Any], str]:
     """Load local `.pixelart` works from a directory and synthesize paired degradation cases."""
     works_dir = Path(works_dir)
@@ -154,9 +145,7 @@ def load_pixelart_dir_works(
             if px.palette_mode == "builtin"
             else list(px.palette or ())
         )
-        rgb_lut = np.array(
-            [list(bytes.fromhex(c.lstrip("#"))) for c in colors], dtype=np.uint8
-        )
+        rgb_lut = np.array([list(bytes.fromhex(c.lstrip("#"))) for c in colors], dtype=np.uint8)
         rgba = np.zeros((px.height, px.width, 4), dtype=np.uint8)
         rgba[:, :, :3] = rgb_lut[px.indices]
         rgba[:, :, 3] = 255
@@ -182,8 +171,7 @@ def load_pixelart_dir_works(
         if not opaque_palette:
             raise ValueError(f"Paired work {work_id!r} ({path.name}) has no visible opaque pixels")
 
-        rgb_img = Image.fromarray(rgba[:, :, :3], mode="RGB")
-        inputs = {case: _synthesize_paired_case(rgb_img, case, work_id=work_id) for case in cases}
+        inputs = {} if defer_inputs else _resolve_work_inputs(rgba, {}, cases, work_id)
         palette = np.array(opaque_palette, dtype=np.int32)
         info = {
             "id": work_id,
@@ -274,6 +262,23 @@ def _select_requested_works(
     return [by_id[wid] for wid in requested_ids]
 
 
+def _manifest_cases(benchmark: str, preset: str, cases: Sequence[str] | None) -> list[str]:
+    if cases is not None:
+        selected_cases = list(cases)
+    elif preset == "quasi_art" or benchmark == "calib_art_quasi":
+        selected_cases = list(QUASI_ART_CASES)
+    elif preset == "compact":
+        selected_cases = list(DEFAULT_COMPACT_CASES)
+    else:
+        selected_cases = list(CALIB_CASES)
+
+    for case in selected_cases:
+        if case not in ALL_PAIRED_CASES:
+            raise ValueError(f"Unknown paired benchmark case: {case!r}")
+
+    return selected_cases
+
+
 def write_paired_suite_manifest(
     archive_path: Path,
     output_manifest_path: Path,
@@ -301,19 +306,7 @@ def write_paired_suite_manifest(
     else:
         selected_works = []
 
-    if cases is not None:
-        selected_cases = list(cases)
-    elif preset == "quasi_art" or benchmark == "calib_art_quasi":
-        selected_cases = list(QUASI_ART_CASES)
-    elif preset == "compact":
-        selected_cases = list(DEFAULT_COMPACT_CASES)
-    else:
-        selected_cases = list(CALIB_CASES)
-
-    for case in selected_cases:
-        if case not in ALL_PAIRED_CASES:
-            raise ValueError(f"Unknown paired benchmark case: {case!r}")
-
+    selected_cases = _manifest_cases(benchmark, preset, cases)
     manifest: dict[str, Any] = {
         "schema_version": PAIRED_SUITE_SCHEMA_VERSION,
         "benchmark": benchmark,
@@ -325,7 +318,6 @@ def write_paired_suite_manifest(
     }
     atomic_write_json(output_manifest_path, manifest)
     return manifest
-
 
 
 def _resolve_work_inputs(
@@ -349,7 +341,27 @@ def _resolve_work_inputs(
     return resolved
 
 
-def load_paired_suite(suite_path: Path) -> tuple[str, str, list[dict[str, Any]]]:
+def _screen_subset(
+    works: list[Any], cases: list[str], benchmark: str, digest: str, count: int
+) -> tuple[list[Any], list[str], str]:
+    """Evenly sample the area ranks, including both extremes when possible."""
+    if count < 1 or not works:
+        raise ValueError("Screen requires a positive work count and a non-empty suite")
+    ordered = sorted(works, key=lambda w: (w[1].shape[0] * w[1].shape[1], w[0]["id"]))
+    if len({w[0]["id"] for w in works}) != len(works):
+        raise ValueError("Duplicate work IDs in screen suite")
+    ranks = np.linspace(0, len(ordered) - 1, min(count, len(ordered))).round().astype(int)
+    selected = [ordered[i] for i in ranks] if count > 1 else [ordered[len(ordered) // 2]]
+    if benchmark == "calib_art_quasi":
+        priority = ("clean", "dither_mush", "contour_craft")
+        cases = [case for case in cases if case in priority] or cases
+    spec = ["screen-v1", benchmark, digest, [w[0]["id"] for w in selected], cases]
+    return selected, cases, hashlib.sha256(json.dumps(spec).encode()).hexdigest()
+
+
+def load_paired_suite(
+    suite_path: Path, *, screen_works: int | None = None
+) -> tuple[str, str, list[dict[str, Any]]]:
     """Load and verify a Paired benchmark suite from `paired_suite.json`.
 
     Returns `(benchmark_name, benchmark_sha256, paired_works)` ready for
@@ -372,7 +384,9 @@ def load_paired_suite(suite_path: Path) -> tuple[str, str, list[dict[str, Any]]]
         works_dir = Path(raw_works_dir)
         if not works_dir.is_absolute():
             works_dir = (suite_path.parent / works_dir).resolve()
-        works, benchmark_sha = load_pixelart_dir_works(works_dir, requested_cases)
+        works, benchmark_sha = load_pixelart_dir_works(
+            works_dir, requested_cases, defer_inputs=True
+        )
     else:
         archive_path, actual_archive_sha = _resolve_verified_archive(suite_path, spec)
         if benchmark in ("calib_art", "calib_art_quasi"):
@@ -391,6 +405,10 @@ def load_paired_suite(suite_path: Path) -> tuple[str, str, list[dict[str, Any]]]
 
     works = _select_requested_works(works, spec.get("work_ids") or [], benchmark)
 
+    if screen_works is not None:
+        works, requested_cases, benchmark_sha = _screen_subset(
+            works, requested_cases, benchmark, benchmark_sha, screen_works
+        )
     paired_works: list[dict[str, Any]] = []
     for info, rgba, _visible, palette, inputs in works:
         work_id = str(info["id"])
@@ -427,19 +445,7 @@ def write_paired_dir_suite_manifest(
     if not resolved_dir.is_dir():
         raise FileNotFoundError(f"Paired works directory not found: {resolved_dir}")
 
-    if cases is not None:
-        selected_cases = list(cases)
-    elif preset == "quasi_art" or benchmark == "calib_art_quasi":
-        selected_cases = list(QUASI_ART_CASES)
-    elif preset == "compact":
-        selected_cases = list(DEFAULT_COMPACT_CASES)
-    else:
-        selected_cases = list(CALIB_CASES)
-
-    for case in selected_cases:
-        if case not in ALL_PAIRED_CASES:
-            raise ValueError(f"Unknown paired benchmark case: {case!r}")
-
+    selected_cases = _manifest_cases(benchmark, preset, cases)
     manifest: dict[str, Any] = {
         "schema_version": PAIRED_SUITE_SCHEMA_VERSION,
         "benchmark": benchmark,

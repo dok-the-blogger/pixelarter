@@ -1,4 +1,4 @@
-"""Score the embedded Paired PNGs in an existing Lab export without loading any weights."""
+"""Score Paired work arrays from inference or embedded PNGs in an existing Lab export."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import base64
 import io
 import json
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -83,18 +84,13 @@ def _counts(
     truth: np.ndarray,
     visible: np.ndarray,
     isolated: np.ndarray,
-    case: dict,
-    aliases: tuple[str, str],
+    source: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
 ) -> dict[str, np.ndarray]:
-    def decode(uri: str) -> np.ndarray:
-        return _pack_rgb(_png(uri, truth.shape))
-
-    changed = visible & (decode(case["input"]) != truth)  # before nearest-palette projection
+    changed = visible & (source != truth)  # before nearest-palette projection
     kept = visible & ~changed
     neighbors = np.lib.stride_tricks.sliding_window_view(np.pad(changed, 1), (3, 3))
-    if any(alias not in case["models"] for alias in aliases):
-        raise ValueError(f"Missing Paired prediction for one of {aliases!r}")
-    a, b = (decode(case["models"][alias]["image"]) for alias in aliases)
     hit_a, hit_b = a == truth, b == truth
     masks = {
         "all": visible,
@@ -167,6 +163,49 @@ def _summarize(rows: list[dict[str, np.ndarray]]) -> dict[str, Any]:
     return result
 
 
+ScoredCase = tuple[str, np.ndarray, np.ndarray, np.ndarray]
+ScoredWork = tuple[np.ndarray, Iterable[ScoredCase]]
+
+
+def selective_scores(works: Iterable[ScoredWork]) -> dict[str, Any]:
+    """Pool cases per work before taking macro means. Inputs and predictions are RGB(A)."""
+    by_case = defaultdict(list)
+    overall = []
+    for rgba, cases in works:
+        truth, visible = _pack_rgb(rgba), rgba[:, :, 3] != 0
+        isolated = isolated_single_pixel_mask(rgba[:, :, :3], visible)
+        pooled = {}
+        for name, source, pred_a, pred_b in cases:
+            counts = _counts(
+                truth, visible, isolated, _pack_rgb(source), _pack_rgb(pred_a), _pack_rgb(pred_b)
+            )
+            by_case[name].append(counts)
+            for key, value in counts.items():
+                pooled[key] = pooled.get(key, 0) + value
+        if not pooled:
+            raise ValueError("Missing cases in Paired work")
+        overall.append(pooled)
+    if not overall:
+        raise ValueError("No Paired works to score")
+    return {
+        "overall": _summarize(overall),
+        "cases": {name: _summarize(rows) for name, rows in by_case.items()},
+    }
+
+
+def _decoded_cases(work: dict, shape: tuple[int, ...], a: str, b: str) -> Iterator[ScoredCase]:
+    for name, case in work["cases"].items():
+        models = case["models"]
+        if a not in models or b not in models:
+            raise ValueError(f"Missing Paired prediction for one of {(a, b)!r}")
+        yield (
+            name,
+            _png(case["input"], shape),
+            _png(models[a]["image"], shape),
+            _png(models[b]["image"], shape),
+        )
+
+
 def selective_report(
     lab_dir: Path, model_a: str | None = None, model_b: str | None = None
 ) -> dict[str, Any]:
@@ -184,21 +223,11 @@ def selective_report(
     if not a or not b or a == b:
         raise ValueError("Select two distinct model aliases")
 
-    by_case = defaultdict(list)
-    overall = []
-    for work in paired["works"]:
-        if not work["cases"]:
-            raise ValueError("Missing cases in Paired work")
-        rgba = _png(work["truth"])
-        truth, visible = _pack_rgb(rgba), rgba[:, :, 3] != 0
-        isolated = isolated_single_pixel_mask(rgba[:, :, :3], visible)
-        pooled = {}
-        for name, case in work["cases"].items():
-            counts = _counts(truth, visible, isolated, case, (a, b))
-            by_case[name].append(counts)
-            for key, value in counts.items():
-                pooled[key] = pooled.get(key, 0) + value
-        overall.append(pooled)
+    def decoded() -> Iterator[ScoredWork]:
+        for work in paired["works"]:
+            rgba = _png(work["truth"])
+            yield rgba, _decoded_cases(work, rgba.shape[:2], a, b)
+
     return {
         "metric_set": "selective-v2",
         "source_generated_at": data.get("generated_at"),
@@ -206,6 +235,5 @@ def selective_report(
         "benchmark_sha256": paired.get("benchmark_sha256"),
         "model_a": a,
         "model_b": b,
-        "overall": _summarize(overall),
-        "cases": {name: _summarize(rows) for name, rows in by_case.items()},
+        **selective_scores(decoded()),
     }

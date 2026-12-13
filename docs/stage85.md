@@ -32,6 +32,36 @@ For each RGB prediction compute the mean over the entire crop of the pixel weigh
 
 The checkpoint and `training_metrics.json` record `preservation_weight` and `preservation_ring_mult`. The weighted `loss_components.preservation` is averaged over all steps, including zero on self-refinement. Compare gradient norms, skipped updates and evaluation results between arms. Their training losses include different terms.
 
+## Fast Lab comparisons
+
+For a new checkpoint, register its weights in the Lab that already contains the Paired suite. Run a small A/B screen before committing to a complete evaluation.
+
+```sh
+pixelarter lab screen --lab-dir "$LAB" --model-a "$REFERENCE" --model-b "$CANDIDATE" --device cuda > screen.json
+```
+
+The command selects five works at evenly spaced ranks after sorting by canvas area and work ID. It honors the manifest's work filter. Use `--works N` to change the count. One work selects the median. A small suite contributes at most its actual size. For `calib_art_quasi`, the screen takes the configured cases among `clean`, `dither_mush` and `contour_craft`. If none match, or for other suites, it keeps the configured cases. Only A, B and any required base models run.
+
+The JSON has `scope: "screen"`, a separate subset hash, selected IDs, cache counters, elapsed time and the same selective metrics as the offline report. This sample can flag regressions early. Use the complete suite for decisions and absolute thresholds. The screen writes only prediction caches. It leaves the registry, published UI, crops and digest intact. The next full build in the same Lab reuses those raw and projected predictions.
+
+```sh
+pixelarter lab build --lab-dir "$LAB" --device cuda
+```
+
+Keep the same device and batch size for comparisons. The batch default of 16 preserves the legacy cache keys. Other batch sizes now use separate keys. Legacy entries carry no batch or device metadata. Use a fresh cache for strict comparisons when the previous settings are unknown. Lab uses a palette from the full intermediate canvas for Unified inference. Keep the frozen calibration evaluators and their results separate.
+
+### Profile a registered Unified model
+
+Run this when the GPU is idle. The script reads the median-area work, bypasses the Lab prediction cache and leaves all Lab files untouched. It accepts a standalone Unified alias and a case available in the screen. Each configuration gets a warm-up. Times cover canvas inference, including palette extraction. They exclude loading, final reference-palette projection and report generation.
+
+```sh
+python scripts/profile_lab.py --lab-dir "$LAB" --model "$CANDIDATE" --case dither_mush --device cuda --batch-sizes 16 32 64 --repeats 3
+```
+
+Compare the median time, peak allocated CUDA memory and maximum counts of changed raw and projected pixels against batch 16 with intermediate reuse disabled. Check both change counts across representative inputs before adopting a different batch. The script leaves all defaults unchanged.
+
+Unified inference reuses the original precision and tile order within a single canvas. The transient feature budget defaults to the smaller of 2 GiB or a quarter of free CUDA memory, and to 128 MiB on CPU. Batches beyond the budget recompute the stem. A CUDA allocation failure with reuse enabled triggers one retry with reuse off. The Python method `infer_full_canvas(..., stem_cache_mib=0)` disables reuse for a reference run.
+
 ## Lab Metrics v2
 
 Run the CPU report against an existing paired Lab export. It reads the JSON data and embedded PNGs from `lab-data.js`. No checkpoint or new inference is needed for any pair already present. Without alias overrides it uses the export's default A and B.

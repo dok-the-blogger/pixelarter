@@ -279,8 +279,47 @@ class UnifiedPaletteCNN(nn.Module):
         device: str | torch.device = "cpu",
         batch_size: int = 16,
         polish_strength: float | None = None,
+        stem_cache_mib: int | None = None,
     ) -> np.ndarray:
-        """Full-canvas tiled inference extracting GlobalCanvasPalette from stem Pass-1 canvas."""
+        """Reuse an exact, bounded subset of first-pass batches for this canvas only.
+
+        Zero disables reuse. Auto spends at most a quarter of available CUDA memory
+        (up to 2 GiB), or 128 MiB on CPU. Uncached batches use the original forward.
+        """
+        if batch_size < 1 or not 0 < target <= window:
+            raise ValueError("Expected a positive batch size and 0 < target <= window")
+        if stem_cache_mib is not None and stem_cache_mib < 0:
+            raise ValueError("stem_cache_mib must be non-negative")
+        device = torch.device(device)
+        if stem_cache_mib is not None:
+            budget = stem_cache_mib << 20
+        elif device.type == "cuda":
+            free, _ = torch.cuda.mem_get_info(device)
+            budget = min(free // 4, 2 << 30)
+        else:
+            budget = 128 << 20
+
+        strength = (
+            self.default_polish_strength if polish_strength is None else float(polish_strength)
+        )
+        try:
+            return self._infer_canvas(image, window, target, device, batch_size, strength, budget)
+        except torch.cuda.OutOfMemoryError:
+            if not budget or device.type != "cuda":
+                raise
+        # Leave the exception scope before retrying so no traceback pins the cache.
+        return self._infer_canvas(image, window, target, device, batch_size, strength, 0)
+
+    def _infer_canvas(
+        self,
+        image: np.ndarray,
+        window: int,
+        target: int,
+        device: torch.device,
+        batch_size: int,
+        strength: float,
+        budget: int,
+    ) -> np.ndarray:
         height, width = image.shape[:2]
         before = (window - target) // 2
         after = window - target - before
@@ -291,41 +330,50 @@ class UnifiedPaletteCNN(nn.Module):
         )
         tensor = torch.from_numpy(padded).permute(2, 0, 1).contiguous().float().div_(255.0)
         coords = [(y, x) for y in range(0, height, target) for x in range(0, width, target)]
+        starts = range(0, len(coords), batch_size)
+        centers = torch.empty(len(coords), 3, target, target, device="cpu")
 
-        resolved_strength = (
-            self.default_polish_strength if polish_strength is None else float(polish_strength)
-        )
-        # Pass A: assemble full-canvas rgb_mid from stem_net to build GlobalCanvasPalette
-        mid_canvas = torch.empty(3, height, width)
-        for start in range(0, len(coords), batch_size):
+        def tiles(start: int) -> torch.Tensor:
             batch = coords[start : start + batch_size]
-            tiles = torch.stack([tensor[:, y : y + window, x : x + window] for y, x in batch]).to(
+            return torch.stack([tensor[:, y : y + window, x : x + window] for y, x in batch]).to(
                 device
             )
-            mids = self.stem_net(tiles, polish_strength=resolved_strength).clamp(0.0, 1.0).cpu()
-            top = (mids.shape[-2] - target) // 2
-            left = (mids.shape[-1] - target) // 2
-            for mid, (y, x) in zip(mids, batch, strict=True):
-                h, w = min(target, height - y), min(target, width - x)
-                mid_canvas[:, y : y + h, x : x + w] = mid[:, top : top + h, left : left + w]
 
-        mid_u8 = (mid_canvas.clamp_(0, 1).permute(1, 2, 0).numpy() * 255).astype(np.uint8)
-        global_pal = extract_global_canvas_palette(mid_u8)
+        def write(start: int, rgb: torch.Tensor) -> None:
+            # Transfer only the central pixels, never the 64x64 halo.
+            center = rgb[:, :, before : before + target, before : before + target]
+            centers[start : start + len(rgb)].copy_(center.contiguous())
 
-        # Pass B: run unified forward with full-canvas GlobalCanvasPalette
-        out_canvas = torch.empty(3, height, width)
-        for start in range(0, len(coords), batch_size):
-            batch = coords[start : start + batch_size]
-            tiles = torch.stack([tensor[:, y : y + window, x : x + window] for y, x in batch]).to(
-                device
+        def assemble() -> np.ndarray:
+            rows, cols = (height + target - 1) // target, (width + target - 1) // target
+            canvas = (
+                centers.view(rows, cols, 3, target, target)
+                .permute(0, 3, 1, 4, 2)
+                .reshape(rows * target, cols * target, 3)
             )
-            preds = self.forward(
-                tiles, polish_strength=resolved_strength, global_palette=global_pal
-            ).cpu()
-            top = (preds.shape[-2] - target) // 2
-            left = (preds.shape[-1] - target) // 2
-            for pred, (y, x) in zip(preds, batch, strict=True):
-                h, w = min(target, height - y), min(target, width - x)
-                out_canvas[:, y : y + h, x : x + w] = pred[:, top : top + h, left : left + w]
+            return (canvas[:height, :width].clamp(0, 1).numpy() * 255).astype(np.uint8)
 
-        return (out_canvas.clamp_(0, 1).permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+        # The tail needs the palette of the *entire* intermediate image. Keep
+        # features in their native dtype and never change batch boundaries.
+        cached: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for start in starts:
+            mids, features = self.stem_net.forward_with_features(tiles(start), strength)
+            write(start, mids)
+            size = mids.nbytes + features.nbytes
+            if size <= budget:
+                cached[start] = (mids, features)
+                budget -= size
+            del mids, features
+
+        global_pal = extract_global_canvas_palette(assemble())
+        for start in starts:
+            if start in cached:
+                preds, _ = self._run_tail(
+                    *cached.pop(start), polish_strength=strength, global_palette=global_pal
+                )
+            else:
+                preds = self.forward(
+                    tiles(start), polish_strength=strength, global_palette=global_pal
+                )
+            write(start, preds)
+        return assemble()
