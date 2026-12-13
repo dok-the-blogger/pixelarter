@@ -718,17 +718,22 @@ def apply_systemic_contour_defects(
     locked_1px = orig_same8 == 0
     dither_mask = detect_dither_zones(orig_packed)
 
+    # The training loop seeds and checkpoints Python's RNG. Derive all contour
+    # draws from that stream, including with num_workers=0. Lab passes its own RNG.
+    if rng is None:
+        rng = np.random.default_rng(random.getrandbits(64))
+
     pad = np.pad(arr, ((1, 1), (1, 1), (0, 0)), mode="edge")
     up, dn, lt, rt = pad[:-2, 1:-1], pad[2:, 1:-1], pad[1:-1, :-2], pad[1:-1, 2:]
     p_pad = np.pad(orig_packed, 1, mode="edge")
     pu, pd, pl, pr = p_pad[:-2, 1:-1], p_pad[2:, 1:-1], p_pad[1:-1, :-2], p_pad[1:-1, 2:]
 
     # 1. Systemic 2px L-corner doubles along diagonal contours (excluding dither & 1px dots)
-    l_prob = float(rng.uniform(0.28, 0.52)) if rng is not None else random.uniform(0.28, 0.52)
+    l_prob = float(rng.uniform(0.28, 0.52))
     for (pa, pb, col_a) in ((pu, pl, up), (pu, pr, up), (pd, pl, dn), (pd, pr, dn)):
         cand = (pa == pb) & (orig_packed != pa) & (~locked_1px) & (~dither_mask)
         if np.any(cand):
-            r_grid = rng.random((h, w)) if rng is not None else np.random.random((h, w))
+            r_grid = rng.random((h, w))
             hit = cand & (r_grid < l_prob)
             out[hit] = col_a[hit]
 
@@ -745,9 +750,9 @@ def apply_systemic_contour_defects(
             + lt.astype(np.float32)
             + rt.astype(np.float32)
         )
-        band_prob = float(rng.uniform(0.25, 0.45)) if rng is not None else random.uniform(0.25, 0.45)
-        band_alpha = float(rng.uniform(0.35, 0.62)) if rng is not None else random.uniform(0.35, 0.62)
-        r_band = rng.random((h, w)) if rng is not None else np.random.random((h, w))
+        band_prob = float(rng.uniform(0.25, 0.45))
+        band_alpha = float(rng.uniform(0.35, 0.62))
+        r_band = rng.random((h, w))
         hit_band = edge & (r_band < band_prob)
         if np.any(hit_band):
             blended = (1.0 - band_alpha) * out[hit_band].astype(np.float32) + band_alpha * nbr_avg[

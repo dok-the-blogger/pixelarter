@@ -3,13 +3,15 @@ import os
 import sys
 from pathlib import Path
 
-from pixelarter.config import load_config
+from pixelarter.config import PRESERVATION_ARMS, load_config
 from pixelarter.training.loop import LATEST_CHECKPOINT, train_loop
 
 
 def main():
     parser = argparse.ArgumentParser(description="Run pixelarter baseline training.")
-    parser.add_argument("--config", type=str, required=True, help="Path to YAML configuration file.")
+    parser.add_argument(
+        "--config", type=str, required=True, help="Path to YAML configuration file."
+    )
     parser.add_argument(
         "--resume",
         nargs="?",
@@ -39,6 +41,11 @@ def main():
         metavar="CHECKPOINT",
         help="Optional Stage 8.2 tail checkpoint for UnifiedPaletteCNN dual warm-start.",
     )
+    parser.add_argument(
+        "--preservation-arm",
+        choices=tuple(PRESERVATION_ARMS),
+        help="Use the Stage 8.5 control, strong (2x) or soft (0.3x) ring in separate run directories.",
+    )
 
     args = parser.parse_args()
 
@@ -47,6 +54,13 @@ def main():
         sys.exit(1)
 
     config = load_config(args.config)
+    if args.preservation_arm:
+        if not (args.resume or args.init_weights or config.training.init_weights):
+            parser.error("Start each arm with --init-weights or resume its own checkpoint")
+        try:
+            config = config.with_preservation_arm(args.preservation_arm)
+        except ValueError as error:
+            parser.error(str(error))
     print(f"Loaded config: {config}")
 
     resume_from = args.resume

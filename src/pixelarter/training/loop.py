@@ -24,6 +24,8 @@ from .structural_loss import (
     StructuralPixelartLoss,
     UnifiedArtDitherLoss,
     UnifiedContourArtLoss,
+    preservation_loss,
+    preservation_map,
 )
 from .teacher_cache import (
     Pass1TeacherCache,
@@ -204,6 +206,14 @@ def _extract_saved_sections(saved_config: object, config: Config) -> tuple[str, 
 def _validate_resume_schedule(
     saved_training: dict, training: TrainingConfig, next_epoch_1b: int
 ) -> None:
+    if saved_training.get("preservation_weight", 0.0) != training.preservation_weight:
+        raise ValueError("Cannot change preservation_weight on resume. Use --init-weights instead.")
+    if training.preservation_weight and (
+        saved_training.get("preservation_ring_mult", 1.0) != training.preservation_ring_mult
+    ):
+        raise ValueError(
+            "Cannot change preservation_ring_mult on resume. Use --init-weights instead."
+        )
     if saved_training.get("lr_schedule", "constant") == "cosine":
         keys = ("lr_schedule", "lr", "min_lr", "lr_decay_start_epoch", "lr_decay_end_epoch")
         if any(saved_training.get(key) != getattr(training, key) for key in keys) or (
@@ -557,6 +567,29 @@ def _build_optimizer(
     return torch.optim.Adam(trainable_params, lr=lr)
 
 
+def _unified_rgb_auxiliary(
+    criterion: CraftFlatCoherentLoss,
+    pred: torch.Tensor,
+    mid: torch.Tensor,
+    source: torch.Tensor,
+    target: torch.Tensor,
+    preservation_weight: float,
+    ring_mult: float,
+    components: dict[str, float],
+) -> torch.Tensor:
+    """Keep the legacy stem objective and optionally protect both RGB outputs."""
+    stem = UNIFIED_STEM_AUX_WEIGHT * criterion(mid, target)
+    if not preservation_weight:
+        return stem
+    weights = preservation_map(source, target, ring_mult)
+    preserve = preservation_weight * (
+        preservation_loss(pred, target, weights)
+        + UNIFIED_STEM_AUX_WEIGHT * preservation_loss(mid, target, weights)
+    )
+    components["preservation"] = preserve.detach().item()
+    return stem + preserve
+
+
 def _run_epoch(
     model: nn.Module,
     trainable_params: list[nn.Parameter],
@@ -572,6 +605,8 @@ def _run_epoch(
     scaler: torch.amp.GradScaler | None = None,
     non_blocking: bool = False,
     max_grad_norm: float | None = 1.0,
+    preservation_weight: float = 0.0,
+    preservation_ring_mult: float = 1.0,
 ) -> tuple[float, dict[str, float] | None, _EpochGradients]:
     model.train()
     gradients = _EpochGradients()
@@ -643,9 +678,20 @@ def _run_epoch(
                 loss = loss + _settled_idempotency_penalty(cropped, crop_in, targets)
             elif uses_exact_settled:
                 loss = loss + _exact_settled_penalty(cropped, crop_in, targets)
+            # The synthetic damage mask is only known on the original input.
+            # Self-refinement keeps its existing settled-pixel penalty instead.
             if stem_aux_criterion is not None and rgb_mid is not None and active_inputs is inputs:
                 mid_cropped = rgb_mid[:, :, h_start : h_start + th, w_start : w_start + tw].float()
-                loss = loss + UNIFIED_STEM_AUX_WEIGHT * stem_aux_criterion(mid_cropped, targets)
+                loss = loss + _unified_rgb_auxiliary(
+                    stem_aux_criterion,
+                    cropped,
+                    mid_cropped,
+                    crop_in,
+                    targets,
+                    preservation_weight,
+                    preservation_ring_mult,
+                    batch_comps,
+                )
             if uses_unified_aux and barrier_map is not None and active_inputs is inputs:
                 barrier_cropped = (
                     barrier_map[:, :, h_start : h_start + th, w_start : w_start + tw]
@@ -752,6 +798,8 @@ def _build_timing_summary(
         "gpu_name": gpu_name,
         "amp_dtype": str(amp_dtype).removeprefix("torch.") if amp_dtype is not None else "float32",
         "loss_function": str(config.training.loss),
+        "preservation_weight": config.training.preservation_weight,
+        "preservation_ring_mult": config.training.preservation_ring_mult,
         "last_loss": avg_loss,
         "last_loss_components": avg_components,
         "last_gradients": summary,
@@ -1019,6 +1067,8 @@ def train_loop(
             scaler=scaler,
             non_blocking=non_blocking,
             max_grad_norm=max_grad_norm,
+            preservation_weight=config.training.preservation_weight,
+            preservation_ring_mult=config.training.preservation_ring_mult,
         )
         _synchronize_if_cuda(device)
         epoch_sec = max(0.0, time.perf_counter() - epoch_t0)

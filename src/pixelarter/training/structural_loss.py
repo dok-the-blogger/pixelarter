@@ -49,6 +49,38 @@ def charbonnier_vec(diff: torch.Tensor, eps: float = 1e-3) -> torch.Tensor:
     return (diff.square().sum(dim=-1) + eps * eps).sqrt() - eps
 
 
+@torch.no_grad()
+def preservation_map(
+    source: torch.Tensor, target: torch.Tensor, ring_mult: float
+) -> torch.Tensor:
+    """Stage 8.5 training weights [B,1,H,W] on aligned RGB crops, before palette projection.
+
+    Changed pixels get 0, intact pixels 1, intact neighbors of damage ring_mult,
+    and intact isolated accents 3. Bonuses never stack. Patch borders lack the full
+    neighborhood needed to infer isolation, so they only receive base or ring weight.
+    """
+    rgb = (target.float() * 255).round()
+    changed = ((source.float() * 255).round() != rgb).any(dim=1, keepdim=True)
+    near = F.max_pool2d(changed.float(), kernel_size=3, stride=1, padding=1)
+    # The packed 24-bit integer fits exactly in float32, even for low contrast accents.
+    packed = rgb[:, :1] * 65536 + rgb[:, 1:2] * 256 + rgb[:, 2:3]
+    padded = F.pad(packed, (1, 1, 1, 1), mode="replicate")
+    windows = padded.unfold(2, 3, 1).unfold(3, 3, 1)
+    isolated = (windows == packed[..., None, None]).sum(dim=(-1, -2)) == 1
+    base = torch.where(near.bool(), float(ring_mult), 1.0)
+    return torch.where(isolated, 3.0, base).masked_fill(changed, 0.0)
+
+
+def preservation_loss(
+    pred: torch.Tensor, target: torch.Tensor, weights: torch.Tensor
+) -> torch.Tensor:
+    """Average over the full crop so one surviving pixel cannot dominate a damaged batch."""
+    error = F.smooth_l1_loss(
+        pred.float(), target.detach().float(), beta=1.0 / 255.0, reduction="none"
+    )
+    return (weights * error).mean()
+
+
 def target_isolation_map(tgt_ok_bhwc: torch.Tensor, contrast_ref: float = 0.20) -> torch.Tensor:
     """Compute 8-neighbor Oklab isolation score in [0, 1] from detached clean target patches."""
     b, h, w, _ = tgt_ok_bhwc.shape
