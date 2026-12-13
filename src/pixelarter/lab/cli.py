@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 from pixelarter.lab.paired import (
-    load_paired_suite,
     write_paired_dir_suite_manifest,
     write_paired_suite_manifest,
 )
@@ -101,25 +100,10 @@ def cmd_lab_build(args: argparse.Namespace) -> None:
             registry, wild_suite, run_idempotency=not args.skip_idempotency
         )
 
-    paired_ui = None
-    paired_digest = None
-    if not args.skip_paired:
-        paired_path = (
-            Path(args.paired_suite) if args.paired_suite else (lab_dir / "paired_suite.json")
-        )
-        if paired_path.is_file():
-            benchmark_name, benchmark_sha256, paired_works = load_paired_suite(paired_path)
-            paired_ui, paired_digest = runner.evaluate_paired_cases(
-                registry,
-                paired_works,
-                benchmark_name=benchmark_name,
-                benchmark_sha256=benchmark_sha256,
-            )
-
     stats = runner.publish(
         registry,
-        paired_ui=paired_ui,
-        paired_digest=paired_digest,
+        paired_path=Path(args.paired_suite) if args.paired_suite else None,
+        wild_path=wild_path,
         wild_ui=wild_ui,
         wild_digest=wild_digest,
         auto_paired=not args.skip_paired,

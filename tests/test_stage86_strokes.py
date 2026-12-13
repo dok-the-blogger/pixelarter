@@ -2,6 +2,7 @@
 
 import json
 import random
+from argparse import Namespace
 from pathlib import Path
 
 import numpy as np
@@ -14,8 +15,10 @@ from pixelarter.data.pseudo_pixelart import _pack_rgb
 from pixelarter.data.strokes import candidates, corrupt_strokes
 from pixelarter.formats.pixelart import save_pixelart
 from pixelarter.lab.cache import hash_rgb_bytes
+from pixelarter.lab.cli import cmd_lab_build
 from pixelarter.lab.paired import write_paired_dir_suite_manifest
 from pixelarter.lab.registry import ModelEntry, ModelRegistry
+from pixelarter.lab.runner import LabRunner
 from pixelarter.lab.strokes import _joins, _score_events, _summary, stroke_report
 from pixelarter.models.factory import build_model
 from pixelarter.models.pixelart import PixelArtImage
@@ -190,7 +193,8 @@ def test_config_resume_guard_and_fixed_strength_draws():
     )
 
 
-def test_stroke_report_deterministic_reuses_cache_and_keeps_lab(tmp_path: Path):
+@pytest.fixture
+def stroke_lab(tmp_path: Path):
     art = tmp_path / "art"
     art.mkdir()
     indices = (draw()[:, :, 0] < 200).astype(np.uint8)
@@ -206,11 +210,28 @@ def test_stroke_report_deterministic_reuses_cache_and_keeps_lab(tmp_path: Path):
     torch.save(build_model(model).state_dict(), ck)
     e = ModelEntry("test", "test", "candidate", "unified_palette_cnn", 8, 1, weights_path=str(ck))
     ModelRegistry(models=[e]).save(tmp_path / "models.json")
+    return tmp_path
+
+
+def test_stroke_report_deterministic_reuses_cache_and_keeps_lab(stroke_lab: Path):
+    tmp_path = stroke_lab
     a = stroke_report(tmp_path, ["test"], device="cpu")
     b = stroke_report(tmp_path, ["test"], device="cpu")
     assert a["models"] == b["models"]
     assert a["suite_sha256"] == b["suite_sha256"] and b["cache"]["raw_hits"] == 3
     assert a["models"]["test"]["dot_rhythm"]["total"] > 0
+    _wild_fixture(tmp_path)
+    wild = tmp_path / "wild.png"
+    report = stroke_report(tmp_path, ["test"], device="cpu", wild=True)
+    scores = report["wild"]["modes"]["medoid"]["test"]
+    assert scores["observed_join"]["total"] > 0 and "false_join" not in scores
+    Image.fromarray(draw("empty")).save(wild)
+    with pytest.raises(ValueError, match="Changed Wild"):
+        stroke_report(tmp_path, ["test"], device="cpu", wild=True)
+    assert not (tmp_path / "lab-data.js").exists()
+
+
+def _wild_fixture(tmp_path):
     wild = tmp_path / "wild.png"
     Image.fromarray(draw()).save(wild)
     (tmp_path / "wild_suite.json").write_text(
@@ -231,13 +252,59 @@ def test_stroke_report_deterministic_reuses_cache_and_keeps_lab(tmp_path: Path):
             }
         )
     )
-    report = stroke_report(tmp_path, ["test"], device="cpu", wild=True)
-    scores = report["wild"]["modes"]["medoid"]["test"]
-    assert scores["observed_join"]["total"] > 0 and "false_join" not in scores
-    Image.fromarray(draw("empty")).save(wild)
-    with pytest.raises(ValueError, match="Changed Wild"):
-        stroke_report(tmp_path, ["test"], device="cpu", wild=True)
-    assert not (tmp_path / "lab-data.js").exists()
+
+
+def test_publish_strokes_opt_in_matches_cli(stroke_lab: Path):
+    runner = LabRunner(stroke_lab, device="cpu")
+    registry = runner.load_registry()
+    path = stroke_lab / "paired_suite.json"
+    digest = stroke_lab / "ai_digest.json"
+    runner.publish(registry)
+    assert "strokes" not in json.loads(digest.read_text())
+    spec = json.loads(path.read_text())
+    path.write_text(json.dumps({**spec, "strokes": "false"}))
+    with pytest.raises(ValueError, match="strokes must be a boolean"):
+        runner.publish(registry)
+    assert "strokes" not in json.loads(digest.read_text())
+    path.write_text(json.dumps({**spec, "strokes": True}))
+    runner.publish(registry)
+    actual = json.loads(digest.read_text())["strokes"]
+    expected = stroke_report(stroke_lab, ["test"], device="cpu")
+    for report in (actual, expected):
+        report.pop("cache")
+    assert actual == expected
+    _wild_fixture(stroke_lab)
+    runner.publish(registry, wild_digest={"works": 1})
+    assert (
+        json.loads(digest.read_text())["strokes"]["wild"]
+        == stroke_report(stroke_lab, ["test"], device="cpu", wild=True)["wild"]
+    )
+    runner.publish(registry, auto_paired=False)
+    assert "strokes" not in json.loads(digest.read_text())
+
+
+def test_lab_build_uses_explicit_suite_and_honors_skip(stroke_lab: Path):
+    path = stroke_lab / "paired_suite.json"
+    custom = stroke_lab / "custom.json"
+    custom.write_text(json.dumps({**json.loads(path.read_text()), "strokes": True}))
+    args = Namespace(
+        lab_dir=stroke_lab,
+        device="cpu",
+        batch_size=16,
+        wild_suite=None,
+        skip_idempotency=True,
+        paired_suite=custom,
+        skip_paired=False,
+    )
+    cmd_lab_build(args)
+    digest = stroke_lab / "ai_digest.json"
+    assert (
+        json.loads(digest.read_text())["strokes"]["models"]
+        == stroke_report(stroke_lab, ["test"], device="cpu")["models"]
+    )
+    args.skip_paired = True
+    cmd_lab_build(args)
+    assert "strokes" not in json.loads(digest.read_text())
 
 
 def test_parallel_strands_and_opposite_banks():

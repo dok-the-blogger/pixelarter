@@ -41,6 +41,8 @@ pixelarter lab strokes --lab-dir "$ART_LAB" --models stage85-strong stage86-cont
 pixelarter lab strokes --lab-dir "$LAB" --models stage85-strong stage86-control stage86-gaps stage86-bidirectional --device cuda --wild > calib43-strokes.json
 ```
 
+For a batch Lab build (including `pixelarter lab build`), set `"strokes": true` in `paired_suite.json`. When `LabRunner.publish` loads the Paired suite automatically, it scores all registered models on those same works and writes the report to `ai_digest.json` under `strokes`. A build with a Wild digest also scores the Wild manifest. Explicit `--paired-suite` and `--wild-suite` paths are honored. Omit the flag to keep the standard build unchanged. The CLI option `--skip-paired` also skips stroke diagnostics.
+
 Check the benchmark and suite fingerprint before comparing reports. Hold the palette fixed. For each work recreate two deterministic cases from its reference, each capped at 96 disjoint edits. Total percentages pool event counts. Per-work counts remain available, and an empty denominator yields null.
 
 | Signal | Interpretation |
