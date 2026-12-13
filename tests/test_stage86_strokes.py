@@ -2,6 +2,7 @@
 
 import json
 import random
+from argparse import Namespace
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,7 @@ from pixelarter.data.pseudo_pixelart import _pack_rgb
 from pixelarter.data.strokes import candidates, corrupt_strokes
 from pixelarter.formats.pixelart import save_pixelart
 from pixelarter.lab.cache import hash_rgb_bytes
+from pixelarter.lab.cli import cmd_lab_build
 from pixelarter.lab.paired import write_paired_dir_suite_manifest
 from pixelarter.lab.registry import ModelEntry, ModelRegistry
 from pixelarter.lab.runner import LabRunner
@@ -278,6 +280,30 @@ def test_publish_strokes_opt_in_matches_cli(stroke_lab: Path):
         == stroke_report(stroke_lab, ["test"], device="cpu", wild=True)["wild"]
     )
     runner.publish(registry, auto_paired=False)
+    assert "strokes" not in json.loads(digest.read_text())
+
+
+def test_lab_build_uses_explicit_suite_and_honors_skip(stroke_lab: Path):
+    path = stroke_lab / "paired_suite.json"
+    custom = stroke_lab / "custom.json"
+    custom.write_text(json.dumps({**json.loads(path.read_text()), "strokes": True}))
+    args = Namespace(
+        lab_dir=stroke_lab,
+        device="cpu",
+        batch_size=16,
+        wild_suite=None,
+        skip_idempotency=True,
+        paired_suite=custom,
+        skip_paired=False,
+    )
+    cmd_lab_build(args)
+    digest = stroke_lab / "ai_digest.json"
+    assert (
+        json.loads(digest.read_text())["strokes"]["models"]
+        == stroke_report(stroke_lab, ["test"], device="cpu")["models"]
+    )
+    args.skip_paired = True
+    cmd_lab_build(args)
     assert "strokes" not in json.loads(digest.read_text())
 
 

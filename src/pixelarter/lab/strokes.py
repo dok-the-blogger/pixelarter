@@ -166,12 +166,19 @@ def stroke_report(lab_dir: Path, aliases, *, device=None, works=None, batch_size
         lab_dir / "paired_suite.json", screen_works=works
     )
     return evaluate_strokes(
-        runner, reg, entries, benchmark, digest, selected, screen=bool(works), wild=wild
+        runner,
+        reg,
+        entries,
+        benchmark,
+        digest,
+        selected,
+        screen=bool(works),
+        wild_path=lab_dir / "wild_suite.json" if wild else None,
     )
 
 
 def evaluate_strokes(
-    runner, reg, entries, benchmark, digest, selected, *, screen=False, wild=False
+    runner, reg, entries, benchmark, digest, selected, *, screen=False, wild_path=None
 ):
     """Score the already verified Paired works with the same registry and inference cache."""
     fingerprint = hashlib.sha256((VERSION + digest).encode())
@@ -200,8 +207,6 @@ def evaluate_strokes(
         "source_sha256": digest,
         "models": {a: _summary(c) for a, c in totals.items()},
         "works": details,
-        "wild": _wild_report(runner.lab_dir / "wild_suite.json", runner, reg, entries)
-        if wild
-        else None,
+        "wild": _wild_report(wild_path, runner, reg, entries) if wild_path is not None else None,
         "cache": runner.cache.stats(),
     }

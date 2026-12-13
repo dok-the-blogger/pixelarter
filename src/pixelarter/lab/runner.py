@@ -861,6 +861,8 @@ class LabRunner:
         quasi_digest: dict[str, Any] | None = None,
         wild_ui: list[dict[str, Any]] | None = None,
         wild_digest: dict[str, Any] | None = None,
+        paired_path: Path | None = None,
+        wild_path: Path | None = None,
         auto_paired: bool = True,
         auto_quasi: bool = True,
     ) -> BuildStats:
@@ -868,7 +870,7 @@ class LabRunner:
         self.lab_dir.mkdir(parents=True, exist_ok=True)
         strokes_digest = None
         if paired_ui is None and paired_digest is None and auto_paired:
-            paired_path = self.lab_dir / "paired_suite.json"
+            paired_path = paired_path or self.lab_dir / "paired_suite.json"
             if paired_path.is_file():
                 benchmark_name, benchmark_sha256, paired_works, strokes = load_batch_suite(
                     paired_path
@@ -889,7 +891,9 @@ class LabRunner:
                         benchmark_name,
                         benchmark_sha256,
                         paired_works,
-                        wild=wild_digest is not None,
+                        wild_path=(wild_path or self.lab_dir / "wild_suite.json")
+                        if wild_digest is not None
+                        else None,
                     )
         if quasi_digest is None and auto_quasi and registry.models:
             if all(self.entry_is_runnable(m, registry) for m in registry.models):
