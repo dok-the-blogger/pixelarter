@@ -343,6 +343,7 @@ class IndexedPixelartDataset(Dataset):
         self._base_pool_paths = [
             p for p, pool in zip(self.image_paths, self.image_pools, strict=True) if pool != ART_V4_POOL_NAME
         ]
+        self._art_v4_pool_prob = float(getattr(config, "art_v4_pool_prob", ART_V4_POOL_PROB))
         if not self.image_paths:
             source_desc = manifest_path or config.data_dir
             raise ValueError(f"No .pixelart works found in {source_desc}")
@@ -501,7 +502,7 @@ class IndexedPixelartDataset(Dataset):
         if self._art_pool_paths and self._base_pool_paths:
             chosen_path = (
                 choice(self._art_pool_paths)
-                if random() < ART_V4_POOL_PROB
+                if random() < self._art_v4_pool_prob
                 else choice(self._base_pool_paths)
             )
         else:

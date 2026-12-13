@@ -596,3 +596,300 @@ class UnifiedContourArtLoss(PaletteRefinerLoss):
                 "mse": float(raw_mse),
             }
             return total, components
+
+
+def dither_zone_map(
+    target_bhwc: torch.Tensor,
+    target_ok: torch.Tensor,
+    contrast_ref: float = 0.08,
+) -> torch.Tensor:
+    """Detect authentic 2x2 structural dithering zones in `[B, H, W]` on the detached target.
+
+    Geometrically separates 2D checkerboard / Bayer dithering from:
+    - isolated 1px accents (`0/8` matching neighbors),
+    - 1px horizontal / vertical thin strokes, and
+    - 1px diagonal contour lines (only one diagonal matches).
+    """
+    b, h, w, _ = target_bhwc.shape
+    if h < 3 or w < 3:
+        return target_ok.new_zeros((b, h, w))
+
+    # Quantize to exact 24-bit integer buckets for exact equality tests on detached target
+    q = torch.round(target_bhwc.clamp(0.0, 1.0) * 255.0).to(torch.int32)
+    packed = q[..., 0] | (q[..., 1] << 8) | (q[..., 2] << 16)
+
+    tl = packed[:, :-1, :-1]
+    tr = packed[:, :-1, 1:]
+    bl = packed[:, 1:, :-1]
+    br = packed[:, 1:, 1:]
+    ok_diff = (
+        (target_ok[:, :-1, :-1] - target_ok[:, :-1, 1:])
+        .square()
+        .sum(dim=-1)
+        .clamp(min=0.0)
+        .sqrt()
+    )
+    alt_cell = (tl == br) & (tr == bl) & (tl != tr) & (ok_diff > (0.5 * contrast_ref))
+
+    in_alt = torch.zeros((b, h, w), dtype=torch.bool, device=target_bhwc.device)
+    in_alt[:, :-1, :-1] |= alt_cell
+    in_alt[:, :-1, 1:] |= alt_cell
+    in_alt[:, 1:, :-1] |= alt_cell
+    in_alt[:, 1:, 1:] |= alt_cell
+
+    pad = F.pad(packed.unsqueeze(1).float(), (1, 1, 1, 1), mode="replicate").squeeze(1).to(torch.int32)
+    ul = pad[:, :-2, :-2]
+    ur = pad[:, :-2, 2:]
+    dl = pad[:, 2:, :-2]
+    dr = pad[:, 2:, 2:]
+    up = pad[:, :-2, 1:-1]
+    dn = pad[:, 2:, 1:-1]
+    lt = pad[:, 1:-1, :-2]
+    rt = pad[:, 1:-1, 2:]
+    card_diff = (
+        (up != packed).to(torch.int32)
+        + (dn != packed).to(torch.int32)
+        + (lt != packed).to(torch.int32)
+        + (rt != packed).to(torch.int32)
+    )
+    both_diag = ((ul == packed) | (dr == packed)) & ((ur == packed) | (dl == packed))
+    core = in_alt & both_diag & (card_diff >= 3)
+
+    # 1-step 4-neighbor dilation restricted to alternating 2x2 cells
+    c_f = core.unsqueeze(1).float()
+    c_pad = F.pad(c_f, (1, 1, 1, 1), mode="constant", value=0.0).squeeze(1) > 0.5
+    dilated = (
+        core
+        | c_pad[:, :-2, 1:-1]
+        | c_pad[:, 2:, 1:-1]
+        | c_pad[:, 1:-1, :-2]
+        | c_pad[:, 1:-1, 2:]
+    )
+    return (in_alt & dilated).to(dtype=target_ok.dtype)
+
+
+class UnifiedArtDitherLoss(UnifiedContourArtLoss):
+    """Stage 8.4 structural_v7 loss: dither-aware palette gating + 2x2 dither & L-double structure.
+
+    Fixes the Stage 8.3 `structural_v6` collision where `thin_stroke_salience_map` fired on 2x2
+    dithering cells and relaxed `pal_gate` to `0.25`. Geometrically separates:
+    1. Isolated 1px accents (`iso` -> `pal_gate = 0`, full protection).
+    2. 2x2 structural dithering (`dither` -> `pal_gate = 1.0`, diagonal equality + anti-mush
+       cardinal contrast preservation).
+    3. Connected 1px contours (`thin * (1 - dither)` -> relaxed `pal_gate`, cross-contour bleed,
+       and 2x2 L-corner double penalty).
+
+    Satisfies L(T, T) == 0 and grad L(T, T) == 0 identically, preserving the exact
+    `{"pixel", "pair", "pal", "mse"}` telemetry schema.
+    """
+
+    def __init__(
+        self,
+        *,
+        rgb_mse_weight: float = 0.75,
+        oklab_charb_weight: float = 0.12,
+        pair_weight: float = 0.15,
+        palette_weight: float = 0.14,
+        flat_coherence_weight: float = 0.10,
+        bleed_weight: float = 0.12,
+        dither_weight: float = 0.14,
+        l_double_weight: float = 0.08,
+        flat_eps: float = 2e-4,
+        detail_salience_boost: float = 3.5,
+        thin_stroke_boost: float = 3.5,
+        dither_salience_boost: float = 2.0,
+        isolation_contrast_ref: float = 0.06,
+        thin_contrast_ref: float = 0.08,
+        eps: float = 1e-3,
+    ) -> None:
+        super().__init__(
+            rgb_mse_weight=rgb_mse_weight,
+            oklab_charb_weight=oklab_charb_weight,
+            pair_weight=pair_weight,
+            palette_weight=palette_weight,
+            flat_coherence_weight=flat_coherence_weight,
+            bleed_weight=bleed_weight,
+            flat_eps=flat_eps,
+            detail_salience_boost=detail_salience_boost,
+            thin_stroke_boost=thin_stroke_boost,
+            isolation_contrast_ref=isolation_contrast_ref,
+            thin_contrast_ref=thin_contrast_ref,
+            eps=eps,
+        )
+        self.dither_weight = float(dither_weight)
+        self.l_double_weight = float(l_double_weight)
+        self.dither_salience_boost = float(dither_salience_boost)
+
+    def _smooth_l1_zero(self, x: torch.Tensor) -> torch.Tensor:
+        return (x.square() + self.eps * self.eps).sqrt() - self.eps
+
+    def _dither_structure_term(
+        self,
+        p_ok: torch.Tensor,
+        t_ok: torch.Tensor,
+        t_bhwc: torch.Tensor,
+        dither_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        _, h, w, _ = p_ok.shape
+        if h < 2 or w < 2:
+            return p_ok.new_zeros(())
+
+        # 2x2 cell mask: active on alternating cells inside detected dither zones
+        d_cell = (
+            dither_mask[:, :-1, :-1]
+            * dither_mask[:, :-1, 1:]
+            * dither_mask[:, 1:, :-1]
+            * dither_mask[:, 1:, 1:]
+        )
+        t_tl, t_tr = t_bhwc[:, :-1, :-1], t_bhwc[:, :-1, 1:]
+        t_bl, t_br = t_bhwc[:, 1:, :-1], t_bhwc[:, 1:, 1:]
+        eq_main = (t_tl == t_br).all(dim=-1).to(dtype=p_ok.dtype)
+        eq_anti = (t_tr == t_bl).all(dim=-1).to(dtype=p_ok.dtype)
+        ne_card = (~(t_tl == t_tr).all(dim=-1)).to(dtype=p_ok.dtype)
+        alt_weight = d_cell * eq_main * eq_anti * ne_card
+
+        # 1) Diagonal equality: matching diagonal pairs in dither cells must stay equal
+        p_tl, p_tr = p_ok[:, :-1, :-1], p_ok[:, :-1, 1:]
+        p_bl, p_br = p_ok[:, 1:, :-1], p_ok[:, 1:, 1:]
+        diag_main = ((p_tl - p_br).square().sum(dim=-1) + self.eps * self.eps).sqrt() - self.eps
+        diag_anti = ((p_tr - p_bl).square().sum(dim=-1) + self.eps * self.eps).sqrt() - self.eps
+        diag_loss = (alt_weight * 0.5 * (diag_main + diag_anti)).mean()
+
+        # 2) Anti-mush cardinal contrast: penalize collapse of target contrast ||t_a - t_b||
+        ok_tl, ok_tr = t_ok[:, :-1, :-1], t_ok[:, :-1, 1:]
+        ok_bl, ok_br = t_ok[:, 1:, :-1], t_ok[:, 1:, 1:]
+        card_losses: list[torch.Tensor] = []
+        for pa, pb, ta, tb in (
+            (p_tl, p_tr, ok_tl, ok_tr),
+            (p_tl, p_bl, ok_tl, ok_bl),
+            (p_tr, p_br, ok_tr, ok_br),
+            (p_bl, p_br, ok_bl, ok_br),
+        ):
+            t_dist = (ta - tb).square().sum(dim=-1).add(1e-8).sqrt()
+            p_dist = (pa - pb).square().sum(dim=-1).add(1e-8).sqrt()
+            collapse = F.relu(t_dist - p_dist)
+            card_losses.append((alt_weight * self._smooth_l1_zero(collapse)).mean())
+        contrast_loss = torch.stack(card_losses).mean()
+        return diag_loss + contrast_loss
+
+    def _l_double_term(
+        self,
+        p_ok: torch.Tensor,
+        t_ok: torch.Tensor,
+        t_bhwc: torch.Tensor,
+        dither_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Penalize 2x2 L-corner doubling along clean contours (excluding dither zones)."""
+        _, h, w, _ = p_ok.shape
+        if h < 2 or w < 2:
+            return p_ok.new_zeros(())
+
+        non_dither = 1.0 - torch.maximum(
+            torch.maximum(dither_mask[:, :-1, :-1], dither_mask[:, :-1, 1:]),
+            torch.maximum(dither_mask[:, 1:, :-1], dither_mask[:, 1:, 1:]),
+        )
+        cells_t = (t_bhwc[:, :-1, :-1], t_bhwc[:, :-1, 1:], t_bhwc[:, 1:, :-1], t_bhwc[:, 1:, 1:])
+        cells_ok_t = (t_ok[:, :-1, :-1], t_ok[:, :-1, 1:], t_ok[:, 1:, :-1], t_ok[:, 1:, 1:])
+        cells_ok_p = (p_ok[:, :-1, :-1], p_ok[:, :-1, 1:], p_ok[:, 1:, :-1], p_ok[:, 1:, 1:])
+
+        # Each L-corner configuration has 1 distinct corner (c) and 3 equal background pixels (o1, o2, o3)
+        # where o1 and o2 are cardinally adjacent to c. Penalize c drifting toward o1 and o1/o2 drifting toward c.
+        configs = (
+            (0, 1, 2, 3),  # tl is corner; tr, bl adjacent; br diagonal
+            (1, 0, 3, 2),  # tr is corner
+            (2, 0, 3, 1),  # bl is corner
+            (3, 1, 2, 0),  # br is corner
+        )
+        terms: list[torch.Tensor] = []
+        for ic, ia, ib, idg in configs:
+            tc, ta, tb, td = cells_t[ic], cells_t[ia], cells_t[ib], cells_t[idg]
+            is_l = (
+                (ta == tb).all(dim=-1)
+                & (ta == td).all(dim=-1)
+                & (~(tc == ta).all(dim=-1))
+            ).to(dtype=p_ok.dtype) * non_dither
+            tok_c, tok_a = cells_ok_t[ic], cells_ok_t[ia]
+            pok_c, pok_a, pok_b = cells_ok_p[ic], cells_ok_p[ia], cells_ok_p[ib]
+            delta = tok_a - tok_c
+            unit_ca = delta / (delta.square().sum(dim=-1, keepdim=True) + 1e-8).sqrt()
+            # Corner c drifting toward background A, or adjacent A pixels drifting toward C (creating L-double)
+            drift_c = self._smooth_l1_zero(F.relu(((pok_c - tok_c) * unit_ca).sum(dim=-1)))
+            drift_a = self._smooth_l1_zero(F.relu(((pok_a - tok_a) * (-unit_ca)).sum(dim=-1)))
+            drift_b = self._smooth_l1_zero(F.relu(((pok_b - tok_a) * (-unit_ca)).sum(dim=-1)))
+            terms.append((is_l * (drift_c + 0.5 * (drift_a + drift_b))).mean())
+        return torch.stack(terms).mean()
+
+    def forward_with_components(
+        self, pred: torch.Tensor, target: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        with torch.amp.autocast(device_type=pred.device.type, enabled=False):
+            pred_f = pred.float()
+            target_f = target.detach().float()
+            p_bhwc = pred_f.permute(0, 2, 3, 1)
+            t_bhwc = target_f.permute(0, 2, 3, 1)
+            p_ok = srgb_to_oklab(p_bhwc)
+            t_ok = srgb_to_oklab(t_bhwc).detach()
+
+            iso = self._isolation_map(t_ok)
+            thin = thin_stroke_salience_map(t_ok, contrast_ref=self.thin_contrast_ref)
+            dither = dither_zone_map(t_bhwc, t_ok, contrast_ref=self.thin_contrast_ref)
+            thin_non_dither = thin * (1.0 - dither)
+
+            salience = 1.0 + torch.maximum(
+                torch.maximum(
+                    self.detail_salience_boost * iso,
+                    self.thin_stroke_boost * thin_non_dither,
+                ),
+                self.dither_salience_boost * dither,
+            )
+
+            l_pixel = self._pixel_term(p_bhwc, t_bhwc, p_ok, t_ok, salience)
+            # Keep pal_gate == 1.0 on 2x2 dithering zones; relax only on isolated 1px and non-dither strokes
+            relaxed_iso = torch.maximum(iso, 0.75 * thin_non_dither)
+            l_pair, l_pal = self._compute_pair_and_palette(p_bhwc, t_bhwc, p_ok, t_ok, relaxed_iso)
+
+            _, h, w, _ = p_bhwc.shape
+            bleed_terms: list[torch.Tensor] = []
+            if w >= 2:
+                bleed_terms.append(
+                    self._bleed_pair_term(
+                        p_ok[:, :, 1:],
+                        p_ok[:, :, :-1],
+                        t_ok[:, :, 1:],
+                        t_ok[:, :, :-1],
+                        t_bhwc[:, :, 1:],
+                        t_bhwc[:, :, :-1],
+                    )
+                )
+            if h >= 2:
+                bleed_terms.append(
+                    self._bleed_pair_term(
+                        p_ok[:, 1:, :],
+                        p_ok[:, :-1, :],
+                        t_ok[:, 1:, :],
+                        t_ok[:, :-1, :],
+                        t_bhwc[:, 1:, :],
+                        t_bhwc[:, :-1, :],
+                    )
+                )
+            if bleed_terms and self.pair_weight > 0.0 and self.bleed_weight > 0.0:
+                l_bleed = torch.stack(bleed_terms).mean()
+                l_pair = l_pair + (self.bleed_weight / self.pair_weight) * l_bleed
+
+            if self.pair_weight > 0.0 and self.dither_weight > 0.0:
+                l_dither = self._dither_structure_term(p_ok, t_ok, t_bhwc, dither)
+                l_pair = l_pair + (self.dither_weight / self.pair_weight) * l_dither
+
+            if self.pair_weight > 0.0 and self.l_double_weight > 0.0:
+                l_double = self._l_double_term(p_ok, t_ok, t_bhwc, dither)
+                l_pair = l_pair + (self.l_double_weight / self.pair_weight) * l_double
+
+            total = l_pixel + self.pair_weight * l_pair + self.palette_weight * l_pal
+            raw_mse = F.mse_loss(pred_f.detach(), target_f).item()
+            components = {
+                "pixel": float(l_pixel.detach().item()),
+                "pair": float(l_pair.detach().item()),
+                "pal": float(l_pal.detach().item()),
+                "mse": float(raw_mse),
+            }
+            return total, components
