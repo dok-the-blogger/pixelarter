@@ -1,4 +1,4 @@
-# Initialize from the full Stage 8.5 strong checkpoint via --init-weights and --stroke-arm.
+# Initialize from the Stage 8.6 Gaps checkpoint (or a compatible full Unified checkpoint) via --init-weights and --stroke-arm.
 # Stage 8.6b adds targeted loss weight on synthetically edited stroke pixels (loss-only mask).
 dataset:
   data_dir: "pixelarter/datasets/merged/corpus-v2-v3-v4-plus-art-v4.jsonl"
