@@ -14,6 +14,10 @@
 - The ultimate goal is **pixel-perfect output**.
 - Currently, the baseline model operates in RGB space, but the architecture is designed to be compatible with a future **palette-aware mode** (where the output is palette indices).
 
+## Pixelarter Curator
+
+[Curator in Pixelarter Lab](docs/curator.md) profiles incoming artwork, checks duplicates and protected sets, finds gaps in the current corpus and builds reviewable proposals by artist. It runs locally on CPU.
+
 ## Project Setup
 
 The project uses a standard `pyproject.toml` setup.

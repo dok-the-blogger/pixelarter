@@ -1,0 +1,1134 @@
+<!doctype html>
+<html lang="ru">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width,initial-scale=1" />
+        <meta name="referrer" content="no-referrer" />
+        <title>Куратор · Pixelarter Lab</title>
+        <style>
+            :root {
+                color-scheme: dark;
+                --bg: #101215;
+                --fg: #f5f4ed;
+                --soft: #abb0b9;
+                --line: #30353b;
+                --lime: #c3f670;
+                --card: #1a1e23;
+                --sun: #ffcb68;
+                --red: #ff918b;
+                --mint: #79e3bd;
+                --mono: ui-monospace, Consolas, monospace;
+            }
+            * {
+                box-sizing: border-box;
+            }
+            body {
+                margin: 0;
+                background: var(--bg);
+                color: var(--fg);
+                font:
+                    15px/1.48 "Segoe UI",
+                    system-ui,
+                    sans-serif;
+            }
+            button,
+            select,
+            input {
+                font: inherit;
+                color: inherit;
+                border: 1px solid var(--line);
+                border-radius: 7px;
+                background: var(--card);
+                padding: 0.53em 0.87em;
+                min-width: 0;
+            }
+            button,
+            a,
+            select,
+            summary {
+                cursor: pointer;
+            }
+            button:hover,
+            a:hover,
+            input:hover,
+            select:hover {
+                border-color: #78828a;
+            }
+            button:disabled {
+                opacity: 0.45;
+                cursor: wait;
+            }
+            button:focus-visible,
+            input:focus-visible,
+            select:focus-visible,
+            a:focus-visible {
+                outline: 2px solid var(--lime);
+                outline-offset: 2px;
+            }
+            a {
+                color: var(--lime);
+                text-decoration: none;
+            }
+            strong {
+                font-weight: 650;
+            }
+            small,
+            .muted {
+                color: var(--soft);
+            }
+            small {
+                font-size: 13px;
+            }
+            h1,
+            h2,
+            h3,
+            p {
+                margin: 0;
+            }
+            h1 {
+                font-size: clamp(26px, 3vw, 38px);
+                font-weight: 650;
+                letter-spacing: -0.045em;
+                line-height: 1.19;
+            }
+            h2 {
+                font-size: 23px;
+                letter-spacing: -0.035em;
+                font-weight: 600;
+            }
+            h3 {
+                font-size: 17px;
+                letter-spacing: -0.01em;
+                line-height: 1.4;
+            }
+            header {
+                background: #14171b;
+                border-bottom: 1px solid var(--line);
+            }
+            .wrap {
+                max-width: 1640px;
+                margin: auto;
+                width: 93%;
+            }
+            .bar,
+            .row,
+            .tools,
+            .ratings,
+            .switches,
+            .pills {
+                display: flex;
+                gap: 10px;
+                align-items: center;
+                flex-wrap: wrap;
+            }
+            .bar {
+                padding: 16px 0;
+                gap: 20px;
+            }
+            .brand {
+                display: flex;
+                gap: 11px;
+                align-items: center;
+                font-weight: 650;
+                letter-spacing: -0.03em;
+                font-size: 18px;
+            }
+            .brand svg {
+                width: 31px;
+                height: 31px;
+                fill: var(--lime);
+            }
+            .right {
+                margin-left: auto;
+            }
+            .primary {
+                background: var(--lime);
+                color: #132514;
+                border-color: var(--lime);
+                font-weight: 600;
+            }
+            .primary:hover {
+                background: #d8ff9b;
+            }
+            .tools {
+                font-size: 14px;
+                gap: 8px;
+            }
+            .tools button {
+                white-space: nowrap;
+            }
+            .quiet {
+                border-color: transparent;
+                background: transparent;
+                color: var(--soft);
+            }
+            main {
+                padding: 32px 0 64px;
+            }
+            .intro {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 22px;
+                justify-content: space-between;
+                align-items: center;
+            }
+            .eyebrow {
+                font: 12px var(--mono);
+                text-transform: uppercase;
+                letter-spacing: 0.1em;
+                color: var(--lime);
+                margin-bottom: 9px;
+            }
+            .intro p {
+                color: var(--soft);
+                margin-top: 7px;
+            }
+            .progress {
+                min-width: 210px;
+                max-width: 380px;
+                width: 26%;
+            }
+            .progress b {
+                font: 17px var(--mono);
+                font-weight: 600;
+            }
+            .track {
+                background: #30363e;
+                height: 5px;
+                border-radius: 5px;
+                overflow: hidden;
+                margin-top: 8px;
+            }
+            .track i {
+                display: block;
+                height: 100%;
+                background: var(--lime);
+            }
+            nav {
+                display: flex;
+                gap: 24px;
+                border-bottom: 1px solid var(--line);
+                margin: 22px 0 18px;
+                overflow: auto;
+            }
+            nav button {
+                flex: none;
+                border: none;
+                border-radius: 0;
+                background: none;
+                color: var(--soft);
+                padding: 13px 0;
+                white-space: nowrap;
+                border-bottom: 2px solid transparent;
+                font-weight: 550;
+            }
+            nav button.on {
+                border-color: var(--lime);
+                color: var(--fg);
+            }
+            nav b {
+                font: 12px var(--mono);
+                color: var(--soft);
+                padding: 3px 6px;
+                background: #292e35;
+                border-radius: 5px;
+                margin-left: 5px;
+            }
+            nav .on b {
+                color: var(--lime);
+                background: #293320;
+            }
+            .switches {
+                margin-bottom: 18px;
+                font-size: 14px;
+            }
+            .switches input {
+                width: 265px;
+            }
+            .switches select {
+                max-width: 230px;
+            }
+            .small-label {
+                font: 12px var(--mono);
+                color: var(--soft);
+            }
+            .grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fill, minmax(min(100%, 305px), 1fr));
+                gap: 18px;
+            }
+            .card {
+                background: var(--card);
+                border: 1px solid #33383e;
+                border-radius: 12px;
+                overflow: hidden;
+                display: flex;
+                flex-direction: column;
+            }
+            .card:hover {
+                border-color: #545e67;
+            }
+            .frame {
+                position: relative;
+                border: none;
+                display: grid;
+                place-items: center;
+                width: 100%;
+                height: 221px;
+                border-radius: 0;
+                cursor: zoom-in;
+                padding: 0;
+                overflow: hidden;
+                border-bottom: 1px solid var(--line);
+            }
+            .checker {
+                background-color: #24292e;
+                background-image: conic-gradient(#2b3035 25%, transparent 0 50%, #2b3035 0 75%, transparent 0);
+                background-size: 22px 22px;
+            }
+            img {
+                image-rendering: pixelated;
+            }
+            .frame img {
+                width: 100%;
+                height: 221px;
+                object-fit: contain;
+            }
+            .number {
+                position: absolute;
+                bottom: 10px;
+                right: 10px;
+                border: 1px solid #ffffff26;
+                color: #f1f4ec;
+                padding: 4px 7px;
+                border-radius: 5px;
+                background: #0c1015dc;
+                font: 12px var(--mono);
+            }
+            .info {
+                padding: 14px 15px;
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+                flex: 1;
+            }
+            .ellipsis {
+                overflow: hidden;
+                white-space: nowrap;
+                text-overflow: ellipsis;
+            }
+            .titleline {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) auto;
+                gap: 8px;
+            }
+            .titleline small {
+                display: block;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                margin-top: 2px;
+            }
+            .swatches {
+                display: flex;
+                align-items: center;
+                align-self: start;
+                margin-top: 6px;
+                overflow: hidden;
+                border-radius: 3px;
+                border: 1px solid #ffffff24;
+            }
+            .swatches i {
+                display: block;
+                width: 10px;
+                height: 15px;
+            }
+            .data {
+                display: flex;
+                justify-content: space-between;
+                gap: 3px;
+                flex-wrap: wrap;
+                font: 11.5px var(--mono);
+                color: #c6cbd0;
+                line-height: 1.6;
+            }
+            .pill {
+                font-size: 12px;
+                color: #c6ccd4;
+                background: #2a3037;
+                border-radius: 5px;
+                padding: 4px 7px;
+                line-height: 1.2;
+            }
+            .pill.hot {
+                background: #293d33;
+                color: var(--mint);
+            }
+            .pill.gold {
+                color: var(--sun);
+                background: #41361f;
+            }
+            .pills {
+                gap: 6px;
+                min-height: 22px;
+            }
+            .ratings {
+                display: grid;
+                grid-template-columns: 1.04fr 1fr 0.88fr 1.05fr;
+                gap: 5px;
+                padding-top: 12px;
+                border-top: 1px solid var(--line);
+                margin-top: auto;
+            }
+            .ratings button {
+                font-size: 12px;
+                font-weight: 550;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 4px;
+                background: #21262b;
+                padding: 9px 2px;
+                border-color: #363c43;
+                white-space: nowrap;
+            }
+            .ratings button i {
+                font: 13px/1 var(--mono);
+                color: var(--c);
+                font-style: normal;
+            }
+            .ratings button.active,
+            .ratings button:hover {
+                color: var(--c);
+                border-color: var(--c);
+                background: color-mix(in srgb, var(--c) 10%, var(--card));
+            }
+            .ratings button.active {
+                box-shadow: inset 0 -2px var(--c);
+            }
+            .table-box,
+            .note {
+                border: 1px solid var(--line);
+                border-radius: 10px;
+                overflow: auto;
+                background: var(--card);
+                margin: 14px 0;
+            }
+            .note {
+                padding: 20px;
+                line-height: 1.65;
+            }
+            .note p {
+                margin-top: 6px;
+                color: var(--soft);
+            }
+            .note strong {
+                color: var(--fg);
+            }
+            table {
+                width: 100%;
+                border-collapse: collapse;
+                font-size: 14px;
+                text-align: left;
+            }
+            th,
+            td {
+                border-bottom: 1px solid var(--line);
+                padding: 12px 18px;
+            }
+            th {
+                color: var(--soft);
+                font-size: 13px;
+                font-weight: 500;
+            }
+            tr:last-child td {
+                border: 0;
+            }
+            td {
+                overflow-wrap: anywhere;
+            }
+            td .track {
+                min-width: 70px;
+                margin: 0 auto;
+                max-width: 140px;
+            }
+            .notice {
+                margin: 15px 0 0;
+                color: var(--sun);
+                font-size: 14px;
+            }
+            .empty {
+                padding: 60px 0;
+                text-align: center;
+                color: var(--soft);
+                grid-column: 1/-1;
+            }
+            footer {
+                padding: 23px 0;
+                color: var(--soft);
+                font-size: 13px;
+            }
+            .center {
+                display: block;
+                margin: 24px auto;
+            }
+            dialog {
+                padding: 0;
+                background: var(--card);
+                color: inherit;
+                border: 1px solid #4c5056;
+                border-radius: 14px;
+                width: min(1300px, 96vw);
+                max-width: 96vw;
+                max-height: 96vh;
+            }
+            dialog::backdrop {
+                background: rgba(0, 0, 0, 0.8);
+            }
+            .detail {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) 350px;
+            }
+            .viewer {
+                height: 74vh;
+                overflow: auto;
+                display: grid;
+            }
+            .viewer > img {
+                margin: auto;
+                max-width: none;
+            }
+            .viewer img.fit {
+                width: 100%;
+                height: 74vh;
+                object-fit: contain;
+            }
+            .side {
+                padding: 20px;
+                display: flex;
+                flex-direction: column;
+                gap: 12px;
+                max-height: 82vh;
+                overflow: auto;
+            }
+            .side h2 {
+                overflow-wrap: anywhere;
+            }
+            .side .bar {
+                padding: 0;
+            }
+            .facts {
+                margin: 0;
+                display: grid;
+                grid-template-columns: auto auto;
+                gap: 5px;
+                font-size: 13px;
+            }
+            .facts dt {
+                color: var(--soft);
+            }
+            .facts dd {
+                text-align: right;
+                margin: 0;
+                font-family: var(--mono);
+            }
+            .magnify {
+                display: flex;
+                gap: 6px;
+                align-items: center;
+                padding: 12px;
+                flex-wrap: wrap;
+            }
+            .magnify button {
+                font-size: 13px;
+                padding: 6px 11px;
+            }
+            .magnify button.on {
+                color: var(--lime);
+                border-color: var(--lime);
+            }
+            .credits {
+                display: grid;
+                gap: 7px;
+                margin-top: 10px;
+            }
+            .credits label {
+                display: grid;
+                gap: 2px;
+                font-size: 13px;
+            }
+            .credits input {
+                width: 100%;
+            }
+            .near {
+                display: flex;
+                align-items: center;
+                gap: 12px;
+                text-align: left;
+                font-size: 13px;
+            }
+            .near img {
+                object-fit: contain;
+                width: 78px;
+                height: 58px;
+            }
+            .toast {
+                position: fixed;
+                z-index: 5;
+                bottom: 20px;
+                left: 50%;
+                transform: translateX(-50%);
+                border-radius: 10px;
+                border: 1px solid #59606a;
+                padding: 12px 18px;
+                background: #232a31;
+                color: var(--fg);
+                box-shadow: 0 6px 23px #0007;
+                max-width: 90vw;
+            }
+            .error {
+                color: var(--red);
+            }
+            [hidden] {
+                display: none !important;
+            }
+            @media (max-width: 810px) {
+                .wrap {
+                    width: 94%;
+                }
+                .bar {
+                    gap: 13px;
+                }
+                .tools {
+                    margin-left: 0;
+                }
+                .tools button {
+                    font-size: 13px;
+                }
+                .detail {
+                    grid-template-columns: 1fr;
+                }
+                .viewer,
+                .viewer img.fit {
+                    height: 42vh;
+                }
+                .side {
+                    max-height: none;
+                }
+                .progress {
+                    width: 100%;
+                    max-width: none;
+                }
+                .switches input {
+                    width: 100%;
+                }
+                nav {
+                    gap: 15px 19px;
+                    flex-wrap: wrap;
+                }
+                nav button {
+                    padding: 6px 0;
+                }
+                main {
+                    padding-top: 22px;
+                }
+                .ratings button {
+                    font-size: 12px;
+                }
+                .grid {
+                    grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr));
+                }
+                th,
+                td {
+                    padding: 10px;
+                }
+                .switches select {
+                    max-width: 100%;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <header>
+            <div class="wrap bar">
+                <div class="brand">
+                    <svg viewBox="0 0 10 10" aria-hidden="true">
+                        <path d="M0 0h4v4H0zM6 0h4v2H8v2H6zM0 6h2V4h2v4H2v2H0zM6 6h4v4H6z" /></svg
+                    >Pixelarter <span class="muted">/ Куратор</span>
+                </div>
+                <a id="lab" href="/" hidden>← Lab</a>
+                <div class="right tools">
+                    <button id="upload" hidden>＋ Добавить PNG</button
+                    ><input id="png" type="file" accept="image/png" multiple hidden />
+                    <button id="import">Загрузить оценки</button
+                    ><input id="json" type="file" accept=".json" hidden />
+                    <button id="export">Скачать оценки</button>
+                    <button id="build" class="primary" hidden>Пересчитать</button>
+                </div>
+            </div>
+        </header>
+        <main class="wrap">
+            <section class="intro">
+                <div>
+                    <div class="eyebrow" id="mode"></div>
+                    <h1 id="headline">Отбор работ</h1>
+                    <p id="lead"></p>
+                </div>
+                <div class="progress">
+                    <div class="row">
+                        <span class="muted">Оценено кандидатов</span><b class="right" id="count"></b>
+                    </div>
+                    <div class="track"><i id="filled"></i></div>
+                </div>
+            </section>
+            <div class="notice" id="status" role="status"></div>
+            <nav id="tabs"></nav>
+            <section class="switches" id="filters">
+                <input id="search" type="search" placeholder="Автор, название или техника…" aria-label="Поиск" />
+                <select id="filter" aria-label="Отбор">
+                    <option value="">Все работы</option>
+                    <option value="unique">По одной из группы</option>
+                    <option value="fresh">Без оценки</option>
+                    <option value="more">Больше подобных</option>
+                    <option value="use">Можно использовать</option>
+                    <option value="star">Эталоны</option>
+                    <option value="reject">Исключены</option>
+                </select>
+                <select id="sort" aria-label="Порядок">
+                    <option value="">По рекомендации</option>
+                    <option value="gap_total">По числу разрывов</option>
+                    <option value="dither_ratio">По дизерингу</option>
+                    <option value="novelty">По новизне</option>
+                    <option value="cluster">По группам</option>
+                </select>
+                <span class="small-label right" id="visible"></span>
+            </section>
+            <div id="results"></div>
+            <footer id="foot"></footer>
+        </main>
+        <dialog id="modal"></dialog>
+        <div class="toast" id="toast" hidden role="alert"></div>
+        <script src="curator-data.js"></script>
+        <script>
+            "use strict";
+            const $ = (id) => document.getElementById(id),
+                db = window.CURATOR,
+                summary = db.summary;
+            const live = location.protocol === "http:" || location.protocol === "https:";
+            const text = (x) =>
+                String(x ?? "").replace(
+                    /[&<>"']/g,
+                    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+                );
+            const pct = (x) => (100 * x).toLocaleString("ru", { maximumFractionDigits: 2 }) + "%";
+            const num = (x) => Number(x).toLocaleString("ru");
+            const choices = {
+                more: ["●", "Больше", "Хочу больше таких работ", "#74e7a5"],
+                use: ["●", "Можно", "Можно использовать", "#ffd675"],
+                reject: ["●", "Мимо", "Исключить", "#ff8985"],
+                star: ["★", "Эталон", "Эталон художественного качества", "#ffd675"],
+            };
+            const reasons = {
+                semi_alpha: "Полупрозрачность",
+                grid_or_noise: "Сетка, палитра или шум",
+                exact: "Точный дубль",
+                near: "Возможная вариация",
+                oversize_or_animated: "Размер или анимация",
+                not_lossless: "Формат с потерями",
+                invalid: "Ошибка чтения",
+                non_native_grid: "Масштаб сетки",
+            };
+            const decisions = {
+                metadata: "Нужны автор, источник и условия",
+                rights: "Уточнить условия",
+                quota: "Лимит подборки",
+                protected: "Автор контрольной группы",
+                unverified: "Независимость автора не подтверждена",
+                train: "Черновик обучения",
+                unseen: "Черновик Calib Unseen",
+            };
+            const collection = new Map([...db.train, ...db.pool].map((r) => [r.id, r]));
+            const key = "pixelarter-curator-v1:" + location.pathname;
+            const votes = { ...db.votes };
+            if (!live) {
+                try {
+                    Object.assign(votes, JSON.parse(localStorage.getItem(key) || "{}"));
+                } catch {}
+            }
+            let tab = "pool",
+                limit = 48,
+                list = [],
+                current = "",
+                busy = false,
+                timer;
+            function message(s, error = false) {
+                const box = $("toast");
+                box.textContent = s;
+                box.classList.toggle("error", error);
+                box.hidden = false;
+                if ($("modal").open) $("modal").append(box);
+                else document.body.append(box);
+                clearTimeout(timer);
+                timer = setTimeout(() => (box.hidden = true), error ? 6500 : 2300);
+            }
+            function progress() {
+                const done = db.pool.filter((r) => votes[r.id]).length;
+                $("count").textContent = done + " / " + db.pool.length;
+                $("filled").style.width = (done / Math.max(1, db.pool.length)) * 100 + "%";
+                const dirty = [...collection.values()].some((r) => (r.rating || null) !== (votes[r.id] || null));
+                $("status").textContent = live
+                    ? dirty
+                        ? "Оценки сохранены. Пересчитай очередь, чтобы обновить рекомендации и черновики."
+                        : ""
+                    : "Оценки хранятся в этом браузере. Скачай их для переноса в работающий Lab.";
+            }
+            function palette(r) {
+                return `<span class="swatches">${r.metrics.palette
+                    .slice(0, 8)
+                    .filter((c) => /^#[a-f0-9]{6}$/i.test(c))
+                    .map((c) => `<i style="background:${c}"></i>`)
+                    .join("")}</span>`;
+            }
+            function ratings(r) {
+                return `<div class="ratings">${Object.entries(choices)
+                    .map(
+                        ([k, [icon, name, title, color]], i) =>
+                            `<button data-id="${r.id}" data-rate="${k}" class="${votes[r.id] === k ? "active" : ""}" style="--c:${color}" aria-pressed="${votes[r.id] === k}" title="${i + 1} · ${title}"><i>${icon}</i>${name}</button>`,
+                    )
+                    .join("")}</div>`;
+            }
+            function labels(r) {
+                const names = [...new Set([r.focus, ...r.techniques, ...r.tags].filter(Boolean))];
+                return `<div class="pills">${r.explore ? '<span class="pill gold">Поиск нового</span>' : ""}${
+                    names
+                        .slice(0, r.explore ? 1 : 2)
+                        .map((t) => `<span class="pill ${r.focus === t ? "hot" : ""}">${text(t)}</span>`)
+                        .join("") || '<span class="pill">Группа ' + r.cluster + "</span>"
+                }</div>`;
+            }
+            function card(r) {
+                const m = r.metrics;
+                return `<article class="card"><button class="frame checker" data-open="${r.id}" aria-label="Открыть ${text(r.title)}"><img loading="lazy" src="images/${r.id}.png" alt="${text(r.title)}"><span class="number">${m.width} × ${m.height}</span></button>
+  <div class="info"><div class="titleline"><div><h3 class="ellipsis" title="${text(r.title)}">${text(r.title)}</h3>
+  <small>${text(r.author || "Автор неизвестен")} ${r.published ? " · " + text(r.published) : ""} · Группа ${r.cluster}</small></div>${palette(r)}</div>
+  <div class="data"><span>Цвета ${m.colors}</span><span>1 px · ${pct(m.isolated_ratio)}</span><span>Разрывы ${num(m.gap_total)}</span></div>${labels(r)}${ratings(r)}</div></article>`;
+            }
+
+            function coverage() {
+                const rows = summary.coverage
+                    .map(
+                        (
+                            c,
+                        ) => `<tr><td><strong>${text(c.name)}</strong><br><small>${c.technical ? "По пикселям" : "По меткам"}</small></td><td>${c.train}</td><td>${c.inbox}</td>
+  <td>${c.metric ? num(c.metric.hits) + " / " + num(c.metric.total) : "—"}</td><td><span class="pill ${c.need > 0.65 ? "gold" : "hot"}">${c.need > 0.65 ? "Высокая" : c.need > 0.3 ? "Средняя" : "Низкая"}</span></td>
+  <td><div class="track"><i style="width:${Math.round(c.need * 100)}%;background:${c.need > 0.65 ? "var(--sun)" : "var(--mint)"}"></i></div></td></tr>`,
+                    )
+                    .join("");
+                return `<div class="note"><h3>Что искать дальше</h3><p>Порог покрытия — ${summary.target} работ на категорию. Приоритет растёт, если примеров мало или модель часто ошибается. ${summary.model ? "Для " + text(summary.model) + " показано число успешных восстановлений из всех проверок." : ""}</p><p>У ${num(summary.untagged)} работ нет тематических меток. Ноль в строке «По меткам» означает отсутствие разметки по этой теме.</p></div>
+    <div class="table-box"><table><thead><tr><th>Категория</th><th>В обучении</th><th>Кандидаты</th><th>Восстановлено</th><th colspan="2">Потребность</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="note"><h3>Разделение по авторам</h3><p>Указано авторов и коллективов — ${summary.artists}. Неизвестно авторство у ${num(summary.unknown_authors)} работ. В контрольных наборах проверено ${summary.protected} работ. Известных совпадений по авторам между выборками — ${summary.author_overlap.length}.</p>
+    <p>${summary.unknown_authors ? "До уточнения авторства независимость Calib Unseen не подтверждена." : "Новые тестовые работы резервируются целиком по авторам."}</p>
+    <p>Платформы по исходным манифестам — ${text(
+        Object.entries(summary.platforms)
+            .map(([n, c]) => n + " × " + c)
+            .join(", ") || "нет данных",
+    )}.</p></div>`;
+            }
+            function rejected() {
+                return `<div class="note"><h3>Файлы остались во входящей папке</h3><p>Близкие варианты выделены по сходству с оригиналом или его отражением. При спорной оценке можно проверить файл вручную.</p></div>
+<div class="table-box"><table><thead><tr><th>Файл</th><th>Причина</th><th>Подробности проверки</th></tr></thead><tbody>${db.skipped.map((r) => `<tr><td>${text(r.path)}</td><td>${text(reasons[r.reason] || r.reason)}</td><td>${text(r.match ? r.against + " · " + r.match + " · dHash Δ " + r.distance : [...(r.details || []), ...(r.warnings || [])].join(" · ") || "—")}</td></tr>`).join("")}</tbody></table></div>`;
+            }
+            function editor(r) {
+                if (!live) return "";
+                const fields = {
+                    title: "Название",
+                    author: "Автор",
+                    source: "Источник",
+                    license: "Условия использования",
+                    era: "Эпоха",
+                    tags: "Метки через запятую",
+                };
+                return `<details><summary>Уточнить данные</summary><form class="credits" id="credits">${Object.entries(
+                    fields,
+                )
+                    .map(
+                        ([k, label]) =>
+                            `<label>${label}<input name="${k}" maxlength="1000" value="${text(k === "tags" ? r.tags.join(", ") : r[k])}"></label>`,
+                    )
+                    .join("")}<button type="submit">Сохранить и пересчитать</button></form></details>`;
+            }
+            function detail(id) {
+                const r = collection.get(id);
+                if (!r) return;
+                current = id;
+                const m = r.metrics,
+                    near = collection.get(r.similar),
+                    pos = list.findIndex((x) => x.id === id);
+                const facts = {
+                    Разрешение: m.width + " × " + m.height,
+                    Сетка: r.native ? "1×" : "проверить",
+                    "Исходный масштаб": text(r.scale) + "×",
+                    Цвета: m.colors,
+                    "Прозрачные ячейки": num(m.transparent),
+                    "Плотность границ": pct(m.edge_density),
+                    "Одиночные 1 px": pct(m.isolated_ratio),
+                    Диагонали: pct(m.diagonal_ratio),
+                    "Шахматка 2×2": pct(m.dither_ratio),
+                    "Повторяемые 2×2": num(m.sustained_dither),
+                    "Срезы штриха 1–4 px": m.mean_width ? m.mean_width.toFixed(2) + " px" : "—",
+                    Переходы: m.transition_bits.toFixed(2) + " бит",
+                    "Разрывы 1–2 px": num(m.gaps[0] + m.gaps[1]),
+                    "Разрывы 3–5 px": num(m.gaps.slice(2).reduce((x, y) => x + y, 0)),
+                    "Всего позиций": num(m.gap_total),
+                };
+                const source = /^https:\/\//i.test(r.source)
+                    ? `<a href="${text(r.source)}" target="_blank" rel="noopener noreferrer">Источник ↗</a>`
+                    : text(r.source || "Источник не указан");
+                const modal = $("modal");
+                if ($("toast") && $("toast").parentNode === modal) document.body.append($("toast"));
+                modal.innerHTML = `<div class="detail"><div><div class="viewer checker"><img id="big" class="fit" src="images/${r.id}.png" alt="${text(r.title)}"></div>
+    <div class="magnify">${[0, 1, 2, 4, 8, 16].map((z) => `<button class="${z ? "" : "on"}" data-zoom="${z}">${z ? z + "×" : "Вписать"}</button>`).join("")}<button class="right" data-prev aria-label="Предыдущая работа">←</button><button data-next aria-label="Следующая работа">→</button></div></div>
+    <div class="side"><div class="bar"><small>${r.role === "inbox" ? "Кандидат" : "Корпус"} ${pos < 0 ? "" : pos + 1 + " / " + list.length}</small><button id="close" class="right" aria-label="Закрыть">×</button></div>
+    <div><h2>${text(r.title)}</h2><p class="muted">${text(r.author || "Автор неизвестен")} ${r.published ? "· " + text(r.published) : ""}</p></div>
+    <small>${source} · ${text(r.license || "Условия не указаны")} ${text(r.era || r.platform)}</small>
+    ${editor(r)}${labels(r)}${r.role === "inbox" ? `<small>Приоритет ${r.priority} / 100 · Новизна ${pct(r.novelty)}${r.preference !== null ? " · Прогноз " + pct(r.preference) : ""}<br>${r.gaps.length ? "Мало примеров или есть ошибки — " + text(r.gaps.join(", ")) : ""}</small>` : ""}
+    <dl class="facts">${Object.entries(facts)
+        .map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`)
+        .join("")}</dl>
+    ${near ? `<button class="near" data-open="${near.id}"><img src="images/${near.id}.png" alt=""><span>Ближайшая в корпусе<br><small>${text(near.title)}</small></span></button>` : ""}
+    ${ratings(r)}<small>Клавиши 1–4 ставят оценку. Повторное нажатие снимает её.</small></div></div>`;
+                if (!modal.open) modal.showModal();
+                $("close").onclick = () => modal.close();
+                if ($("credits"))
+                    $("credits").onsubmit = (e) => {
+                        e.preventDefault();
+                        const data = Object.fromEntries(new FormData(e.target));
+                        run(async () => {
+                            await api("metadata", { id, ...data });
+                            await rebuild();
+                        });
+                    };
+            }
+            function turn(step) {
+                let i = list.findIndex((r) => r.id === current);
+                if (list.length) detail(list[i < 0 ? 0 : (i + list.length + step) % list.length].id);
+            }
+            function render() {
+                progress();
+                const options = {
+                    pool: ["Кандидаты", db.pool.length],
+                    train: ["Корпус", db.train.length],
+                    gaps: ["Покрытие", summary.coverage.length],
+                    skipped: ["Отсев", db.skipped.length],
+                    draft: ["Черновик", db.pool.filter((r) => r.decision).length],
+                };
+                $("tabs").innerHTML = Object.entries(options)
+                    .map(
+                        ([k, v]) =>
+                            `<button class="${k === tab ? "on" : ""}" data-tab="${k}">${v[0]} <b>${v[1]}</b></button>`,
+                    )
+                    .join("");
+                $("headline").textContent = {
+                    pool: "Отбор работ",
+                    train: "Действующая выборка",
+                    gaps: "Чего не хватает",
+                    skipped: "Техническая проверка",
+                    draft: "После отбора",
+                }[tab];
+                $("lead").textContent =
+                    "Проверено " +
+                    summary.input +
+                    " · Прошли " +
+                    summary.accepted +
+                    " · В обучении " +
+                    num(summary.train) +
+                    " · Групп " +
+                    summary.groups;
+                $("filters").hidden = !(tab === "train" || tab === "pool");
+                const result = $("results");
+                if (tab === "gaps") {
+                    result.innerHTML = coverage();
+                    return;
+                }
+                if (tab === "skipped") {
+                    result.innerHTML = rejected();
+                    return;
+                }
+                if (tab === "draft") {
+                    result.innerHTML = `<div class="note"><h3>Итог последнего пересчёта</h3><p>Сюда попадают одобренные кандидаты с известным авторством и условиями использования. Действующий датасет остаётся без изменений.</p>
+    <p>В обучение — ${summary.selection.train || 0}. В Calib Unseen — ${summary.selection.unseen || 0}. Манифесты сохранены в папке draft.</p></div>
+    <div class="table-box"><table><thead><tr><th>Работа</th><th>Автор</th><th>Решение</th></tr></thead><tbody>${db.pool
+        .filter((r) => r.decision)
+        .map(
+            (r) =>
+                `<tr><td><button data-open="${r.id}">${text(r.title)}</button></td><td>${text(r.author || "—")}</td><td>${text(decisions[r.decision])}</td></tr>`,
+        )
+        .join("")}</tbody></table></div>`;
+                    list = db.pool.filter((r) => r.decision);
+                    return;
+                }
+                const q = $("search").value.trim().toLowerCase(),
+                    filter = $("filter").value,
+                    sort = $("sort").value;
+                list = db[tab].filter((r) =>
+                    [r.title, r.author, r.platform, r.era, r.path, ...r.tags, ...r.techniques]
+                        .join(" ")
+                        .toLowerCase()
+                        .includes(q),
+                );
+                if (filter === "unique") {
+                    const used = new Set();
+                    list = list.filter(
+                        (r) => votes[r.id] !== "reject" && !used.has(r.cluster) && used.add(r.cluster),
+                    );
+                } else if (filter)
+                    list = list.filter((r) => (filter === "fresh" ? !votes[r.id] : votes[r.id] === filter));
+                if (sort)
+                    list.sort((a, b) =>
+                        sort === "cluster"
+                            ? a.cluster - b.cluster
+                            : (b.metrics[sort] ?? b[sort] ?? 0) - (a.metrics[sort] ?? a[sort] ?? 0),
+                    );
+                $("visible").textContent = "Показано " + Math.min(limit, list.length) + " из " + list.length;
+                result.innerHTML =
+                    '<div class="grid">' +
+                    (list.slice(0, limit).map(card).join("") ||
+                        '<div class="empty">Подходящих работ пока нет</div>') +
+                    "</div>" +
+                    (list.length > limit ? '<button class="center" id="more">Показать ещё</button>' : "");
+            }
+            async function api(route, data) {
+                const response = await fetch("/api/curator/" + route, {
+                    method: "POST",
+                    headers: {
+                        "X-Requested-With": "PixelarterLab",
+                        "Content-Type": data instanceof File ? "image/png" : "application/json",
+                    },
+                    body: data instanceof File ? data : JSON.stringify(data),
+                });
+                const payload = await response.json();
+                if (!response.ok) throw Error(payload.detail || response.status);
+                return payload;
+            }
+            async function run(task) {
+                if (busy) return;
+                try {
+                    busy = true;
+                    $("build").disabled = true;
+                    await task();
+                } catch (e) {
+                    message(e.message, true);
+                } finally {
+                    busy = false;
+                    $("build").disabled = false;
+                }
+            }
+            async function vote(updates) {
+                for (const [id, v] of Object.entries(updates)) {
+                    if (!collection.has(id) || !(v === null || Object.hasOwn(choices, v)))
+                        throw Error("Неизвестная работа или оценка");
+                }
+                if (live) {
+                    const result = await api("review", updates);
+                    for (const id of Object.keys(votes)) delete votes[id];
+                    Object.assign(votes, result.votes);
+                } else {
+                    const next = { ...votes, ...updates };
+                    localStorage.setItem(key, JSON.stringify(next));
+                    Object.assign(votes, next);
+                }
+                render();
+                if ($("modal").open) {
+                    $("modal").querySelector(".ratings").outerHTML = ratings(collection.get(current));
+                }
+            }
+            function rate(id, v) {
+                return run(() => vote({ [id]: votes[id] === v ? null : v }));
+            }
+            document.addEventListener("click", (event) => {
+                const b = event.target.closest("button");
+                if (!b) return;
+                const d = b.dataset;
+                if (d.tab) {
+                    tab = d.tab;
+                    limit = 48;
+                    $("filter").value = "";
+                    $("search").value = "";
+                    $("sort").value = "";
+                    render();
+                }
+                if (d.open) detail(d.open);
+                if (d.rate) rate(d.id, d.rate);
+                if (b.id === "more") {
+                    limit += 48;
+                    render();
+                }
+                if (d.prev !== undefined) turn(-1);
+                if (d.next !== undefined) turn(1);
+                if (d.zoom !== undefined) {
+                    const img = $("big"),
+                        z = Number(d.zoom);
+                    img.className = z ? "" : "fit";
+                    img.style.width = z ? img.naturalWidth * z + "px" : "";
+                    document.querySelectorAll("[data-zoom]").forEach((el) => el.classList.toggle("on", el === b));
+                }
+            });
+            document.addEventListener("keydown", (e) => {
+                if (!$("modal").open || e.repeat || e.target.matches("input")) return;
+                if (e.key === "ArrowRight") turn(1);
+                if (e.key === "ArrowLeft") turn(-1);
+                if (/^[1-4]$/.test(e.key)) rate(current, Object.keys(choices)[Number(e.key) - 1]);
+            });
+            for (const id of ["filter", "sort", "search"])
+                $(id).oninput = () => {
+                    limit = 48;
+                    render();
+                };
+            $("export").onclick = () => {
+                const data = Object.fromEntries(Object.entries(votes).filter(([id]) => collection.has(id)));
+                const a = document.createElement("a");
+                a.href = URL.createObjectURL(
+                    new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
+                );
+                a.download = "curator-feedback.json";
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+            };
+            $("import").onclick = () => $("json").click();
+            $("json").onchange = () =>
+                run(async () => {
+                    const file = $("json").files[0];
+                    if (!file) return;
+                    $("json").value = "";
+                    await vote(JSON.parse(await file.text()));
+                    message("Оценки загружены");
+                });
+            async function rebuild() {
+                $("status").textContent = "Обновляю профили и рекомендации…";
+                await api("build", {});
+                location.reload();
+            }
+            $("build").onclick = () => run(rebuild);
+            $("upload").onclick = () => $("png").click();
+            $("png").onchange = () =>
+                run(async () => {
+                    const files = Array.from($("png").files);
+                    $("png").value = "";
+                    for (const f of files) {
+                        $("status").textContent = "Добавляю " + f.name;
+                        await api("upload", f);
+                    }
+                    if (files.length) await rebuild();
+                });
+            for (const id of ["lab", "build", "upload"]) $(id).hidden = !live;
+            $("mode").textContent = (live ? "Lab · " : "Локальная копия · ") + (summary.backend || "Нет профилей");
+            $("foot").textContent =
+                "Клик по работе открывает просмотр до 16×. " +
+                (summary.learned
+                    ? "Порядок учитывает твои оценки."
+                    : "Персональная сортировка включится после пересчёта с шестью оценёнными работами и двумя разными оценками.") +
+                " Каждая пятая позиция отведена поиску нового.";
+            render();
+        </script>
+    </body>
+</html>
