@@ -369,6 +369,21 @@ def load_paired_suite(
     """
     suite_path = Path(suite_path)
     spec = json.loads(suite_path.read_text(encoding="utf-8"))
+    return _resolve_suite(suite_path, spec, screen_works)
+
+
+def load_batch_suite(suite_path: Path) -> tuple[str, str, list[dict[str, Any]], bool]:
+    """Resolve the same full Paired manifest and validate its optional build settings."""
+    spec = json.loads(suite_path.read_text(encoding="utf-8"))
+    strokes = spec.get("strokes", False)
+    if not isinstance(strokes, bool):
+        raise ValueError("paired_suite.json: strokes must be a boolean")
+    return (*_resolve_suite(suite_path, spec, None), strokes)
+
+
+def _resolve_suite(
+    suite_path: Path, spec: dict[str, Any], screen_works: int | None
+) -> tuple[str, str, list[dict[str, Any]]]:
     benchmark = str(spec.get("benchmark", "calib43"))
     if benchmark not in ("calib43", "calib45", "calib_art", "calib_art_quasi"):
         raise ValueError(f"Unsupported paired benchmark: {benchmark!r}")

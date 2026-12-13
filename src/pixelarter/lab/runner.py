@@ -37,7 +37,7 @@ from pixelarter.lab.metrics import (
     wild_model_metrics,
     worst_window_hotspot,
 )
-from pixelarter.lab.paired import load_paired_suite
+from pixelarter.lab.paired import load_batch_suite
 from pixelarter.lab.registry import (
     ModelEntry,
     ModelRegistry,
@@ -866,16 +866,31 @@ class LabRunner:
     ) -> BuildStats:
         """Atomically publish `index.html`, `lab-data.js`, and `ai_digest.json`."""
         self.lab_dir.mkdir(parents=True, exist_ok=True)
+        strokes_digest = None
         if paired_ui is None and paired_digest is None and auto_paired:
             paired_path = self.lab_dir / "paired_suite.json"
             if paired_path.is_file():
-                benchmark_name, benchmark_sha256, paired_works = load_paired_suite(paired_path)
+                benchmark_name, benchmark_sha256, paired_works, strokes = load_batch_suite(
+                    paired_path
+                )
                 paired_ui, paired_digest = self.evaluate_paired_cases(
                     registry,
                     paired_works,
                     benchmark_name=benchmark_name,
                     benchmark_sha256=benchmark_sha256,
                 )
+                if strokes and registry.models:
+                    from pixelarter.lab.strokes import evaluate_strokes
+
+                    strokes_digest = evaluate_strokes(
+                        self,
+                        registry,
+                        registry.models,
+                        benchmark_name,
+                        benchmark_sha256,
+                        paired_works,
+                        wild=wild_digest is not None,
+                    )
         if quasi_digest is None and auto_quasi and registry.models:
             if all(self.entry_is_runnable(m, registry) for m in registry.models):
                 resolved_quasi = self._resolve_verified_quasi_archive()
@@ -939,6 +954,9 @@ class LabRunner:
             "wild": wild_digest,
             "cache_stats": stats.__dict__,
         }
+
+        if strokes_digest is not None:
+            digest_payload["strokes"] = strokes_digest
 
         template_html = (
             files("pixelarter.lab").joinpath("templates/lab-index.html").read_text(encoding="utf-8")
