@@ -13,6 +13,7 @@ from pixelarter.lab.paired import (
 )
 from pixelarter.lab.registry import ModelEntry, ModelRegistry
 from pixelarter.lab.runner import LabRunner
+from pixelarter.lab.screen import screen_report
 from pixelarter.lab.selective import selective_report
 from pixelarter.lab.server import DEFAULT_LAB_HOST, DEFAULT_LAB_PORT, serve_lab
 from pixelarter.lab.wild import import_wild_manifest
@@ -126,6 +127,18 @@ def cmd_lab_build(args: argparse.Namespace) -> None:
     print(json.dumps(stats.__dict__, ensure_ascii=False, indent=2))
 
 
+def cmd_lab_screen(args: argparse.Namespace) -> None:
+    report = screen_report(
+        args.lab_dir,
+        args.model_a,
+        args.model_b,
+        works=args.works,
+        device=args.device,
+        batch_size=args.batch_size,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+
+
 def cmd_lab_selective(args: argparse.Namespace) -> None:
     report = selective_report(args.lab_dir, args.model_a, args.model_b)
     print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
@@ -210,6 +223,17 @@ def register_lab_subcommands(subparsers: argparse._SubParsersAction) -> None:
     bld.add_argument("--batch-size", type=int, default=16)
     bld.add_argument("--skip-idempotency", action="store_true")
     bld.set_defaults(func=cmd_lab_build)
+
+    screen = lab_sub.add_parser(
+        "screen", help="Quick A/B on a Paired subset, warming the cache without publishing"
+    )
+    screen.add_argument("--lab-dir", type=Path, required=True)
+    screen.add_argument("--model-a", help="Alias A (default from models.json)")
+    screen.add_argument("--model-b", help="Alias B (default from models.json)")
+    screen.add_argument("--works", type=int, default=5, help="Number of works sampled by area rank")
+    screen.add_argument("--device", choices=("cpu", "cuda"))
+    screen.add_argument("--batch-size", type=int, default=16)
+    screen.set_defaults(func=cmd_lab_screen)
 
     selective = lab_sub.add_parser(
         "selective", help="Score restoration and preservation from published Paired PNGs on CPU"
