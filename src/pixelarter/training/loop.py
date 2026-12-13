@@ -16,6 +16,7 @@ from ..config import Config, DataLoaderConfig, TrainingConfig
 from ..data.dataset import PixelartDataset
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
+from .strokes import StrokeTrial
 from .structural_loss import (
     CraftFlatCoherentLoss,
     CraftStructuralPixelartLoss,
@@ -206,6 +207,8 @@ def _extract_saved_sections(saved_config: object, config: Config) -> tuple[str, 
 def _validate_resume_schedule(
     saved_training: dict, training: TrainingConfig, next_epoch_1b: int
 ) -> None:
+    if saved_training.get("stroke_arm") != training.stroke_arm:
+        raise ValueError("Cannot change stroke_arm on resume")
     if saved_training.get("preservation_weight", 0.0) != training.preservation_weight:
         raise ValueError("Cannot change preservation_weight on resume. Use --init-weights instead.")
     if training.preservation_weight and (
@@ -424,11 +427,15 @@ def _sample_batch_polish_strength(
     w_start: int,
     th: int,
     tw: int,
+    fixed_draws: bool = False,
 ) -> torch.Tensor:
     """Use s=1.0 on degraded samples and U[0, 1] on clean samples to anchor slider identity."""
     center_in = inputs[:, :, h_start : h_start + th, w_start : w_start + tw]
     is_clean = (center_in == targets).all(dim=(1, 2, 3))
     s = torch.ones((inputs.shape[0], 1, 1, 1), device=inputs.device, dtype=torch.float32)
+    if fixed_draws:
+        # Keep the RNG stream identical when an edit changes clean membership.
+        return torch.where(is_clean[:, None, None, None], torch.rand_like(s), s)
     if is_clean.any():
         rand_s = torch.rand((int(is_clean.sum().item()), 1, 1, 1), device=inputs.device)
         s[is_clean] = rand_s
@@ -500,9 +507,12 @@ def _forward_train_batch(
     tw: int,
     uses_polish: bool,
     uses_unified_aux: bool,
+    fixed_draws: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     if uses_unified_aux:
-        s_batch = _sample_batch_polish_strength(active_inputs, targets, in_hs, in_ws, th, tw)
+        s_batch = _sample_batch_polish_strength(
+            active_inputs, targets, in_hs, in_ws, th, tw, fixed_draws
+        )
         outputs, rgb_mid, barrier_map = model.forward_train_aux(
             active_inputs, polish_strength=s_batch, palette=active_palettes
         )
@@ -590,6 +600,17 @@ def _unified_rgb_auxiliary(
     return stem + preserve
 
 
+def _unpack_training_batch(batch, trial, device, non_blocking):
+    if trial is not None:
+        inputs, targets = trial.apply(*batch)
+        return inputs, targets, None
+    if len(batch) == 3:
+        inputs, targets, palettes = batch
+        return inputs, targets, palettes.to(device, non_blocking=non_blocking)
+    inputs, targets = batch
+    return inputs, targets, None
+
+
 def _run_epoch(
     model: nn.Module,
     trainable_params: list[nn.Parameter],
@@ -607,6 +628,7 @@ def _run_epoch(
     max_grad_norm: float | None = 1.0,
     preservation_weight: float = 0.0,
     preservation_ring_mult: float = 1.0,
+    stroke_trial: StrokeTrial | None = None,
 ) -> tuple[float, dict[str, float] | None, _EpochGradients]:
     model.train()
     gradients = _EpochGradients()
@@ -623,12 +645,9 @@ def _run_epoch(
     stem_aux_criterion = CraftFlatCoherentLoss().to(device) if uses_unified_aux else None
     progress_bar = tqdm(dataloader, desc=epoch_desc)
     for i, batch in enumerate(progress_bar):
-        if len(batch) == 3:
-            inputs, targets, palettes = batch
-            palettes = palettes.to(device, non_blocking=non_blocking)
-        else:
-            inputs, targets = batch
-            palettes = None
+        inputs, targets, palettes = _unpack_training_batch(
+            batch, stroke_trial, device, non_blocking
+        )
         inputs = inputs.to(device, non_blocking=non_blocking)
         targets = targets.to(device, non_blocking=non_blocking)
         _, _, in_h, in_w = inputs.shape
@@ -664,6 +683,7 @@ def _run_epoch(
                 tw=tw,
                 uses_polish=uses_polish,
                 uses_unified_aux=uses_unified_aux,
+                fixed_draws=stroke_trial is not None,
             )
 
         _, _, h, w = outputs.shape
@@ -903,7 +923,10 @@ def _prepare_model_and_params(
 
     if resolved_init is not None:
         peek_init = load_checkpoint(resolved_init)
-        if is_pass1_teacher_checkpoint(peek_init, config.model.name):
+        if config.training.stroke_arm:
+            model.load_state_dict(_extract_model_state(peek_init, resolved_init), strict=True)
+            del peek_init
+        elif is_pass1_teacher_checkpoint(peek_init, config.model.name):
             del peek_init
             teacher, t_win, t_tgt = load_pass1_teacher(
                 resolved_init,
@@ -969,6 +992,18 @@ def _attach_teacher_cache_to_dataset(
     return teacher_cache
 
 
+def _training_dataset(config, resume_from, resolved_init, resolved_tail_init, teacher_from):
+    stroke_arm = config.training.stroke_arm
+    if stroke_arm == "select":
+        raise ValueError("Choose --stroke-arm for Stage 8.6")
+    if stroke_arm and (not (resume_from or resolved_init) or resolved_tail_init or teacher_from):
+        raise ValueError("Use one full 8.5 strong --init-weights or resume the same stroke arm")
+    dataset = PixelartDataset(config.dataset, config.degradation)
+    if stroke_arm:
+        dataset.stroke_visibility = True
+    return dataset
+
+
 def train_loop(
     config: Config,
     *,
@@ -994,7 +1029,10 @@ def train_loop(
     if seed is not None:
         _seed_rng(seed, device)
 
-    dataset = PixelartDataset(config.dataset, config.degradation)
+    stroke_arm = config.training.stroke_arm
+    dataset = _training_dataset(
+        config, resume_from, resolved_init, resolved_tail_init, teacher_from
+    )
     model, trainable_params, teacher_cache = _prepare_model_and_params(
         config, device, seed, resume_from, resolved_init, resolved_tail_init
     )
@@ -1053,6 +1091,7 @@ def train_loop(
         current_lr = _update_epoch_lr(model, optimizer, config.training, epoch + 1)
         print(f"Epoch [{epoch + 1}/{config.training.epochs}] lr={current_lr:.12g}")
 
+        trial = StrokeTrial(stroke_arm, config.training.seed, epoch) if stroke_arm else None
         avg_loss, avg_comps, gradients = _run_epoch(
             model,
             trainable_params,
@@ -1069,6 +1108,7 @@ def train_loop(
             max_grad_norm=max_grad_norm,
             preservation_weight=config.training.preservation_weight,
             preservation_ring_mult=config.training.preservation_ring_mult,
+            stroke_trial=trial,
         )
         _synchronize_if_cuda(device)
         epoch_sec = max(0.0, time.perf_counter() - epoch_t0)
@@ -1093,6 +1133,8 @@ def train_loop(
             gradients=gradients,
             epoch_history=epoch_history,
         )
+        if trial is not None:
+            timing["epoch_history"][-1]["strokes"] = trial.report()
         print(f"Epoch [{epoch + 1}/{config.training.epochs}] Average Loss: {avg_loss:.4f}")
         stats = timing["last_gradients"]
         print(

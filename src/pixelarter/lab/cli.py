@@ -16,6 +16,7 @@ from pixelarter.lab.runner import LabRunner
 from pixelarter.lab.screen import screen_report
 from pixelarter.lab.selective import selective_report
 from pixelarter.lab.server import DEFAULT_LAB_HOST, DEFAULT_LAB_PORT, serve_lab
+from pixelarter.lab.strokes import stroke_report
 from pixelarter.lab.wild import import_wild_manifest
 
 
@@ -127,6 +128,18 @@ def cmd_lab_build(args: argparse.Namespace) -> None:
     print(json.dumps(stats.__dict__, ensure_ascii=False, indent=2))
 
 
+def cmd_lab_strokes(args: argparse.Namespace) -> None:
+    report = stroke_report(
+        args.lab_dir,
+        args.models,
+        works=args.works,
+        device=args.device,
+        batch_size=args.batch_size,
+        wild=args.wild,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+
+
 def cmd_lab_screen(args: argparse.Namespace) -> None:
     report = screen_report(
         args.lab_dir,
@@ -223,6 +236,23 @@ def register_lab_subcommands(subparsers: argparse._SubParsersAction) -> None:
     bld.add_argument("--batch-size", type=int, default=16)
     bld.add_argument("--skip-idempotency", action="store_true")
     bld.set_defaults(func=cmd_lab_build)
+
+    strokes = lab_sub.add_parser(
+        "strokes", help="Evaluate broken and dotted strokes without publishing"
+    )
+    strokes.add_argument("--lab-dir", type=Path, required=True)
+    strokes.add_argument(
+        "--models", nargs="+", required=True, help="Registered Lab aliases to compare"
+    )
+    strokes.add_argument(
+        "--works", type=int, help="Optional area-rank screen size. Default: full suite"
+    )
+    strokes.add_argument("--device", choices=("cpu", "cuda"))
+    strokes.add_argument("--batch-size", type=int, default=16)
+    strokes.add_argument(
+        "--wild", action="store_true", help="Also measure joins on untouched Wild grids"
+    )
+    strokes.set_defaults(func=cmd_lab_strokes)
 
     screen = lab_sub.add_parser(
         "screen", help="Quick A/B on a Paired subset, warming the cache without publishing"

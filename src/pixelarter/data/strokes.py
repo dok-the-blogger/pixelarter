@@ -1,0 +1,173 @@
+"""Selective corruption of 1px runs and intentional gaps on the logical pixel grid."""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .pseudo_pixelart import _pack_rgb
+
+_DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))
+
+
+@dataclass(frozen=True)
+class Stroke:
+    """Two intact anchors enclosing a short editable interval."""
+
+    y: int
+    x: int
+    dy: int
+    dx: int
+    length: int
+    kind: str
+
+    @property
+    def dotted(self):
+        return self.kind == "dotted"
+
+    def at(self, step: int) -> tuple[int, int]:
+        return self.y + self.dy * step, self.x + self.dx * step
+
+    def path(self) -> list[tuple[int, int]]:
+        return [self.at(i) for i in range(self.length + 2)]
+
+    def sides(self, step: int) -> tuple[tuple[int, int], tuple[int, int]]:
+        y, x = self.at(step)
+        return (y - self.dx, x + self.dy), (y + self.dx, x - self.dy)
+
+
+def _interior(valid: np.ndarray) -> np.ndarray:
+    padded = np.pad(valid.astype(bool), 1)
+    return np.lib.stride_tricks.sliding_window_view(padded, (3, 3)).all(axis=(2, 3))
+
+
+def _shift(a: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    """Return the neighbor at +dy,+dx. Zero beyond the image, without wraparound."""
+    h, w = a.shape
+    out = np.zeros_like(a)
+    if abs(dy) < h and abs(dx) < w:
+        out[max(-dy, 0) : h - max(dy, 0), max(-dx, 0) : w - max(dx, 0)] = a[
+            max(dy, 0) : h - max(-dy, 0), max(dx, 0) : w - max(-dx, 0)
+        ]
+    return out
+
+
+def _parallel(keys, interior, degree, dy, dx, ahead):
+    # Two parallel 1px strands sharing an intact one-cell channel.
+    strand = interior & (degree == 2)
+    for sign in (-1, 1):
+        strand &= _shift(keys, sign * dx, -sign * dy) == keys
+    channel = ahead(keys, 1)
+    parallel = strand & ahead(strand, 2) & (ahead(keys, 2) == keys) & (channel != keys)
+    for sign in (-1, 1):
+        parallel &= _shift(channel, sign * dx, -sign * dy) == channel
+    for y, x in zip(*np.nonzero(parallel), strict=True):
+        yield Stroke(int(y), int(x), dy, dx, 1, "parallel")
+
+
+def _direction_candidates(keys, interior, degree, dy, dx, bridge, lengths):
+    """Use existing RGB runs only. A diagonal already connects corner-touching cells."""
+
+    def ahead(arr, step):
+        return _shift(arr, dy * step, dx * step)
+
+    a = _shift(keys, -dx, dy)
+    b = _shift(keys, dx, -dy)
+    same_sides = a == b
+    on_background = a == keys
+    prev = ahead(keys, -1) == keys
+    nxt = ahead(keys, 1) == keys
+    # No same-color support off the axis (thick lines, crossings, checkerboards).
+    thin = interior & (degree == prev.astype(np.uint8) + nxt)
+    dashed = thin & prev & ahead(interior, -1)
+    ends = thin & nxt & ahead(interior, 1)
+    if bridge and (dy == 0 or dx == 0) and 1 in lengths:
+        yield from _parallel(keys, interior, degree, dy, dx, ahead)
+    for length in lengths:
+        step = length + 1
+        same = ahead(keys, step) == keys
+        if bridge:
+            # Require two collinear segments or a genuine rhythm of at least three dots.
+            pair = dashed & ahead(ends, step)
+            dot = thin & (degree == 0)
+            repeated = (ahead(dot, -step) & (ahead(keys, -step) == keys)) | (
+                ahead(dot, 2 * step) & (ahead(keys, 2 * step) == keys)
+            )
+            dotted = dot & ahead(dot, step) & repeated
+            viable = (pair | dotted) & same
+            for k in range(1, step):
+                # Only close gaps in a homogeneous background, never across an edge.
+                viable &= ahead(interior, k) & (ahead(keys, k) != keys)
+                viable &= ahead(same_sides & on_background, k)
+                viable &= ahead(keys, k) == ahead(keys, 1)
+        else:
+            viable = dashed & ahead(ends, step) & same
+            inside = ahead(same_sides, 1)
+            for k in range(1, step):
+                viable &= ahead(thin, k) & (ahead(keys, k) == keys)
+                viable &= ahead(same_sides, k) == inside
+        if bridge:
+            yield from _events(viable & dotted, dy, dx, length, "dotted")
+            yield from _events(viable & pair, dy, dx, length, "dashed")
+        else:
+            yield from _events(viable & inside, dy, dx, length, "interior")
+            yield from _events(viable & ~inside, dy, dx, length, "boundary")
+
+
+def _events(mask, dy, dx, length, kind):
+    for y, x in zip(*np.nonzero(mask), strict=True):
+        yield Stroke(int(y), int(x), dy, dx, length, kind)
+
+
+def candidates(rgb, valid, *, bridge, lengths=None):
+    """Yield thin straight runs in four orientations, excluding invalid neighborhoods."""
+    if lengths is None:
+        lengths = (1, 2) if bridge else (1, 2, 3, 4, 5)
+    keys = _pack_rgb(rgb)
+    interior = _interior(valid)
+    degree = np.zeros_like(keys, dtype=np.uint8)
+    for dy, dx in _DIRECTIONS:
+        degree += _shift(keys, dy, dx) == keys
+        degree += _shift(keys, -dy, -dx) == keys
+    for dy, dx in _DIRECTIONS:
+        yield from _direction_candidates(keys, interior, degree, dy, dx, bridge, lengths)
+
+
+def _fade(ink, background, fraction):
+    blended = np.rint(ink * (1 - fraction) + background * fraction).astype(np.uint8)
+    # Adjacent RGB codes can have no representable intermediate shade.
+    if np.array_equal(blended, ink) or np.array_equal(blended, background):
+        return None
+    return blended
+
+
+def corrupt_strokes(truth, visible, *, bridge, rng, limit, source=None, lengths=None):
+    """Return a new RGB input and disjoint events. Leave existing damage untouched."""
+    out = (truth if source is None else source).copy()
+    available = visible & np.all(out == truth, axis=-1)
+    pool = list(candidates(truth, visible, bridge=bridge, lengths=lengths))
+    if not pool or limit <= 0:
+        return out, []
+    rng.shuffle(pool)
+    selected = []
+    for event in pool:
+        line = event.path()
+        if not all(available[point] for point in line):
+            continue
+        side = int(rng.integers(2))
+        ink = truth[line[0]]
+        fill = [ink] * event.length
+        if not bridge:
+            fill = [truth[event.sides(k)[side]] for k in range(1, event.length + 1)]
+            if event.kind == "interior" and event.length > 2:
+                fraction = rng.uniform(0.65, 0.85)
+                fill = [_fade(ink, bg, fraction) for bg in fill]
+                if any(pixel is None for pixel in fill):
+                    continue
+        for point, pixel in zip(line[1:-1], fill, strict=True):
+            out[point] = pixel
+        selected.append(event)
+        for y, x in line:
+            available[y - 1 : y + 2, x - 1 : x + 2] = False
+        if len(selected) >= limit:
+            break
+    return out, selected

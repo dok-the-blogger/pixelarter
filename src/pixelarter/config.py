@@ -93,6 +93,9 @@ def _validate_cosine_schedule(training: "TrainingConfig") -> None:
         )
 
 
+STROKE_ARMS = ("control", "gaps", "bidirectional")
+
+
 @dataclass
 class TrainingConfig:
     epochs: int = 100
@@ -124,6 +127,7 @@ class TrainingConfig:
     stem_lr_mult: float | None = None
     preservation_weight: float = 0.0
     preservation_ring_mult: float = 1.0
+    stroke_arm: str | None = None
 
     def __post_init__(self):
         if self.lr_schedule not in ("constant", "cosine"):
@@ -256,6 +260,17 @@ class Config:
     degradation: DegradationConfig = field(default_factory=DegradationConfig)
 
     def __post_init__(self) -> None:
+        if self.training.stroke_arm is not None and (
+            self.training.stroke_arm not in ("select", *STROKE_ARMS)
+            or self.training.preservation_weight != 0.15
+            or self.training.preservation_ring_mult != 2.0
+            or self.training.seed is None
+            or self.training.seed < 0
+            or self.dataset.source_format != "pixelart"
+            or not self.degradation.enabled
+            or self.degradation.profile != "unified_art_v2"
+        ):
+            raise ValueError("Stroke trials require the indexed Stage 8.5 strong recipe and a seed")
         if self.training.preservation_weight and (
             self.model.name != "unified_palette_cnn"
             or self.model.head_type != "rgb"
@@ -265,9 +280,23 @@ class Config:
                 "preservation_weight requires unified_palette_cnn with RGB and structural_v7"
             )
 
+    def with_stroke_arm(self, arm: str) -> "Config":
+        if self.training.stroke_arm != "select" or arm not in STROKE_ARMS:
+            raise ValueError("Use the Stage 8.6 recipe and a known stroke arm")
+        return replace(
+            self,
+            training=replace(
+                self.training, stroke_arm=arm, save_dir=f"{self.training.save_dir}_{arm}"
+            ),
+        )
+
     def with_preservation_arm(self, arm: str) -> "Config":
         """Derive each independent trial from the same recipe, including for non-CLI runners."""
-        if arm not in PRESERVATION_ARMS or not self.training.preservation_weight:
+        if (
+            self.training.stroke_arm is not None
+            or arm not in PRESERVATION_ARMS
+            or not self.training.preservation_weight
+        ):
             raise ValueError("Select a known arm and a positive training.preservation_weight")
         output = Path(self.training.save_dir)
         training = replace(

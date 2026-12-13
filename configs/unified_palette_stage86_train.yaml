@@ -1,0 +1,49 @@
+# Initialize from the full Stage 8.5 strong checkpoint via --init-weights and --stroke-arm.
+dataset:
+  data_dir: "pixelarter/datasets/merged/corpus-v2-v3-v4-plus-art-v4.jsonl"
+  input_size: 64
+  target_size: 16
+  epoch_length: 5000
+  source_format: "pixelart"
+  pixelart_cache_mib: 512
+  art_v4_pool_prob: 0.50
+
+dataloader:
+  batch_size: 16
+  num_workers: 4
+  shuffle: true
+  persistent_workers: true
+  pin_memory: true
+  prefetch_factor: 4
+
+model:
+  name: "unified_palette_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 128
+  num_blocks: 16
+
+training:
+  stroke_arm: select
+  epochs: 8
+  lr: 0.00002
+  device: "cuda"
+  save_dir: "runs/unified_palette_stage86"
+  log_every_n_steps: 50
+  loss: "structural_v7"
+  seed: 42
+  lr_schedule: "cosine"
+  min_lr: 0.000002
+  lr_decay_start_epoch: 0
+  lr_decay_end_epoch: 8
+  warmup_epochs: 1
+  amp: "auto"
+  max_grad_norm: 1.0
+  stem_lr_mult: 0.25
+  preservation_weight: 0.15
+  preservation_ring_mult: 2.0
+
+degradation:
+  enabled: true
+  profile: "unified_art_v2"
