@@ -110,6 +110,7 @@ svg.chart{width:100%;height:320px;background:#0e1217;border:1px solid var(--bord
     <button class="tab active" data-tab="wild">Полевые (Wild)<span class="cnt" id="cnt-wild"></span></button>
     <button class="tab" data-tab="paired">Эталоны (Paired)<span class="cnt" id="cnt-paired"></span></button>
     <button class="tab" data-tab="curves">Кривые обучения</button>
+    <a id="curator-link" href="/curator/" style="display:none;text-decoration:none;color:var(--accent);align-self:center;padding:0 10px">Куратор ↗</a>
   </div>
   <div class="controls">
     <label class="slot-label"><span class="badge badge-a">База A</span><select id="sel-a"></select></label>
@@ -610,6 +611,7 @@ async function connectLiveServerIfAvailable() {
     }
     state.liveUploads = Array.isArray(data.uploads) ? data.uploads : [];
     const st = data.status || {};
+    if (st.curator) document.getElementById("curator-link").style.display = "inline-block";
     const devLabel = st.cuda_name ? `CUDA · ${st.cuda_name}` : (st.device || "Python").toUpperCase();
     document.getElementById("live-badge-text").textContent = `Live Python · ${devLabel}`;
     document.getElementById("live-badge").style.display = "inline-flex";

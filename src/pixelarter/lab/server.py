@@ -259,6 +259,14 @@ class LabLiveWorkspace:
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self.uploads_index_path, {"schema_version": 1, "uploads": items})
 
+    def curator_dir(self) -> Path | None:
+        folder = self.lab_dir if (self.lab_dir / "curator.json").is_file() else self.lab_dir.parent / "curator"
+        if folder.is_symlink() or (folder != self.lab_dir and self.lab_dir.name != "lab"):
+            return None
+        if (folder / "curator.json").is_file() and (folder / "curator-report.json").is_file():
+            return folder
+        return None
+
     def status_payload(self) -> dict[str, Any]:
         with self._lock:
             reg = self._registry()
@@ -271,6 +279,7 @@ class LabLiveWorkspace:
                 "device": self.device,
                 "cuda_name": cuda_name,
                 "models_count": len(reg.models),
+                "curator": self.curator_dir() is not None,
             }
 
     def state_payload(self, model_a: str | None = None, model_b: str | None = None) -> dict[str, Any]:
@@ -873,7 +882,9 @@ class _LabRequestHandler(BaseHTTPRequestHandler):
 
     def _dispatch_get(self, route: str, query: dict[str, list[str]], *, set_cookie: bool) -> None:
         ws = self.server.workspace
-        if route == "/api/lab/status":
+        if route.startswith("/curator/"):
+            self._serve_curator(route, set_cookie)
+        elif route == "/api/lab/status":
             self._send_json(200, ws.status_payload(), set_cookie=set_cookie)
         elif route == "/api/lab/state":
             ma = query.get("model_a", [None])[0]
@@ -903,6 +914,49 @@ class _LabRequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"detail": "Not found"})
 
+    def _serve_curator(self, route: str, set_cookie: bool) -> None:
+        folder = self.server.workspace.curator_dir()
+        if folder is None:
+            self._send_json(404, {"detail": "Curator is not configured"})
+            return
+        from pixelarter.curator.build import template, votes
+
+        match = re.fullmatch(r"/curator/images/([0-9a-f]{64}\.png)", route)
+        if route == "/curator/":
+            body, mime = template().encode(), "text/html; charset=utf-8"
+        elif route == "/curator/curator-data.js":
+            # Serve JSON as data, never execute a writable JS file from the workspace.
+            report = json.loads((folder / "curator-report.json").read_text("utf-8"))
+            report["votes"] = votes(folder)
+            body = ("window.CURATOR=" + json.dumps(report).replace("<", "\\u003c") + ";").encode()
+            mime = "application/javascript; charset=utf-8"
+        elif match and (image := folder / "images" / match[1]).is_file() and image.resolve().parent == folder / "images":
+            body, mime = image.read_bytes(), "image/png"
+        else:
+            self._send_json(404, {"detail": "Not found"})
+            return
+        self._send_bytes(200, body, mime, set_cookie=set_cookie)
+
+    def _post_curator(self, route: str) -> None:
+        folder = self.server.workspace.curator_dir()
+        if folder is None:
+            raise LabRequestError("Curator is not configured", status=404)
+        from pixelarter.curator.build import add_png, annotate, build, review
+
+        try:
+            if route == "/api/curator/review":
+                self._send_json(200, {"votes": review(folder, self._read_json())})
+            elif route == "/api/curator/metadata":
+                self._send_json(200, annotate(folder, self._read_json()))
+            elif route == "/api/curator/build":
+                self._send_json(200, build(folder))
+            elif route == "/api/curator/upload":
+                self._send_json(200, {"id": add_png(folder, self._read_body_bytes(MAX_UPLOAD_BYTES))})
+            else:
+                self._send_json(404, {"detail": "Not found"})
+        except (ValueError, OSError) as exc:
+            raise LabRequestError(str(exc)) from exc
+
     def _serve_crop(self, name: str, set_cookie: bool) -> bool:
         crop_file = (self.server.workspace.lab_dir / "crops" / name).resolve()
         if CROP_NAME_RE.fullmatch(name) and crop_file.is_file():
@@ -924,7 +978,9 @@ class _LabRequestHandler(BaseHTTPRequestHandler):
 
     def _dispatch_post(self, route: str, query: dict[str, list[str]]) -> None:
         ws = self.server.workspace
-        if route == "/api/lab/upload":
+        if route.startswith("/api/curator/"):
+            self._post_curator(route)
+        elif route == "/api/lab/upload":
             self._handle_upload(query)
         elif route == "/api/lab/recompute":
             body = self._read_json()

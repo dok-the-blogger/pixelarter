@@ -973,7 +973,18 @@ class LabRunner:
             + ";\n"
         )
 
+        template_html = self._curator_view(
+            template_html, digest_payload, bool(registry.models or wild_ui or paired_ui)
+        )
         atomic_write_text(self.lab_dir / "lab-data.js", data_js)
         atomic_write_json(self.lab_dir / "ai_digest.json", digest_payload)
         atomic_write_text(self.lab_dir / "index.html", template_html)
         return stats
+
+    def _curator_view(self, template_html, digest_payload, has_bench):
+        if not (self.lab_dir / "curator.json").is_file():
+            return template_html
+        from pixelarter.curator.build import build, template
+
+        digest_payload["curator"] = build(self.lab_dir)
+        return template_html if has_bench else template()
