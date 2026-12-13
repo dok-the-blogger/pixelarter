@@ -27,6 +27,7 @@ from .structural_loss import (
     UnifiedContourArtLoss,
     preservation_loss,
     preservation_map,
+    stroke_edit_loss,
 )
 from .teacher_cache import (
     Pass1TeacherCache,
@@ -209,6 +210,8 @@ def _validate_resume_schedule(
 ) -> None:
     if saved_training.get("stroke_arm") != training.stroke_arm:
         raise ValueError("Cannot change stroke_arm on resume")
+    if saved_training.get("stroke_loss_weight", 0.0) != training.stroke_loss_weight:
+        raise ValueError("Cannot change stroke_loss_weight on resume. Use --init-weights instead.")
     if saved_training.get("preservation_weight", 0.0) != training.preservation_weight:
         raise ValueError("Cannot change preservation_weight on resume. Use --init-weights instead.")
     if training.preservation_weight and (
@@ -586,18 +589,28 @@ def _unified_rgb_auxiliary(
     preservation_weight: float,
     ring_mult: float,
     components: dict[str, float],
+    *,
+    stroke_loss_weight: float = 0.0,
+    stroke_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Keep the legacy stem objective and optionally protect both RGB outputs."""
-    stem = UNIFIED_STEM_AUX_WEIGHT * criterion(mid, target)
-    if not preservation_weight:
-        return stem
-    weights = preservation_map(source, target, ring_mult)
-    preserve = preservation_weight * (
-        preservation_loss(pred, target, weights)
-        + UNIFIED_STEM_AUX_WEIGHT * preservation_loss(mid, target, weights)
-    )
-    components["preservation"] = preserve.detach().item()
-    return stem + preserve
+    """Keep the legacy stem objective and optionally protect/restore RGB outputs."""
+    total = UNIFIED_STEM_AUX_WEIGHT * criterion(mid, target)
+    if preservation_weight:
+        weights = preservation_map(source, target, ring_mult)
+        preserve = preservation_weight * (
+            preservation_loss(pred, target, weights)
+            + UNIFIED_STEM_AUX_WEIGHT * preservation_loss(mid, target, weights)
+        )
+        components["preservation"] = preserve.detach().item()
+        total = total + preserve
+    if stroke_loss_weight > 0.0 and stroke_mask is not None:
+        stroke = stroke_loss_weight * (
+            stroke_edit_loss(pred, target, stroke_mask)
+            + UNIFIED_STEM_AUX_WEIGHT * stroke_edit_loss(mid, target, stroke_mask)
+        )
+        components["stroke"] = stroke.detach().item()
+        total = total + stroke
+    return total
 
 
 def _unpack_training_batch(batch, trial, device, non_blocking):
@@ -629,6 +642,7 @@ def _run_epoch(
     preservation_weight: float = 0.0,
     preservation_ring_mult: float = 1.0,
     stroke_trial: StrokeTrial | None = None,
+    stroke_loss_weight: float = 0.0,
 ) -> tuple[float, dict[str, float] | None, _EpochGradients]:
     model.train()
     gradients = _EpochGradients()
@@ -711,6 +725,18 @@ def _run_epoch(
                     preservation_weight,
                     preservation_ring_mult,
                     batch_comps,
+                    stroke_loss_weight=stroke_loss_weight,
+                    stroke_mask=stroke_trial.last_mask if stroke_trial is not None else None,
+                )
+            if stroke_trial is not None:
+                stroke_trial.finish_step(
+                    applied=(
+                        stem_aux_criterion is not None
+                        and rgb_mid is not None
+                        and active_inputs is inputs
+                    ),
+                    self_refine=active_inputs is not inputs,
+                    active=stroke_loss_weight > 0.0,
                 )
             if uses_unified_aux and barrier_map is not None and active_inputs is inputs:
                 barrier_cropped = (
@@ -820,6 +846,7 @@ def _build_timing_summary(
         "loss_function": str(config.training.loss),
         "preservation_weight": config.training.preservation_weight,
         "preservation_ring_mult": config.training.preservation_ring_mult,
+        "stroke_loss_weight": config.training.stroke_loss_weight,
         "last_loss": avg_loss,
         "last_loss_components": avg_components,
         "last_gradients": summary,
@@ -1109,6 +1136,7 @@ def train_loop(
             preservation_weight=config.training.preservation_weight,
             preservation_ring_mult=config.training.preservation_ring_mult,
             stroke_trial=trial,
+            stroke_loss_weight=config.training.stroke_loss_weight,
         )
         _synchronize_if_cuda(device)
         epoch_sec = max(0.0, time.perf_counter() - epoch_t0)

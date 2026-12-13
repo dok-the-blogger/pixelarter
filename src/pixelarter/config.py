@@ -128,6 +128,7 @@ class TrainingConfig:
     preservation_weight: float = 0.0
     preservation_ring_mult: float = 1.0
     stroke_arm: str | None = None
+    stroke_loss_weight: float = 0.0
 
     def __post_init__(self):
         if self.lr_schedule not in ("constant", "cosine"):
@@ -187,7 +188,7 @@ class TrainingConfig:
                 "training.stem_lr_mult must be a finite float in (0, 2.0] or None, "
                 f"got {self.stem_lr_mult!r}"
             )
-        for key in ("preservation_weight", "preservation_ring_mult"):
+        for key in ("preservation_weight", "preservation_ring_mult", "stroke_loss_weight"):
             value = getattr(self, key)
             if (
                 isinstance(value, bool)
@@ -260,6 +261,8 @@ class Config:
     degradation: DegradationConfig = field(default_factory=DegradationConfig)
 
     def __post_init__(self) -> None:
+        if self.training.stroke_loss_weight > 0.0 and self.training.stroke_arm is None:
+            raise ValueError("training.stroke_loss_weight requires training.stroke_arm")
         if self.training.stroke_arm is not None and (
             self.training.stroke_arm not in ("select", *STROKE_ARMS)
             or self.training.preservation_weight != 0.15
@@ -286,9 +289,27 @@ class Config:
         return replace(
             self,
             training=replace(
-                self.training, stroke_arm=arm, save_dir=f"{self.training.save_dir}_{arm}"
+                self.training,
+                stroke_arm=arm,
+                stroke_loss_weight=0.0 if arm == "control" else self.training.stroke_loss_weight,
+                save_dir=f"{self.training.save_dir}_{arm}",
             ),
         )
+
+    def with_stroke_loss_weight(self, weight: float) -> "Config":
+        training = replace(self.training, stroke_loss_weight=weight)
+        return Config(
+            dataset=self.dataset,
+            dataloader=self.dataloader,
+            model=self.model,
+            training=training,
+            degradation=self.degradation,
+        )
+
+    def with_save_dir(self, save_dir: str) -> "Config":
+        if not isinstance(save_dir, str) or not save_dir.strip():
+            raise ValueError("training.save_dir must be a non-empty path string")
+        return replace(self, training=replace(self.training, save_dir=save_dir))
 
     def with_preservation_arm(self, arm: str) -> "Config":
         """Derive each independent trial from the same recipe, including for non-CLI runners."""

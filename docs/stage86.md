@@ -56,3 +56,16 @@ Check the benchmark and suite fingerprint before comparing reports. Hold the pal
 | Wild observed_join | Same join detector using the nearest-palette input grid as a proxy. The model receives the unmodified RGB grid. Inspect medoid and mean separately. Wild has no ground truth. |
 
 Compare gains against both the parent and control. Check whether bidirectional restores spaces better than gaps while retaining gap recovery. Review new clean joins and increases in changed gaps or thickening. Check clean damage, 1px recall, dither, contour, JPEG and overall results on the established suites alongside these diagnostics. Inspect Wild crops with thin hair, contours and intentional dots side by side. A synthetic score alone cannot promote a model.
+
+## Stage 8.6b • targeted stroke-pixel loss
+
+In Stage 8.6, synthetic gap and bridge edits touched only ~0.05% of supervised crop pixels over 8 epochs; our working hypothesis for Stage 8.6b is that unweighted full-crop gradients are too diluted to teach gap recovery. Stage 8.6b keeps the exact same matched data stream, `StrokeTrial` RNG, and model inputs (no mask is ever passed to the network), and adds a loss-only weight `training.stroke_loss_weight` (default `0.0` for backward compatibility, `0.03` in `configs/unified_palette_stage86b_train.yaml`) on the exact pixels modified by `StrokeTrial.apply()`.
+
+The term combines RGB Smooth L1 (`beta=1/255`) and Oklab Charbonnier (`eps=1e-3`) on both the main RGB output and the unified stem (`UNIFIED_STEM_AUX_WEIGHT=0.15`), normalized over the count of edited pixels in the batch (`0.0` on empty masks) and applied on Pass-1 steps only. CPU gradient calibration against `base_loss` puts moderate weight around `0.03` (~35–40% of base grad L2 at ~2 edited px/batch) and stronger weight around `0.08` (~90–100%). Selecting `--stroke-arm control` always forces `stroke_loss_weight=0.0`. Use `--stroke-loss-weight <float>` and optional `--save-dir <dir>` to sweep matched arms from the Stage 8.6 Gaps parent (for example, `gaps` with `0.0`, `0.03`, `0.08` plus `bidirectional` with `0.03`). Inspect `stroke_loss_weight`, `last_loss_components.stroke`, `epoch_history[i].loss_components.stroke` (omitted when `stroke_loss_weight == 0.0`), and `epoch_history[i].strokes.stroke_loss` (Pass-1 weighted steps/pixels vs. skipped self-refine steps) in `training_metrics.json`.
+
+```sh
+python scripts/train.py --config configs/unified_palette_stage86b_train.yaml --init-weights "$PARENT" --stroke-arm gaps --stroke-loss-weight 0.0 --save-dir runs/stage86b_gaps_w0
+python scripts/train.py --config configs/unified_palette_stage86b_train.yaml --init-weights "$PARENT" --stroke-arm gaps --stroke-loss-weight 0.03 --save-dir runs/stage86b_gaps_w003
+python scripts/train.py --config configs/unified_palette_stage86b_train.yaml --init-weights "$PARENT" --stroke-arm gaps --stroke-loss-weight 0.08 --save-dir runs/stage86b_gaps_w008
+python scripts/train.py --config configs/unified_palette_stage86b_train.yaml --init-weights "$PARENT" --stroke-arm bidirectional --stroke-loss-weight 0.03 --save-dir runs/stage86b_bi_w003
+```

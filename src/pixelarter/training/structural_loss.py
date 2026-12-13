@@ -81,6 +81,21 @@ def preservation_loss(
     return (weights * error).mean()
 
 
+def stroke_edit_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Targeted RGB + Oklab loss normalized over synthetically edited stroke pixels."""
+    pred_f = pred.float()
+    target_f = target.detach().float()
+    rgb_err = F.smooth_l1_loss(pred_f, target_f, beta=1.0 / 255.0, reduction="none").mean(
+        dim=1, keepdim=True
+    )
+    pred_ok = srgb_to_oklab(pred_f.permute(0, 2, 3, 1))
+    target_ok = srgb_to_oklab(target_f.permute(0, 2, 3, 1))
+    ok_err = charbonnier_vec(pred_ok - target_ok, eps=1e-3).unsqueeze(1)
+    mask_f = mask.to(device=pred_f.device, dtype=torch.float32)
+    denom = mask_f.sum().clamp(min=1.0)
+    return (mask_f * (0.5 * rgb_err + 0.5 * ok_err)).sum() / denom
+
+
 def target_isolation_map(tgt_ok_bhwc: torch.Tensor, contrast_ref: float = 0.20) -> torch.Tensor:
     """Compute 8-neighbor Oklab isolation score in [0, 1] from detached clean target patches."""
     b, h, w, _ = tgt_ok_bhwc.shape
