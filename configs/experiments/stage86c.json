@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "pixelarter_ref": "d29936669b360f0bdbb3188d881f29fc2d66d1c0",
+  "config": "configs/unified_palette_stage86c_train.yaml",
+  "config_sha256": "ed75e49cbc0b29a272b2accb5d0f19dad93f37a6c8623a7e2182eefa978a83e4",
+  "parent_sha256": "1c1f42bea2972430e15e267b585bedb11f3ac5b0a4dcec85820be57da043cab1",
+  "parent_bytes": 103300045,
+  "epochs": 8,
+  "arms": [
+    {
+      "name": "ctrl_gaps0",
+      "args": [
+        "--stroke-arm",
+        "gaps",
+        "--stroke-loss-weight",
+        "0.0",
+        "--stroke-protect-weight",
+        "0.0",
+        "--save-dir",
+        "run_ctrl_gaps0"
+      ],
+      "output": "run_ctrl_gaps0/latest_model.pth"
+    },
+    {
+      "name": "ref_gaps03",
+      "args": [
+        "--stroke-arm",
+        "gaps",
+        "--stroke-loss-weight",
+        "0.03",
+        "--stroke-protect-weight",
+        "0.0",
+        "--save-dir",
+        "run_ref_gaps03"
+      ],
+      "output": "run_ref_gaps03/latest_model.pth"
+    },
+    {
+      "name": "prot_gaps03",
+      "args": [
+        "--stroke-arm",
+        "protected",
+        "--stroke-loss-weight",
+        "0.03",
+        "--stroke-protect-weight",
+        "0.03",
+        "--save-dir",
+        "run_prot_gaps03"
+      ],
+      "output": "run_prot_gaps03/latest_model.pth"
+    },
+    {
+      "name": "bal_gaps03",
+      "args": [
+        "--stroke-arm",
+        "balanced",
+        "--stroke-loss-weight",
+        "0.03",
+        "--stroke-protect-weight",
+        "0.03",
+        "--save-dir",
+        "run_bal_gaps03"
+      ],
+      "output": "run_bal_gaps03/latest_model.pth"
+    }
+  ],
+  "match": [
+    {
+      "arms": [
+        "ctrl_gaps0",
+        "ref_gaps03",
+        "prot_gaps03",
+        "bal_gaps03"
+      ],
+      "fields": [
+        "strokes.base_sha256",
+        "strokes.targets_sha256",
+        "strokes.order_sha256",
+        "strokes.visibility_sha256"
+      ]
+    },
+    {
+      "arms": [
+        "ctrl_gaps0",
+        "ref_gaps03"
+      ],
+      "fields": [
+        "strokes.gaps_sha256",
+        "strokes.actual_sha256",
+        "strokes.edit_sha256"
+      ]
+    }
+  ]
+}
