@@ -705,6 +705,7 @@
                     <option value="">Все работы</option>
                     <option value="unique">По одной из группы</option>
                     <option value="fresh">Без оценки</option>
+                    <option value="structure">Проверить структуру</option>
                     <option value="train_by_source">В обучение по источнику</option>
                     <option value="more">Больше подобных</option>
                     <option value="use">Можно использовать</option>
@@ -753,6 +754,7 @@
             const reasons = {
                 semi_alpha: "Полупрозрачность",
                 grid_or_noise: "Сетка, палитра или шум",
+                random_texture: "Случайный шум",
                 exact: "Точный дубль",
                 near: "Возможная вариация",
                 oversize_or_animated: "Размер или анимация",
@@ -822,9 +824,16 @@
                     )
                     .join("")}</div>`;
             }
+            function structureNote(r) {
+                if (r.structure?.verdict !== "review") return "";
+                const note = summary.structure?.notes?.[r.structure.reason] || "Проверь структуру вручную.";
+                return note + (r.structure.retained_by_rating ? " Карточка сохранена по твоей оценке." : "");
+            }
             function labels(r) {
                 const names = [...new Set([r.pick_reason, r.focus, ...r.techniques, ...r.tags].filter(Boolean))];
-                return `<div class="pills">${r.explore ? '<span class="pill gold">Поиск нового</span>' : ""}${
+                const note = structureNote(r);
+                const badge = note ? `<span class="pill gold" title="${text(note)}">Проверить структуру</span>` : "";
+                return `<div class="pills">${badge}${r.explore ? '<span class="pill gold">Поиск нового</span>' : ""}${
                     names
                         .slice(0, r.explore ? 1 : 2)
                         .map((t) => `<span class="pill ${r.pick_reason === t || r.focus === t ? "hot" : ""}">${text(t)}</span>`)
@@ -961,6 +970,7 @@
         train: "После одобрения — в обучение по автору",
         unseen: "После одобрения — в Calib Unseen",
     }[r.admission] || decisions[r.admission]))}</small>` : ""}
+    ${structureNote(r) ? `<small>${text(structureNote(r))}</small>` : ""}
     ${editor(r)}${labels(r)}${r.role === "inbox" ? `<small>Приоритет ${r.priority} / 100 · Новизна ${pct(r.novelty)}${r.preference !== null ? " · Прогноз " + pct(r.preference) : ""}<br>${r.gaps.length ? "Мало примеров или есть ошибки — " + text(r.gaps.join(", ")) : ""}</small>` : ""}
     <dl class="facts">${Object.entries(facts)
         .map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`)
@@ -1012,13 +1022,15 @@
                 $("lead").textContent =
                     "Проверено " +
                     summary.input +
-                    " · Прошли " +
+                    " · Кандидатов " +
                     summary.accepted +
+                    (summary.structure ? " · Проверить структуру " + summary.structure.review : "") +
                     " · В обучении " +
                     num(summary.train) +
                     " · Групп " +
                     summary.groups;
                 $("filter").querySelector('[value="train_by_source"]').hidden = tab === "train";
+                $("filter").querySelector('[value="structure"]').hidden = tab === "train";
                 $("filters").hidden = !["train", "pool", "picks"].includes(tab);
                 const result = $("results");
                 if (tab === "sources") {
@@ -1060,6 +1072,8 @@
                     list = list.filter(
                         (r) => votes[r.id] !== "reject" && !used.has(r.cluster) && used.add(r.cluster),
                     );
+                } else if (filter === "structure") {
+                    list = list.filter((r) => r.structure?.verdict === "review");
                 } else if (filter === "train_by_source") {
                     list = list.filter((r) => r.admission === filter);
                 } else if (filter)

@@ -10,6 +10,7 @@ from PIL import Image
 
 from pixelarter.curator.profiles import describe
 from pixelarter.curator.provenance import UNKNOWN, canonical, group_keys, source_group
+from pixelarter.curator.structure import NOTES
 from pixelarter.data.corpus import DEFAULT_DHASH_THRESHOLD
 
 SUFFIXES = {".png", ".bmp", ".gif", ".pixelart", ".jpeg", ".jpg", ".webp"}
@@ -318,6 +319,17 @@ def scan(folder, config, feedback=None):
         if rec.get("reason"):
             skipped.append(rec)
             continue
+        # Cache the raw screen only. Reapply the current vote on every scan, including
+        # after the owner clears a decision. Keep previous ratings visible for review.
+        screen = rec["structure"]
+        if screen["verdict"] == "noise":
+            if not feedback or rec["id"] not in feedback:
+                skipped.append(
+                    {k: v for k, v in rec.items() if k not in ("layout", "metrics", "silhouette")}
+                    | {"reason": "random_texture", "details": [NOTES["random_texture"]]}
+                )
+                continue
+            rec["structure"] = dict(screen, verdict="review", retained_by_rating=True)
         match = index.match(rec)
         if match:
             other, kind, distance = match

@@ -364,6 +364,39 @@ def _is_clean_manual_dithering(
     )
 
 
+def _pattern_review(
+    res: PngInspectionResult, rgba: np.ndarray, blocking_warnings: list[str]
+) -> bool:
+    """Curator-only recovery of dense checker fills and repeating one-pixel hatching."""
+    if (
+        blocking_warnings
+        or len(res.reasons) != 1
+        or not res.reasons[0].startswith(("Very low discreteness (", _ORPHAN_REASON_PREFIX))
+        or res.metadata["structure"]["noise_orphan_count"]
+        or not res.unique_colors
+        or res.unique_colors > MAX_DITHERING_PALETTE_SIZE
+    ):
+        return False
+    scale = res.suspected_integer_scale or 1
+    grid = rgba[::scale, ::scale]
+    if min(grid.shape[:2]) < 2 or not np.all(grid[:, :, 3] == 255):
+        return False
+    # Compare the four bytes as one key. No channel order or palette assumptions.
+    keys = np.ascontiguousarray(grid).view(np.uint32)[:, :, 0]
+    if res.reasons[0].startswith(_ORPHAN_REASON_PREFIX):
+        # A steep or shallow dotted line can have no equal 8-neighbours.
+        # Require exact repetition across the grid, including reflected slopes.
+        if min(keys.shape) < 8:
+            return False
+        return any(
+            np.array_equal(view[:-1, :-2], view[1:, 2:])
+            for view in (keys, keys.T, keys[:, ::-1], keys.T[:, ::-1])
+        )
+    a, b = keys[:-1, :-1], keys[:-1, 1:]
+    c, d = keys[1:, :-1], keys[1:, 1:]
+    return bool(((a == d) & (b == c) & (a != b)).mean() >= 0.60)
+
+
 def _is_clean_lossless_manual_aa(
     res: PngInspectionResult,
     *,
@@ -520,6 +553,7 @@ def _evaluate_lossless(
     max_scale: int,
     *,
     allow_manual_aa: bool = True,
+    review_patterns: bool = False,
 ) -> tuple[PixelArtImage | None, InboxFileRecord]:
     img_rgba = load_image_rgba(str(path))
     orig_h, orig_w = img_rgba.shape[:2]
@@ -566,6 +600,8 @@ def _evaluate_lossless(
     dither_ok = _is_clean_manual_dithering(
         res, palette_size=unique_colors, blocking_warnings=blocking_warnings
     )
+    pattern = review_patterns and _pattern_review(res, img_rgba, blocking_warnings)
+    dither_ok = dither_ok or pattern
     aa_ok = allow_manual_aa and _is_clean_lossless_manual_aa(
         res, palette_size=unique_colors, non_upscale_warnings=blocking_warnings
     )
@@ -613,6 +649,8 @@ def _evaluate_lossless(
         c1_dither = _is_clean_manual_dithering(
             check_1x, palette_size=c1_unique, blocking_warnings=c1_blocking
         )
+        pattern = review_patterns and _pattern_review(check_1x, working_img, c1_blocking)
+        c1_dither = c1_dither or pattern
         c1_aa = allow_manual_aa and _is_clean_lossless_manual_aa(
             check_1x, palette_size=c1_unique, non_upscale_warnings=c1_blocking
         )
@@ -644,6 +682,8 @@ def _evaluate_lossless(
         },
     )
 
+    if pattern:
+        art.metadata["review_pattern"] = True
     indices = np.asarray(indices_list, dtype=np.int32)
     audit = audit_native_1x_grid(
         indices,
