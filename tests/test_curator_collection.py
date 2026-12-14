@@ -223,3 +223,32 @@ def test_shortlist_and_holdout_signal_polarity():
     assert len({r["pick_reason"] for r in selected}) == 6
     assert len({r["author_id"] for r in selected}) == 8
     assert not rows[0].get("pick")
+
+
+def test_failed_records_yield_to_fresh_entries_and_can_recover(tmp_path):
+    data = PNG.read_bytes()
+    digest = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+    class Feed:
+        revision = REV
+
+        def tree(self):
+            return [(f"fonts/{i}.png", digest) for i in range(4)]
+
+        def read(self, path):
+            if path in broken:
+                raise OSError("Unavailable")
+            return data
+
+    repo = Feed()
+    ordered = harvest._order(list(feeds.catalog("fonts", repo)), set(), {})
+    broken = {ordered.popleft()["source_file"] for _ in range(3)}
+
+    def attempt():
+        return harvest.collect(tmp_path, 6, ["fonts"], factory=lambda key: repo)
+
+    first = attempt()
+    assert not first["downloaded"] and len(first["errors"]) == 3
+    assert attempt()["downloaded"] == 1
+    broken.clear()
+    assert attempt()["duplicate_files"] == 3

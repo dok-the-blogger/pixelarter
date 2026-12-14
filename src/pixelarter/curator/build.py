@@ -237,7 +237,7 @@ def _build(folder):
         inside(folder, folder / sub)
     signals = _lab(folder, config)
     feedback = votes(folder)
-    train, pool, skipped, guard = scan(folder, config)
+    train, pool, skipped, guard = scan(folder, config, feedback)
     for r in train + pool:
         r["rating"] = feedback.get(r["id"])
     table = coverage(train, pool, config, signals)

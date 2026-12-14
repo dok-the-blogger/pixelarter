@@ -464,3 +464,28 @@ def test_local_vision_features_match_torchvision():
         batch = torch.rand(2, 3, 112, 112)
         actual = vision._pool(batch, model.state_dict())
         torch.testing.assert_close(actual, model.features(batch).mean(dim=(2, 3)), rtol=0, atol=0)
+
+
+def test_reviewed_original_survives_earlier_sorting_batch(folder):
+    from pixelarter.formats.pixelart import load_pixelart
+
+    original = write_art(folder / "inbox" / "batch-ffff" / "one.pixelart", 21)
+    dump(
+        original.parent / "sources.jsonl", {"path": original.name, "author": "C.", "source": "Test"}
+    )
+    build(folder)
+    [row] = json.loads((folder / "curator-picks.json").read_text("utf8"))
+    review(folder, {row["id"]: "star"})
+    assert build(folder)["selection"] == {"train": 1}
+    art = load_pixelart(original)
+    art.indices = art.indices[:, ::-1]
+    other = folder / "inbox" / "batch-0000"
+    other.mkdir()
+    save_pixelart(art, other / "mirror.pixelart")
+    # A different file can also carry identical logical pixels with missing credits.
+    shutil.copy(original, other / "same.pixelart")
+    assert build(folder)["selection"] == {"train": 1}
+    [kept] = json.loads((folder / "curator-report.json").read_text("utf8"))["pool"]
+    assert kept["id"] == row["id"] and kept["path"] == row["path"]
+    review(folder, {row["id"]: "reject"})
+    assert not build(folder)["shortlist"]

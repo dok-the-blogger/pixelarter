@@ -58,10 +58,14 @@ def _index(folder, key, repo):
     return rows
 
 
-def _order(rows, seen, needs):
+def _order(rows, seen, needs, retries=None):
+    # Fewer failures first, so broken items rotate behind fresh records. A new
+    # revision resets these counts. Transient failures remain eligible for retry.
+    attempts = retries or {}
+
     def priority(row):
         gap = max((needs.get(canonical(t), 0) for t in row.get("tags", [])), default=0)
-        return -gap, hashlib.sha256(row["origin"].encode()).digest()
+        return attempts.get(row["origin"], 0), -gap, hashlib.sha256(row["origin"].encode()).digest()
 
     return deque(sorted((r for r in rows if r["origin"] not in seen), key=priority))
 
@@ -86,7 +90,9 @@ def _prepare(folder, keys, factory, saved):
                 saved[key] = {"revision": repo.revision, "duplicates": {}, "credits": {}}
             # A removed original may be acquired again, even at the same revision.
             duplicates = {k for k, sha in saved[key]["duplicates"].items() if sha in hashes}
-            queues[key] = _order(rows, seen | duplicates, needs)
+            queues[key] = _order(
+                rows, seen | duplicates, needs, saved[key].setdefault("retries", {})
+            )
         except SOURCE_ERRORS as exc:
             errors.append({"feed": key, "error": type(exc).__name__})
     # Each round gives smaller collections a place even in a large archive.
@@ -130,8 +136,11 @@ def _download(temp, limit, saved, prepared):
             _check(data)
         except SOURCE_ERRORS as exc:
             failures[key] += 1
+            retries = saved[key]["retries"]
+            retries[row["origin"]] = retries.get(row["origin"], 0) + 1
             errors.append({"feed": key, "error": type(exc).__name__, "file": row["source_file"]})
             continue
+        saved[key]["retries"].pop(row["origin"], None)
         sha = hashlib.sha256(data).hexdigest()
         seen.add(row["origin"])
         if sha in hashes:

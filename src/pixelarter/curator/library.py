@@ -246,7 +246,17 @@ def _candidate(folder, path, catalog, config):
         return {"path": rel, "reason": "invalid", "details": [str(exc)[:240]]}
 
 
-def scan(folder, config):
+def _prioritize_reviews(folder, rows, feedback):
+    """Keep the rated logical image and prefer its established credit record on exact ties."""
+    if not feedback:
+        return
+    previous = inside(folder, folder / "curator-report.json")
+    pool = json.loads(previous.read_text("utf8"))["pool"] if previous.is_file() else []
+    paths = {r["id"]: r["path"] for r in pool if r["id"] in feedback}
+    rows.sort(key=lambda r: (r.get("id") not in feedback, paths.get(r.get("id")) != r["path"]))
+
+
+def scan(folder, config, feedback=None):
     root = folder.parent
     inbox = inside(folder, folder / "inbox")
     inbox.mkdir(exist_ok=True)
@@ -277,8 +287,9 @@ def scan(folder, config):
         row = {**rec, **meta, "role": "train"}
         reference.append(row)
         index.add(row)
-    for path in paths:
-        rec = _candidate(folder, path, catalog, config)
+    rows = [_candidate(folder, path, catalog, config) for path in paths]
+    _prioritize_reviews(folder, rows, feedback)
+    for rec in rows:
         if rec.get("reason"):
             skipped.append(rec)
             continue
