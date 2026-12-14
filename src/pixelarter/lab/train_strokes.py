@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +14,17 @@ from ..data.indexed import _decode_work
 from ..training.stroke_audit import RECIPE, probe_gradients, verified_corpus
 from ..training.stroke_geometry import protection_sources
 from .registry import atomic_write_json, sha256_file
+
+# The Workspace worker exports src/pixelarter/ only. Bind a local copy to
+# the very same bytes as the training recipe, before parsing any YAML.
+_RECIPE_SHA256 = "ed75e49cbc0b29a272b2accb5d0f19dad93f37a6c8623a7e2182eefa978a83e4"
+
+
+def _gradient_recipe(lab_dir):
+    path = RECIPE if RECIPE.is_file() else lab_dir / RECIPE.name
+    if not path.is_file() or sha256_file(path) != _RECIPE_SHA256:
+        raise ValueError("Missing or changed Stage 8.6c recipe")
+    return path
 
 
 def _tile_cover(rgb, visible, side=16):
@@ -124,16 +136,22 @@ def train_stroke_report(runner, registry, spec_path):
     out.mkdir(exist_ok=True)
     digest = {"identity": identity, "models": {e.alias: e.weights_sha256 for e in entries}}
     if "gradient_parent" in spec:
+        atomic_write_json(out / "progress.json", {"stage": "gradient_setup"})
+        recipe = _gradient_recipe(runner.lab_dir)
         parent = _checked_entry(registry, spec["gradient_parent"])
-        probe = probe_gradients(runner._get_model(parent), manifest)
-        digest.update(
-            gradient_parent_sha256=parent.weights_sha256, recipe_sha256=sha256_file(RECIPE)
+        # eval() clamps RGB in the unified network. Match training on a private
+        # copy so that no cached model or its buffers change for inference.
+        atomic_write_json(out / "progress.json", {"stage": "gradients"})
+        probe = probe_gradients(
+            deepcopy(runner._get_model(parent)).train(), manifest, config_path=recipe
         )
+        digest.update(gradient_parent_sha256=parent.weights_sha256, recipe_sha256=_RECIPE_SHA256)
         gradient_report = {"branches": probe, **digest}
         atomic_write_json(out / "gradients.json", gradient_report)
         digest["gradient_sha256"] = sha256_file(out / "gradients.json")
     counts = Counter()
     frozen = {"identity": identity, "errors": []}
+    atomic_write_json(out / "progress.json", {"completed": 0, "total": len(paths), "counts": {}})
     for i, path in enumerate(paths):
         delta, indices, shape = _work_map(runner, entries, path)
         counts.update(delta)
