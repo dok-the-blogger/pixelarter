@@ -6,6 +6,8 @@ import io
 import json
 import math
 import os
+from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +24,7 @@ from pixelarter.formats.png import hex_to_rgb
 from pixelarter.lab.registry import atomic_write_json, sha256_file
 from pixelarter.palette.registry import get_builtin_palette
 
-CACHE_VERSION = "profile-v1"
+CACHE_VERSION = "profile-v3"
 MAX_PIXELS = 4096 * 4096
 
 
@@ -70,6 +72,79 @@ def _transitions(keys):
     return float(values.size / total), len(counts), float(-p @ np.log2(p))
 
 
+@lru_cache(maxsize=32768)
+def _trace(ink: int, background: int) -> bool:
+    """Equivalent to _fade(..., .75) on packed RGB. Round ties to even."""
+    for shift in (0, 8, 16):
+        a, b = (ink >> shift) & 255, (background >> shift) & 255
+        if round((a + 3 * b) / 4) != b:
+            return True
+    return False
+
+
+def _crossbars(keys):
+    """One-cell channels supported on opposite sides, including T crossbars."""
+    if min(keys.shape) < 5:
+        return 0
+    center = keys[2:-2, 2:-2]
+    hits = np.zeros_like(center, dtype=bool)
+    for a, mask in ((keys, hits), (keys.T, hits.T)):
+        x = a[2:-2, 2:-2]
+        ink = a[1:-3, 2:-2]
+        pair = (x >= 0) & (ink >= 0) & (ink != x) & (ink == a[3:-1, 2:-2])
+        pair &= (a[:-4, 2:-2] == ink) & (a[4:, 2:-2] == ink)
+        pair &= (a[2:-2, 1:-3] == x) | (a[2:-2, 3:-1] == x)
+        mask |= pair
+    return int(hits.sum())
+
+
+def _strokes(rgb, visible, keys, count):
+    totals = [0] * 5
+    interiors = [0] * 5
+    reserved = np.zeros_like(visible)
+    separated = trace = 0
+    for event in candidates(rgb, visible, bridge=False):
+        totals[event.length - 1] += 1
+        if event.kind != "interior":
+            continue
+        interiors[event.length - 1] += 1
+        if event.length < 3:
+            continue
+        ink = int(keys[event.y, event.x])
+        if not all(_trace(ink, int(keys[event.sides(k)[0]])) for k in range(1, event.length + 1)):
+            continue
+        trace += 1
+        # Same 3x3 exclusion around the entire line (including anchors) as the trainer.
+        # Use stable native candidate order for comparable full-work counts.
+        line = event.path()
+        if any(reserved[point] for point in line):
+            continue
+        for y, x in line:
+            reserved[y - 1 : y + 2, x - 1 : x + 2] = True
+        separated += 1
+    natural = Counter(e.kind for e in candidates(rgb, visible, bridge=True))
+    bars = _crossbars(keys)
+    return {
+        "gaps": totals,
+        "interior_by_length": interiors,
+        "gap_interior": sum(interiors),
+        "gap_total": sum(totals),
+        "gap_density": sum(totals) / count,
+        "long_density": sum(totals[2:]) / count,
+        "short_density": sum(totals[:2]) / count,
+        "long_interior": sum(interiors[2:]),
+        "trace75": trace,
+        "separated": separated,
+        "trace_density": separated / count,
+        "dashed": natural["dashed"],
+        "parallel": natural["parallel"],
+        "dotted": natural["dotted"],
+        "crossbars": bars,
+        "openings": sum(natural.values()),
+        "protection_density": (sum(natural.values()) + bars) / count,
+    }
+
+
 def measure(rgb: np.ndarray, visible: np.ndarray) -> dict:
     h, w = visible.shape
     keys = np.where(visible, _pack_rgb(rgb), -1)
@@ -89,11 +164,6 @@ def measure(rgb: np.ndarray, visible: np.ndarray) -> dict:
     diag = valid & ~checks & (((a == d) & (a != b) & (a != c)) | ((b == c) & (b != a) & (b != d)))
     widths = _widths(keys)
     density, pairs, entropy = _transitions(keys)
-    gaps = [0] * 5
-    inside = 0
-    for event in candidates(rgb, visible, bridge=False):
-        gaps[event.length - 1] += 1
-        inside += int(event.kind == "interior")
     colors, populations = np.unique(keys[visible], return_counts=True)
     n = max(1, int(valid.sum()))
     metrics = {
@@ -118,11 +188,7 @@ def measure(rgb: np.ndarray, visible: np.ndarray) -> dict:
         "mean_width": float(widths @ np.arange(1, 5) / widths.sum()) if widths.sum() else None,
         "color_pairs": pairs,
         "transition_bits": entropy,
-        "gaps": gaps,
-        "gap_interior": inside,
-        "gap_total": sum(gaps),
-        "gap_density": sum(gaps) / count,
-        "long_density": sum(gaps[2:]) / count,
+        **_strokes(rgb, visible, keys, count),
     }
     return {k: round(v, 7) if isinstance(v, float) else v for k, v in metrics.items()}
 
@@ -197,7 +263,18 @@ def _extract(path, folder, sha, cache, candidate, protected):
     )
     rgb[~visible] = 0
     key = pixel_content_sha256(rgb, visible)
-    info.update(id=key, dhash=f"{dhash64(rgb):016x}", mirror=f"{dhash64(rgb[:, ::-1]):016x}")
+    # Black ink on a transparent canvas has no contrast against RGB zero.
+    # Keep the exact logical hash unchanged. Use a neutral background for dHash
+    # and retain a compact silhouette to verify near matches of sparse sheets.
+    visual = rgb
+    if not visible.all():
+        visual = rgb.copy()
+        visual[~visible] = 128
+        size = (min(256, visual.shape[1]), min(256, visual.shape[0]))
+        mask = np.asarray(Image.fromarray(visible).resize(size, Image.Resampling.NEAREST))
+        info["silhouette"] = np.packbits(mask).tobytes().hex()
+        info["shape"] = [visual.shape[0], visual.shape[1]]
+    info.update(id=key, dhash=f"{dhash64(visual):016x}", mirror=f"{dhash64(visual[:, ::-1]):016x}")
     if protected:
         atomic_write_json(cache, info)
         return info

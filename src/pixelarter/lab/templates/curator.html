@@ -452,6 +452,16 @@
                 margin: 0 auto;
                 max-width: 140px;
             }
+            #acquire {
+                margin-top: 12px;
+            }
+            #acquire button {
+                font-size: 13px;
+                padding: 8px 12px;
+            }
+            #daily[aria-pressed="true"] {
+                color: var(--mint);
+            }
             .notice {
                 margin: 15px 0 0;
                 color: var(--sun);
@@ -682,6 +692,12 @@
                 </div>
             </section>
             <div class="notice" id="status" role="status"></div>
+            <div class="row" id="acquire" hidden>
+                <button id="collect">Найти ещё 24</button>
+                <button id="daily" aria-pressed="false">Автосбор</button>
+                <small id="receipt" role="status"></small>
+                <button id="reload" hidden>Показать обновления</button>
+            </div>
             <nav id="tabs"></nav>
             <section class="switches" id="filters">
                 <input id="search" type="search" placeholder="Автор, название или техника…" aria-label="Поиск" />
@@ -696,7 +712,12 @@
                 </select>
                 <select id="sort" aria-label="Порядок">
                     <option value="">По рекомендации</option>
-                    <option value="gap_total">По числу разрывов</option>
+                    <option value="separated">По разнесённым позициям 3–5 px</option>
+                    <option value="long_interior">По внутренним позициям 3–5 px</option>
+                    <option value="openings">По авторским просветам</option>
+                    <option value="parallel">По параллельным штрихам</option>
+                    <option value="crossbars">По тонким перемычкам</option>
+                    <option value="gap_total">По всем позициям</option>
                     <option value="dither_ratio">По дизерингу</option>
                     <option value="novelty">По новизне</option>
                     <option value="cluster">По группам</option>
@@ -739,8 +760,7 @@
                 non_native_grid: "Масштаб сетки",
             };
             const decisions = {
-                metadata: "Нужны автор, источник и условия",
-                rights: "Уточнить условия",
+                metadata: "Нужны автор и источник",
                 quota: "Лимит подборки",
                 protected: "Автор контрольной группы",
                 unverified: "Независимость автора не подтверждена",
@@ -755,7 +775,8 @@
                     Object.assign(votes, JSON.parse(localStorage.getItem(key) || "{}"));
                 } catch {}
             }
-            let tab = "pool",
+            db.picks = db.pool.filter((r) => r.pick).sort((a, b) => a.pick - b.pick);
+            let tab = db.picks.length && db.pool.length > 24 ? "picks" : "pool",
                 limit = 48,
                 list = [],
                 current = "",
@@ -798,11 +819,11 @@
                     .join("")}</div>`;
             }
             function labels(r) {
-                const names = [...new Set([r.focus, ...r.techniques, ...r.tags].filter(Boolean))];
+                const names = [...new Set([r.pick_reason, r.focus, ...r.techniques, ...r.tags].filter(Boolean))];
                 return `<div class="pills">${r.explore ? '<span class="pill gold">Поиск нового</span>' : ""}${
                     names
                         .slice(0, r.explore ? 1 : 2)
-                        .map((t) => `<span class="pill ${r.focus === t ? "hot" : ""}">${text(t)}</span>`)
+                        .map((t) => `<span class="pill ${r.pick_reason === t || r.focus === t ? "hot" : ""}">${text(t)}</span>`)
                         .join("") || '<span class="pill">Группа ' + r.cluster + "</span>"
                 }</div>`;
             }
@@ -811,9 +832,25 @@
                 return `<article class="card"><button class="frame checker" data-open="${r.id}" aria-label="Открыть ${text(r.title)}"><img loading="lazy" src="images/${r.id}.png" alt="${text(r.title)}"><span class="number">${m.width} × ${m.height}</span></button>
   <div class="info"><div class="titleline"><div><h3 class="ellipsis" title="${text(r.title)}">${text(r.title)}</h3>
   <small>${text(r.author || "Автор неизвестен")} ${r.published ? " · " + text(r.published) : ""} · Группа ${r.cluster}</small></div>${palette(r)}</div>
-  <div class="data"><span>Цвета ${m.colors}</span><span>1 px · ${pct(m.isolated_ratio)}</span><span>Разрывы ${num(m.gap_total)}</span></div>${labels(r)}${ratings(r)}</div></article>`;
+  <div class="data"><span>Цвета ${m.colors}</span><span>1 px · ${pct(m.isolated_ratio)}</span><span>3–5 px · ${num(m.separated ?? 0)}</span></div>${labels(r)}${ratings(r)}</div></article>`;
             }
 
+            function sources() {
+                const body = (summary.breakdown || []).map((r) =>
+                    `<tr><td><strong>${text(r.name)}</strong><br><small>${r.split === "train" ? "Корпус" : "Кандидаты"}</small></td>${
+                        ["files", "passed", "credited", "long", "internal", "faded", "spaced", "trace_works", "openings", "bars"]
+                            .map((key) => `<td>${num(r[key])}</td>`).join("")
+                    }</tr>`).join("");
+                return `<div class="note"><h3>Где искать длинные разрывы</h3>
+                    <p>Для каждой работы считаем позиции длиной 3–5 px. Оставляем внутренние участки штриха и проверяем, сохранится ли след при подмешивании 75% фона. Затем убираем пересечения с запасом в один пиксель вокруг линии и её концов.</p>
+                    <p>«Разнесено» даёт одну возможную раскладку на целых работах. Частота в обучении зависит от выбора патчей и настроек повреждения. Просветы и перемычки указывают места, где важно сохранить авторский рисунок.</p></div>
+                    <div class="table-box"><table><thead><tr>
+                    <th>Источник</th><th>Файлов</th><th>В анализе</th><th>С автором</th>
+                    <th>3–5 px</th><th>Внутри</th><th>След 75%</th><th>Разнесено</th><th>Работ со следом</th>
+                    <th>Просветы</th><th>Перемычки</th></tr></thead><tbody>${body}</tbody></table></div>
+                    <div class="note"><h3>Как пополняется очередь</h3><p>При включённом автосборе работающий Lab раз в сутки ищет до 24 новых файлов. Источники чередуются. Кнопка «Найти ещё 24» запускает сбор сразу.</p>
+                    <p>Среди прошедших отбор — ${num(summary.pool_credits)} разных подписей авторов и коллективов. Из них ${num(summary.new_credits)} отсутствуют в известных подписях корпуса. Название игры или репозитория не заменяет имя художника.</p></div>`;
+            }
             function coverage() {
                 const rows = summary.coverage
                     .map(
@@ -844,7 +881,7 @@
                     title: "Название",
                     author: "Автор",
                     source: "Источник",
-                    license: "Условия использования",
+                    license: "Лицензия (справочно)",
                     era: "Эпоха",
                     tags: "Метки через запятую",
                 };
@@ -880,6 +917,13 @@
                     "Разрывы 1–2 px": num(m.gaps[0] + m.gaps[1]),
                     "Разрывы 3–5 px": num(m.gaps.slice(2).reduce((x, y) => x + y, 0)),
                     "Всего позиций": num(m.gap_total),
+                    "Внутри штриха 3–5 px": num(m.long_interior ?? 0),
+                    "След при 75% фона": num(m.trace75 ?? 0),
+                    "Разнесено на работе": num(m.separated ?? 0),
+                    "Просветы в пунктире": num(m.dashed ?? 0),
+                    "Между параллелями": num(m.parallel ?? 0),
+                    "Между точками": num(m.dotted ?? 0),
+                    "Тонкие перемычки": num(m.crossbars ?? 0),
                 };
                 const source = /^https:\/\//i.test(r.source)
                     ? `<a href="${text(r.source)}" target="_blank" rel="noopener noreferrer">Источник ↗</a>`
@@ -890,7 +934,7 @@
     <div class="magnify">${[0, 1, 2, 4, 8, 16].map((z) => `<button class="${z ? "" : "on"}" data-zoom="${z}">${z ? z + "×" : "Вписать"}</button>`).join("")}<button class="right" data-prev aria-label="Предыдущая работа">←</button><button data-next aria-label="Следующая работа">→</button></div></div>
     <div class="side"><div class="bar"><small>${r.role === "inbox" ? "Кандидат" : "Корпус"} ${pos < 0 ? "" : pos + 1 + " / " + list.length}</small><button id="close" class="right" aria-label="Закрыть">×</button></div>
     <div><h2>${text(r.title)}</h2><p class="muted">${text(r.author || "Автор неизвестен")} ${r.published ? "· " + text(r.published) : ""}</p></div>
-    <small>${source} · ${text(r.license || "Условия не указаны")} ${text(r.era || r.platform)}</small>
+    <small>${source} ${text([r.platform, r.era, r.license].filter(Boolean).join(" · "))}</small>
     ${editor(r)}${labels(r)}${r.role === "inbox" ? `<small>Приоритет ${r.priority} / 100 · Новизна ${pct(r.novelty)}${r.preference !== null ? " · Прогноз " + pct(r.preference) : ""}<br>${r.gaps.length ? "Мало примеров или есть ошибки — " + text(r.gaps.join(", ")) : ""}</small>` : ""}
     <dl class="facts">${Object.entries(facts)
         .map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`)
@@ -916,7 +960,9 @@
             function render() {
                 progress();
                 const options = {
+                    ...(db.picks.length ? { picks: ["Подборка", db.picks.length] } : {}),
                     pool: ["Кандидаты", db.pool.length],
+                    sources: ["Источники", (summary.breakdown || []).length],
                     train: ["Корпус", db.train.length],
                     gaps: ["Покрытие", summary.coverage.length],
                     skipped: ["Отсев", db.skipped.length],
@@ -929,6 +975,8 @@
                     )
                     .join("");
                 $("headline").textContent = {
+                    picks: "На твою оценку",
+                    sources: "Потенциал источников",
                     pool: "Отбор работ",
                     train: "Действующая выборка",
                     gaps: "Чего не хватает",
@@ -944,8 +992,12 @@
                     num(summary.train) +
                     " · Групп " +
                     summary.groups;
-                $("filters").hidden = !(tab === "train" || tab === "pool");
+                $("filters").hidden = !["train", "pool", "picks"].includes(tab);
                 const result = $("results");
+                if (tab === "sources") {
+                    result.innerHTML = sources();
+                    return;
+                }
                 if (tab === "gaps") {
                     result.innerHTML = coverage();
                     return;
@@ -955,7 +1007,7 @@
                     return;
                 }
                 if (tab === "draft") {
-                    result.innerHTML = `<div class="note"><h3>Итог последнего пересчёта</h3><p>Сюда попадают одобренные кандидаты с известным авторством и условиями использования. Действующий датасет остаётся без изменений.</p>
+                    result.innerHTML = `<div class="note"><h3>Итог последнего пересчёта</h3><p>Сюда попадают одобренные кандидаты с указанными автором и источником. Действующий датасет остаётся без изменений.</p>
     <p>В обучение — ${summary.selection.train || 0}. В Calib Unseen — ${summary.selection.unseen || 0}. Манифесты сохранены в папке draft.</p></div>
     <div class="table-box"><table><thead><tr><th>Работа</th><th>Автор</th><th>Решение</th></tr></thead><tbody>${db.pool
         .filter((r) => r.decision)
@@ -971,7 +1023,7 @@
                     filter = $("filter").value,
                     sort = $("sort").value;
                 list = db[tab].filter((r) =>
-                    [r.title, r.author, r.platform, r.era, r.path, ...r.tags, ...r.techniques]
+                    [r.title, r.author, r.platform, r.era, r.path, r.source, r.pick_reason, ...r.tags, ...r.techniques]
                         .join(" ")
                         .toLowerCase()
                         .includes(q),
@@ -1009,6 +1061,55 @@
                 const payload = await response.json();
                 if (!response.ok) throw Error(payload.detail || response.status);
                 return payload;
+            }
+            let collecting = false;
+            function showSettings(config) {
+                $("acquire").hidden = false;
+                $("daily").setAttribute("aria-pressed", String(config.daily));
+                $("daily").textContent = config.daily ? "Автосбор включён" : "Автосбор выключен";
+                const last = config.last;
+                const info = last.completed
+                    ? "Последний сбор " + new Date(last.completed * 1000).toLocaleString("ru", { dateStyle: "short", timeStyle: "short" }) +
+                        " · Получено " + last.downloaded +
+                        (last.errors?.length ? " · Ошибок " + last.errors.length : "")
+                    : "Сбор ещё не запускался";
+                $("receipt").textContent = (config.daily ? "Раз в сутки при работающем Lab · " : "") + info;
+            }
+            async function collect(automatic) {
+                if (collecting) return;
+                collecting = true;
+                $("collect").disabled = $("daily").disabled = true;
+                try {
+                    const settings = await api("settings", {});
+                    showSettings(settings);
+                    if (automatic && !settings.daily) return;
+                    $("receipt").textContent = "Проверяю источники… Можно продолжать оценку.";
+                    const result = await api("collect", { automatic });
+                    if (result.downloaded || (result.skipped && settings.last.downloaded && settings.last.batch !== summary.last_batch)) $("reload").hidden = false;
+                    showSettings(await api("settings", {}));
+                    if (result.errors?.length) message("Не все источники ответили. Подробности в last-harvest.json.", true);
+                } catch (e) {
+                    $("receipt").textContent = "Сбор прерван. " + e.message;
+                    message(e.message, true);
+                } finally {
+                    collecting = false;
+                    $("collect").disabled = $("daily").disabled = false;
+                }
+            }
+            $("daily").onclick = async () => {
+                try {
+                    const daily = $("daily").getAttribute("aria-pressed") !== "true";
+                    showSettings(await api("settings", { daily }));
+                    if (daily) await collect(true);
+                } catch (e) {
+                    message(e.message, true);
+                }
+            };
+            $("collect").onclick = () => collect(false);
+            $("reload").onclick = () => { if (!busy) location.reload(); };
+            if (live) {
+                collect(true);
+                setInterval(() => collect(true), 3600000);
             }
             async function run(task) {
                 if (busy) return;
@@ -1127,7 +1228,7 @@
                 (summary.learned
                     ? "Порядок учитывает твои оценки."
                     : "Персональная сортировка включится после пересчёта с шестью оценёнными работами и двумя разными оценками.") +
-                " Каждая пятая позиция отведена поиску нового.";
+                " В общей очереди каждая пятая позиция отведена поиску нового. На карточках указано число разнесённых позиций 3–5 px.";
             render();
         </script>
     </body>

@@ -795,7 +795,27 @@ class _LabHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.workspace = workspace
         self.token = token
+        self._next_check = 0.0
+        self._collector: threading.Thread | None = None
         super().__init__(server_address, _LabRequestHandler)
+
+    def service_actions(self) -> None:
+        """Hourly catch-up while Lab is serving, even without a browser tab."""
+        now = time.monotonic()
+        if now < self._next_check:
+            return
+        self._next_check = now + 3600
+        if self._collector and self._collector.is_alive():
+            return
+        folder = self.workspace.curator_dir()
+        if folder is None or not (folder / "harvest.json").is_file():
+            return
+        from pixelarter.curator.harvest import refresh
+
+        self._collector = threading.Thread(
+            target=refresh, args=(folder,), kwargs={"automatic": True}, daemon=True
+        )
+        self._collector.start()
 
 
 class _LabRequestHandler(BaseHTTPRequestHandler):
@@ -942,12 +962,15 @@ class _LabRequestHandler(BaseHTTPRequestHandler):
         if folder is None:
             raise LabRequestError("Curator is not configured", status=404)
         from pixelarter.curator.build import add_png, annotate, build, review
+        from pixelarter.curator.harvest import handle
 
         try:
             if route == "/api/curator/review":
                 self._send_json(200, {"votes": review(folder, self._read_json())})
             elif route == "/api/curator/metadata":
                 self._send_json(200, annotate(folder, self._read_json()))
+            elif route in ("/api/curator/settings", "/api/curator/collect"):
+                self._send_json(200, handle(folder, route.rsplit("/", 1)[1], self._read_json()))
             elif route == "/api/curator/build":
                 self._send_json(200, build(folder))
             elif route == "/api/curator/upload":

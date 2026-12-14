@@ -155,12 +155,12 @@ def test_rank_and_export_split_by_author_no_training_mutations(folder):
     review(folder, votes)
     result = build(folder)
     assert result["learned"]
-    assert result["selection"] == {"train": 1, "unseen": 1, "quota": 1, "rights": 1, "metadata": 1}
+    assert result["selection"] == {"train": 2, "unseen": 1, "quota": 1, "metadata": 1}
     paths = [
         load_manifest_paths(folder / "draft" / (name + ".jsonl"))
         for name in ["train-additions", "calib-unseen"]
     ]
-    assert len(paths[0]) == len(paths[1]) == 1 and paths[0] != paths[1]
+    assert len(paths[0]) == 2 and len(paths[1]) == 1 and not set(paths[0]) & set(paths[1])
     previous = (folder / "curator-report.json").read_bytes()
     assert build(folder) == result
     assert previous == (folder / "curator-report.json").read_bytes()
@@ -293,7 +293,7 @@ def test_fetch_catalogue_hash_and_public_search(folder, monkeypatch):
     assert list(sources.commons("face", 1))[0]["author"] == "John"
 
 
-def test_curator_lab_end_to_end_http(folder):
+def test_curator_lab_end_to_end_http(folder, monkeypatch):
     data = (EXAMPLES / "small_demo.png").read_bytes()
     assert add_png(folder, data) == add_png(folder, data)
     with pytest.raises(OSError):
@@ -339,6 +339,24 @@ def test_curator_lab_end_to_end_http(folder):
             assert req("/api/curator/review", json.dumps({key: "invalid"}))[0] == 400
             assert req("/api/curator/review", json.dumps({key: "more"}))[0] == 200
             assert req("/api/curator/upload", data)[0] == 200
+            assert json.loads(req("/api/curator/settings", "{}")[1])["daily"] is False
+            assert req("/api/curator/settings", '{"daily":"yes"}')[0] == 400
+            assert req("/api/curator/collect", '{"url":"https://example.org/"}')[0] == 400
+            assert req("/api/curator/collect", '{"automatic":true}', auth=False)[0] == 401
+            assert json.loads(req("/api/curator/collect", '{"automatic":true}')[1]) == {
+                "skipped": True
+            }
+            assert json.loads(req("/api/curator/settings", '{"daily":true}')[1])["daily"] is True
+            calls = []
+            monkeypatch.setattr(
+                "pixelarter.curator.harvest.refresh",
+                lambda p, automatic: calls.append((p, automatic)),
+            )
+            server._next_check = 0
+            server.service_actions()
+            server._collector.join(timeout=3)
+            server.service_actions()
+            assert calls == [(folder, True)]
             assert req("/api/curator/build", "{}")[0] == 200
             assert b"more" in req("/curator/curator-data.js")[1]
         finally:
