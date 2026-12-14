@@ -23,7 +23,7 @@ def main():
     parser.add_argument(
         "--feed",
         action="append",
-        choices=sorted(FEEDS),
+        choices=sorted([*FEEDS, "demozoo"]),
         help="Select a collection for --collect, repeat as needed",
     )
     source.add_argument(

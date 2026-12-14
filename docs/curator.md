@@ -42,6 +42,28 @@ python -m pixelarter.curator ~/pixelarter/curator --collect --limit 24
 python -m pixelarter.curator ~/pixelarter/curator --collect --feed pmd --feed gb --limit 48
 ```
 
+### Optional Demozoo catalog
+
+Place a reviewed metadata snapshot at `demozoo/priority.jsonl` in the local Curator workspace. Its presence enables the **Ещё 24 из Demozoo** button and includes up to four entries in each mixed collection. The existing daily setting applies. The **Demozoo** filter shows results in the gallery. To request just this feed from the CLI, run
+
+```sh
+python -m pixelarter.curator ~/pixelarter/curator --collect --feed demozoo --limit 24
+```
+
+Use one UTF-8 JSON object per line. The following synthetic example illustrates the required fields.
+
+```json
+{"id":1,"title":"Example","authors":{"42":"Example Artist"},"tags":["pixelart"],"choices":[{"path":"/parties/2020/example/entry.zip","size":12345,"kind":"zip"}]}
+```
+
+Use Demozoo graphics IDs and individual artist IDs. Optional fields include `date`, `platforms` as ID/name pairs, `stages_tag` and the file's `sha1` in each choice. Update the snapshot locally to discover new entries. The collector derives the public work page and the archive.scene.org download URL from the ID and a bounded path. It checks the expected size and available SHA-1, and records the snapshot and file SHA-256 digests. Catalog URLs cannot change the destination. An **Эталон** vote prioritizes pending works credited to any of the artists on that entry. Clearing the vote removes the preference. Use `author_aliases` to link namespaced artist IDs such as `demozoo:42` with existing reference credits where appropriate.
+
+Curator prefers a direct PNG. For ZIPs it reads PNGs in memory, skips shared downloads and ambiguous finals, and keeps recognized process images separately under `demozoo/stages/<work id>/` with a member and hash index. Paths from an archive never become local paths. Nested archives and executable files are ignored. An archive may contain up to 256 entries totaling 64 MiB uncompressed. Only stored and deflated entries are supported. Each incoming PNG is limited to 8 MiB and 32 megapixels (binary units). Large exact integer enlargements are reduced only when every pixel block is uniform. A work exceeding 4,194,304 pixels after this step stays out of automatic analysis. To reserve originals for manual inspection outside the inbox, list their relative `path` and `origin` (e.g. `demozoo:1`) in a JSON array in `demozoo/review/review.json` beside the files.
+
+Only one selected final enters the regular duplicate, pixel structure, protected set and owner review checks. Stage images do not count as independent works. Inspect `last-harvest.json` for skipped downloads and the `demozoo` section of `curator-summary.json` for screening results. Keep the catalog, source files, intermediate images and reviews private.
+
+### Other catalog sources
+
 OpenGameArt and Wikimedia Commons remain available through explicit CLI commands. The [starter catalog](../configs/curator/opengameart.jsonl) contains source links and expected digests. Only the Commons command sends a search term to Commons.
 
 ```sh
