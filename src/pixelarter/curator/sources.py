@@ -9,7 +9,8 @@ from html import unescape
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from pixelarter.curator.library import canonical, inside, source_rows
+from pixelarter.curator.library import inside, source_rows
+from pixelarter.curator.provenance import canonical
 from pixelarter.lab.registry import atomic_write_text
 
 MAX_BYTES = 8 * 1024 * 1024

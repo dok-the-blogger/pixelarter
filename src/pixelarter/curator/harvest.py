@@ -18,8 +18,9 @@ from PIL import Image
 
 from pixelarter.curator.build import LOCK, build
 from pixelarter.curator.feeds import FEEDS, GitHub, catalog, complete_credit, image
-from pixelarter.curator.library import canonical, inside, source_rows
+from pixelarter.curator.library import inside, source_rows
 from pixelarter.curator.profiles import MAX_PIXELS
+from pixelarter.curator.provenance import canonical
 from pixelarter.curator.sources import MAX_BYTES
 from pixelarter.lab.registry import atomic_write_json
 

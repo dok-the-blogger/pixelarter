@@ -18,10 +18,10 @@ In the live Lab, open **Куратор**. The server discovers a sibling directo
 - **Подборка** starts with up to 24 unrated candidates. It rotates faded interiors, natural openings, dither, parallel lines and dots, visual novelty and isolated pixels. The score penalizes repeated groups, credits and collections. Rebuild after rating to get the next selection.
 - **Источники** compares counts before and after technical screening, available credits, opportunities for synthetic damage and cases worth protecting. Search the pool by platform, tag, source, artist or selection reason. Sort by the number of viable positions when looking for specific examples.
 - **Кандидаты** shows a balanced queue, or one representative of each visual group. Click an image to zoom from 1× to 16× and compare the closest reference. Use the arrow keys to navigate. Press 1 for more like this, 2 for usable, 3 for exclude, 4 for a quality reference. Press the same key to clear a decision.
-- **Корпус** lets the reviewer use old work as examples of their taste. Ratings never edit existing training data. **Уточнить данные** records an author, source, terms, era and topical tags on a separate local overlay.
+- **Корпус** lets the reviewer use old work as examples of their taste. Ratings never edit existing training data. **Уточнить данные** records an author, source, optional source group for manual entries, terms, era and topical tags on a separate local overlay.
 - **Покрытие** shows measured techniques and the counts for explicit subject labels. Inspect annotation coverage before interpreting zeros. A high need means a shortfall against a configurable target or a measured Lab weakness.
 - **Отсев** explains technical rejections, exact duplicates and possible variations. No original file is removed.
-- **Черновик** shows the proposed additions from the last build. After voting, click **Пересчитать** to apply decisions. No ratings means no proposed additions.
+- **Черновик** shows the proposed additions from the last build. After voting, click **Пересчитать** to apply decisions. No ratings means no proposed additions. Use **В обучение по источнику** in the candidate filter to inspect the source-only route before voting. The detail view and the draft table explain the group and selection decision.
 
 The offline view is `curator.html`. A Lab build with an empty registry and a Curator configuration also puts it at `index.html`. In file mode, decisions live in the browser. Use **Скачать оценки** and import the JSON in live Lab, or run the following command with the same collection present.
 
@@ -77,13 +77,29 @@ An example of a fully configured `curator.json` follows. All paths below are rel
   "topics": ["город", "природа", "портреты", "механизмы"],
   "target_per_topic": 12,
   "max_per_author": 8,
+  "max_per_source_group": 8,
   "limit": 300
 }
 ```
 
 The worker accepts .pixelart directories or JSONL manifests under `datasets` and `corpus-v1` through `corpus-v4`. It reads v2/v3 sample credits and v4 source records. A platform, title or directory name does not establish authorship. Credit strings can represent collectives. Normalize aliases explicitly if a contributor appears under multiple labels. The independent split is only as reliable as the supplied credits and reference sets.
 
-Each approved author receives one destination. The curator withholds work with protected authors, missing authors or sources, conflicting splits or exhausted quotas. For LPC and SpriteCollab, these checks apply to every credited contributor. Already trained authors remain on the training side. New author IDs are reserved for testing by a stable SHA-256 partition or explicit list. With incomplete training attribution, reserved works remain marked unverified. An explicit test author already present in training is also blocked. Keep the partition settings fixed across versions and include previous independent sets in `protect`.
+### Eligibility and quotas
+
+Only positive ratings (`star`, `more`, `use`) can produce draft rows. The curator applies the following rules on every rebuild.
+
+| Work | Training additions | Calib Unseen |
+| --- | --- | --- |
+| Credited with a source | Subject to the author split and contributor quotas | Only for reserved test authors with verified independence |
+| Unknown artist with a source and stable group | Training only, with a separate quota per group | Never |
+| Missing source, or an unknown artist with no identifiable group | Hold for metadata | Hold for metadata |
+| Protected artist, source group or duplicate | Exclude | Exclude |
+
+For an unsigned work, the source group describes its provenance. An empty artist ID stays empty. Game catalogs share title keys across regional versions and platforms. GitHub repositories share project keys across revisions. Collection pages use their canonical host and path. For local batches, record the source and give related items the same `source_group`, e.g. `{"source":"Archive 2001","source_group":"game:Sky","author":""}`. Plain group labels default to collections. Explicit `game:`, `project:` and `collection:` prefixes are supported. A loose file name or hardware label alone cannot establish provenance.
+
+`max_per_source_group` limits unsigned additions in each group, defaulting to `max_per_author` (8 unless configured). Credited additions retain the per-contributor cap. Both routes use the same overall `limit`. Stronger ratings receive priority. The report includes `train_by_source` counts before votes and quotas, plus the actual selected count. Check `admission` and `source_group` in the draft. The value `train_by_source` is never an artist ID.
+
+Existing training authors stay on the training side. New authors are reserved for evaluation by a stable SHA-256 partition or explicit list. A protected author or group blocks the work. A shared training group, a conflict between coauthors, or an explicit test author already present in training prevents independent admission. For LPC and SpriteCollab, contributor checks include every credited member. When training includes unsigned works, including selected additions in this draft, test independence remains unverified. The curator holds the affected evaluation rows for review. Keep partition settings fixed across versions and include previous independent sets in `protect`.
 
 The separate manifests `draft/train-additions.jsonl` and `draft/calib-unseen.jsonl` refer to canonical copies under `normalized/`. An empty selection produces an empty file. Consume drafts only after a successful rebuild and review. Nothing automatically promotes or merges them. The inputs remain in place.
 

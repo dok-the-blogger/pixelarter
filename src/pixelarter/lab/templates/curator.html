@@ -705,6 +705,7 @@
                     <option value="">Все работы</option>
                     <option value="unique">По одной из группы</option>
                     <option value="fresh">Без оценки</option>
+                    <option value="train_by_source">В обучение по источнику</option>
                     <option value="more">Больше подобных</option>
                     <option value="use">Можно использовать</option>
                     <option value="star">Эталоны</option>
@@ -760,10 +761,13 @@
                 non_native_grid: "Масштаб сетки",
             };
             const decisions = {
-                metadata: "Нужны автор и источник",
+                metadata: "Уточнить источник или группу",
+                train_by_source: "Только в обучение по источнику",
+                source_quota: "Лимит группы источника",
+                protected_source: "Источник контрольного набора",
                 quota: "Лимит подборки",
                 protected: "Автор контрольной группы",
-                unverified: "Независимость автора не подтверждена",
+                unverified: "Независимость не подтверждена",
                 train: "Черновик обучения",
                 unseen: "Черновик Calib Unseen",
             };
@@ -827,11 +831,24 @@
                         .join("") || '<span class="pill">Группа ' + r.cluster + "</span>"
                 }</div>`;
             }
+            function sourceGroup(r) {
+                const group = r.source_group || "";
+                const i = group.indexOf(":");
+                const name = { game: "Игра", project: "Проект", collection: "Коллекция" }[group.slice(0, i)];
+                return name ? name + " · " + group.slice(i + 1) : group;
+            }
+            function sourceNote() {
+                const a = summary.train_by_source;
+                if (!a) return "";
+                return `<div class="note"><h3>Допуск по происхождению</h3>
+                    <p>Без указания художника можно рассмотреть ${num(a.eligible)} работ из ${num(a.groups)} групп. В них ${num(a.spaced)} разнесённых позиций 3–5 px. Эти числа рассчитаны до оценок и квот.</p>
+                    <p>Для обучения нужна положительная оценка. Лимит — ${num(a.cap)} неподписанных работ на игру, проект или коллекцию. Сейчас в черновике таких работ — ${num(a.selected)}. В Calib Unseen требуются подтверждённое авторство и независимость от обучения.</p></div>`;
+            }
             function card(r) {
                 const m = r.metrics;
                 return `<article class="card"><button class="frame checker" data-open="${r.id}" aria-label="Открыть ${text(r.title)}"><img loading="lazy" src="images/${r.id}.png" alt="${text(r.title)}"><span class="number">${m.width} × ${m.height}</span></button>
   <div class="info"><div class="titleline"><div><h3 class="ellipsis" title="${text(r.title)}">${text(r.title)}</h3>
-  <small>${text(r.author || "Автор неизвестен")} ${r.published ? " · " + text(r.published) : ""} · Группа ${r.cluster}</small></div>${palette(r)}</div>
+  <small>${text(r.author || sourceGroup(r) || "Автор неизвестен")} ${r.published ? " · " + text(r.published) : ""} · Группа ${r.cluster}</small></div>${palette(r)}</div>
   <div class="data"><span>Цвета ${m.colors}</span><span>1 px · ${pct(m.isolated_ratio)}</span><span>3–5 px · ${num(m.separated ?? 0)}</span></div>${labels(r)}${ratings(r)}</div></article>`;
             }
 
@@ -848,7 +865,7 @@
                     <th>Источник</th><th>Файлов</th><th>В анализе</th><th>С автором</th>
                     <th>3–5 px</th><th>Внутри</th><th>След 75%</th><th>Разнесено</th><th>Работ со следом</th>
                     <th>Просветы</th><th>Перемычки</th></tr></thead><tbody>${body}</tbody></table></div>
-                    <div class="note"><h3>Как пополняется очередь</h3><p>При включённом автосборе работающий Lab раз в сутки ищет до 24 новых файлов. Источники чередуются. Кнопка «Найти ещё 24» запускает сбор сразу.</p>
+                    ${sourceNote()}<div class="note"><h3>Как пополняется очередь</h3><p>При включённом автосборе работающий Lab раз в сутки ищет до 24 новых файлов. Источники чередуются. Кнопка «Найти ещё 24» запускает сбор сразу.</p>
                     <p>Среди прошедших отбор — ${num(summary.pool_credits)} разных подписей авторов и коллективов. Из них ${num(summary.new_credits)} отсутствуют в известных подписях корпуса. Название игры или репозитория не заменяет имя художника.</p></div>`;
             }
             function coverage() {
@@ -864,7 +881,7 @@
                 return `<div class="note"><h3>Что искать дальше</h3><p>Порог покрытия — ${summary.target} работ на категорию. Приоритет растёт, если примеров мало или модель часто ошибается. ${summary.model ? "Для " + text(summary.model) + " показано число успешных восстановлений из всех проверок." : ""}</p><p>У ${num(summary.untagged)} работ нет тематических меток. Ноль в строке «По меткам» означает отсутствие разметки по этой теме.</p></div>
     <div class="table-box"><table><thead><tr><th>Категория</th><th>В обучении</th><th>Кандидаты</th><th>Восстановлено</th><th colspan="2">Потребность</th></tr></thead><tbody>${rows}</tbody></table></div>
     <div class="note"><h3>Разделение по авторам</h3><p>Указано авторов и коллективов — ${summary.artists}. Неизвестно авторство у ${num(summary.unknown_authors)} работ. В контрольных наборах проверено ${summary.protected} работ. Известных совпадений по авторам между выборками — ${summary.author_overlap.length}.</p>
-    <p>${summary.unknown_authors ? "До уточнения авторства независимость Calib Unseen не подтверждена." : "Новые тестовые работы резервируются целиком по авторам."}</p>
+    <p>${summary.unknown_authors || summary.train_by_source?.selected ? "До уточнения авторства независимость Calib Unseen не подтверждена." : "Новые тестовые работы резервируются целиком по авторам."}</p>
     <p>Платформы по исходным манифестам — ${text(
         Object.entries(summary.platforms)
             .map(([n, c]) => n + " × " + c)
@@ -881,6 +898,7 @@
                     title: "Название",
                     author: "Автор",
                     source: "Источник",
+                    ...(!r.feed ? { source_group: "Игра, проект или коллекция (при необходимости)" } : {}),
                     license: "Лицензия (справочно)",
                     era: "Эпоха",
                     tags: "Метки через запятую",
@@ -890,7 +908,7 @@
                 )
                     .map(
                         ([k, label]) =>
-                            `<label>${label}<input name="${k}" maxlength="1000" value="${text(k === "tags" ? r.tags.join(", ") : r[k])}"></label>`,
+                            `<label>${label}<input name="${k}" maxlength="1000" value="${text(k === "tags" ? r.tags.join(", ") : k === "source_group" ? r.declared_group : r[k])}"></label>`,
                     )
                     .join("")}<button type="submit">Сохранить и пересчитать</button></form></details>`;
             }
@@ -935,6 +953,11 @@
     <div class="side"><div class="bar"><small>${r.role === "inbox" ? "Кандидат" : "Корпус"} ${pos < 0 ? "" : pos + 1 + " / " + list.length}</small><button id="close" class="right" aria-label="Закрыть">×</button></div>
     <div><h2>${text(r.title)}</h2><p class="muted">${text(r.author || "Автор неизвестен")} ${r.published ? "· " + text(r.published) : ""}</p></div>
     <small>${source} ${text([r.platform, r.era, r.license].filter(Boolean).join(" · "))}</small>
+    ${r.source_group ? `<small>${text(sourceGroup(r))}</small>` : ""}
+    ${r.admission ? `<small>${text(r.decision ? decisions[r.decision] : ({
+        train: "После одобрения — в обучение по автору",
+        unseen: "После одобрения — в Calib Unseen",
+    }[r.admission] || decisions[r.admission]))}</small>` : ""}
     ${editor(r)}${labels(r)}${r.role === "inbox" ? `<small>Приоритет ${r.priority} / 100 · Новизна ${pct(r.novelty)}${r.preference !== null ? " · Прогноз " + pct(r.preference) : ""}<br>${r.gaps.length ? "Мало примеров или есть ошибки — " + text(r.gaps.join(", ")) : ""}</small>` : ""}
     <dl class="facts">${Object.entries(facts)
         .map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`)
@@ -992,6 +1015,7 @@
                     num(summary.train) +
                     " · Групп " +
                     summary.groups;
+                $("filter").querySelector('[value="train_by_source"]').hidden = tab === "train";
                 $("filters").hidden = !["train", "pool", "picks"].includes(tab);
                 const result = $("results");
                 if (tab === "sources") {
@@ -1007,13 +1031,13 @@
                     return;
                 }
                 if (tab === "draft") {
-                    result.innerHTML = `<div class="note"><h3>Итог последнего пересчёта</h3><p>Сюда попадают одобренные кандидаты с указанными автором и источником. Действующий датасет остаётся без изменений.</p>
-    <p>В обучение — ${summary.selection.train || 0}. В Calib Unseen — ${summary.selection.unseen || 0}. Манифесты сохранены в папке draft.</p></div>
-    <div class="table-box"><table><thead><tr><th>Работа</th><th>Автор</th><th>Решение</th></tr></thead><tbody>${db.pool
+                    result.innerHTML = `<div class="note"><h3>Итог последнего пересчёта</h3><p>Здесь показаны решения по положительным оценкам. Действующий датасет остаётся без изменений.</p>
+    <p>В обучение — ${summary.selection.train || 0}. В Calib Unseen — ${summary.selection.unseen || 0}. Манифесты сохранены в папке draft.</p></div>${sourceNote()}
+    <div class="table-box"><table><thead><tr><th>Работа</th><th>Автор</th><th>Происхождение</th><th>Решение</th></tr></thead><tbody>${db.pool
         .filter((r) => r.decision)
         .map(
             (r) =>
-                `<tr><td><button data-open="${r.id}">${text(r.title)}</button></td><td>${text(r.author || "—")}</td><td>${text(decisions[r.decision])}</td></tr>`,
+                `<tr><td><button data-open="${r.id}">${text(r.title)}</button></td><td>${text(r.author || "—")}</td><td>${text(sourceGroup(r) || "—")}</td><td>${text(decisions[r.decision])}</td></tr>`,
         )
         .join("")}</tbody></table></div>`;
                     list = db.pool.filter((r) => r.decision);
@@ -1023,7 +1047,7 @@
                     filter = $("filter").value,
                     sort = $("sort").value;
                 list = db[tab].filter((r) =>
-                    [r.title, r.author, r.platform, r.era, r.path, r.source, r.pick_reason, ...r.tags, ...r.techniques]
+                    [r.title, r.author, r.platform, r.era, r.path, r.source, sourceGroup(r), r.pick_reason, ...r.tags, ...r.techniques]
                         .join(" ")
                         .toLowerCase()
                         .includes(q),
@@ -1033,6 +1057,8 @@
                     list = list.filter(
                         (r) => votes[r.id] !== "reject" && !used.has(r.cluster) && used.add(r.cluster),
                     );
+                } else if (filter === "train_by_source") {
+                    list = list.filter((r) => r.admission === filter);
                 } else if (filter)
                     list = list.filter((r) => (filter === "fresh" ? !votes[r.id] : votes[r.id] === filter));
                 if (sort)

@@ -58,6 +58,8 @@ def review(folder, changes):
 def annotate(folder, change):
     """Keep credits separate from the vendor manifest and independent of file names."""
     fields = {"title", "author", "source", "license", "era", "tags"}
+    if "source_group" in change:
+        fields.add("source_group")
     key = change.get("id")
     if (
         not isinstance(key, str)
@@ -110,6 +112,8 @@ def _publish_draft(folder, pool):
                         "author",
                         "author_id",
                         "contributors",
+                        "admission",
+                        "source_group",
                         "origin",
                         "feed",
                         "revision",
@@ -193,8 +197,20 @@ def _breakdown(train, pool, skipped):
 
 def _summary(train, pool, skipped, config, guard, signals, feedback, table, stats, selection):
     authors = Counter(r["author_id"] for r in train if r["author_id"])
+    by_source = [r for r in pool if r["admission"] == "train_by_source"]
+    cap = int(config.get("max_per_source_group", config.get("max_per_author", 8)))
+    groups = {r["source_group"] for r in by_source}
     return {
         "profile_version": 2,
+        "admission": dict(Counter(r["admission"] for r in pool)),
+        "train_by_source": {
+            "eligible": len(by_source),
+            "groups": len(groups),
+            "cap": cap,
+            "spaced": sum(r["metrics"]["separated"] for r in by_source),
+            "selected": sum(r.get("decision") == "train" for r in by_source),
+            "shortlisted": sum("pick" in r for r in by_source),
+        },
         "breakdown": _breakdown(train, pool, skipped),
         "pool_credits": len({r["author_id"] for r in pool if r["author_id"]}),
         "new_credits": len({r["author_id"] for r in pool if r["author_id"]} - set(authors)),
