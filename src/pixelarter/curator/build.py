@@ -202,7 +202,7 @@ def _summary(train, pool, skipped, config, guard, signals, feedback, table, stat
     cap = int(config.get("max_per_source_group", config.get("max_per_author", 8)))
     groups = {r["source_group"] for r in by_source}
     return {
-        "profile_version": 3,
+        "profile_version": 4,
         "structure": {
             "review": sum(r["structure"]["verdict"] == "review" for r in pool),
             "rejected": sum(r["reason"] == "random_texture" for r in skipped),

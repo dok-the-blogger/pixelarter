@@ -25,7 +25,7 @@ from pixelarter.formats.png import hex_to_rgb
 from pixelarter.lab.registry import atomic_write_json, sha256_file
 from pixelarter.palette.registry import get_builtin_palette
 
-CACHE_VERSION = "profile-v4"
+CACHE_VERSION = "profile-v5"
 REFERENCE_CACHE_VERSION = "profile-v3"
 MAX_PIXELS = 4096 * 4096
 
@@ -67,11 +67,8 @@ def _transitions(keys):
         x, y = left[edge], right[edge]
         pairs.append((np.minimum(x, y).astype(np.int64) << 24) | np.maximum(x, y))
     values = np.concatenate(pairs)
-    if not values.size:
-        return 0.0, 0, 0.0
-    _, counts = np.unique(values, return_counts=True)
-    p = counts / values.size
-    return float(values.size / total), len(counts), float(-p @ np.log2(p))
+    distinct, counts = np.unique(values, return_counts=True)
+    return float(values.size / max(1, total)), distinct, counts
 
 
 @lru_cache(maxsize=32768)
@@ -165,7 +162,9 @@ def measure(rgb: np.ndarray, visible: np.ndarray, *, check_structure: bool = Fal
         mask[:, :-1] |= adjacent
     diag = valid & ~checks & (((a == d) & (a != b) & (a != c)) | ((b == c) & (b != a) & (b != d)))
     widths = _widths(keys)
-    density, pairs, entropy = _transitions(keys)
+    density, pairs, counts = _transitions(keys)
+    frequencies = counts / max(1, counts.sum())
+    entropy = float(-frequencies @ np.log2(frequencies)) if counts.size else 0.0
     colors, populations = np.unique(keys[visible], return_counts=True)
     n = max(1, int(valid.sum()))
     metrics = {
@@ -188,12 +187,12 @@ def measure(rgb: np.ndarray, visible: np.ndarray, *, check_structure: bool = Fal
         "width_counts": widths.tolist(),
         "thin_ratio": float(widths[0] / max(1, widths.sum())),
         "mean_width": float(widths @ np.arange(1, 5) / widths.sum()) if widths.sum() else None,
-        "color_pairs": pairs,
+        "color_pairs": len(pairs),
         "transition_bits": entropy,
         **_strokes(rgb, visible, keys, count),
     }
     if check_structure:
-        metrics["structure"] = assess(keys, populations, metrics)
+        metrics["structure"] = assess(keys, populations, metrics, pairs, counts)
     return {k: round(v, 7) if isinstance(v, float) else v for k, v in metrics.items()}
 
 

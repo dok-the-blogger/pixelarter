@@ -10,7 +10,9 @@ Hard rejection requires an opaque image, at least 1,024 cells, at least 768 pair
 
 Curator can reconsider a low-flatness failure for a dense checker fill, or an orphan-only failure for exactly repeating hatching. These exceptions require a clean opaque grid, no other blocking failures, zero singleton orphans and at most 64 colors. Both the input and any collapsed 1× grid must pass. Recovered patterns go to review. Normal dataset ingestion keeps its previous defaults.
 
-Rebuild once to populate `cache/profile-v4/pool`. Reference and protected caches stay on `profile-v3`. The cache contains the measurement before voting. A rating preserves a newly flagged noisy image for review. Clearing it reactivates the filter on the next rebuild. Existing checks for duplicates, protected groups, positive votes, attribution and quotas still apply. Curator only produces drafts.
+Reduced graphics can contain both sharp edges and many tiny color changes left by interpolation. For at least 1,024 visible cells, four colors and 128 horizontal or vertical changes between visible neighbors, Curator checks the maximum absolute RGB channel difference. A review prompt requires at least two distinct pairs with a difference of at most 4, at least 10% of changes in that range and at least 10% with a difference of 24 or more. Intentional shading can have this pattern too. This check only adds a prompt.
+
+Rebuild once to populate `cache/profile-v5/pool`. Reference and protected caches stay on `profile-v3`. The cache contains the measurement before voting. A rating preserves a newly flagged noisy image for review. Clearing it reactivates the filter on the next rebuild. Existing checks for duplicates, protected groups, positive votes, attribution and quotas still apply. Curator only produces drafts.
 
 ## Reproduction
 
@@ -30,9 +32,23 @@ The comparison used baseline `081ccd7`, NumPy 2.3.5, Pillow 13.0.0 and scikit-le
 | New seeds, different sizes, including 75/25 noise | 120 | 0 | 120 | 0 | 0 → 0 | 120 → 0 |
 | Posterized photographs | 12 | 2 | 2 | 7 | 5 → 5 | 5 → 5 |
 | Reduced illustrations | 12 | 0 | 0 | 12 | 10 → 10 | 2 → 2 |
+| Flat icons, 512×512 reduced to 64×64 | 6 | 1 | 1 | 5 | 3 → 3 | 2 → 2 |
 | Mixed checker and photograph | 12 | 3 | 3 | 9 | 4 → 4 | 5 → 5 |
 
 Before duplicate checks, the two- and four-color China images and the eight-color flower image still pass without warning. Only the two-color China image survives deduplication in this particular ordering. A review flag keeps a candidate visible.
+
+### Additional checks on reduced images
+
+In a separate experiment we composited on RGB (245, 245, 245), reduced the longest side to 64 with Lanczos and quantized to 8 and 32 colors without dithering. We scanned each palette size separately. Adwaita SVGs were first rendered at width 512 with Inkscape. The devices group informed the faint-edge rule. The remaining icon groups were held out. These groups share a visual style. All technical and duplicate counts below were identical before and after the update.
+
+| Source | Files | Technical rejects | New review before dedup | Duplicates | Pool | New review in pool |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Adwaita devices | 44 | 16 | 25 | 2 | 26 | 23 |
+| Adwaita places, mimetypes and status | 96 | 41 | 52 | 24 | 31 | 29 |
+| Matplotlib and scikit-image photographs | 22 | 9 | 12 | 0 | 13 | 12 |
+| Matplotlib sample PNG graphics | 4 | 1 | 1 | 0 | 3 | 1 |
+
+The eight-color versions of `camera`, `image-loading`, `x-office-spreadsheet-template` and both sample PNG graphics still passed without a warning. No item in this table received a hard rejection from the new structure checks. The earlier grid screen accounts for all technical rejects.
 
 ## Frozen inbox replay
 
@@ -48,6 +64,8 @@ A separate 1,038-file snapshot was checked without the training or protected col
 | All votes retained | 154 | 154 |
 
 All 826 old candidate IDs survived. No vote had to override the noise rule. One additional Game Gear frame, *Fray*, returned for review with a checkerboard ratio of 82.4%. Of 827 candidates, 40 received a prompt. One positively rated work was flagged for a mixed pattern. Without passing votes to either scan, there were 824 and 825 candidates respectively. The same two previously approved images were represented by near matches in both runs.
+
+A subsequent 52 ratings included 45 positive votes. All 52 stayed in the pool with no noise overrides. Three of the 45 newly approved works received a prompt. The faint-edge check added no prompts in either replay of the 1,038 files.
 
 The following overlapping groups check retention. Some are metadata labels and others are measurable proxies. The AA flag means the existing manual-AA allowance was used. Parallel openings are a proxy for hatching. Unit tests also exercise deliberate AA, irregular stipple, repeated hatching, dense and partial checkers, tiled lines, small sprites and one-ink glyphs.
 

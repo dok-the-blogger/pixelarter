@@ -31,6 +31,20 @@ def illustrations():
         yield Image.fromarray(field.astype(np.uint8)).convert("RGB")
 
 
+def icons():
+    # Flat vector-like geometry acquires very small colour steps on reduction.
+    y, x = np.mgrid[-1:1:512j, -1:1:512j]
+    ring = np.abs(np.hypot(x, y) - 0.6) < 0.08
+    glyph = (x**2 + (y + 0.29) ** 2 < 0.11**2) | ((np.abs(x) < 0.08) & (np.abs(y - 0.17) < 0.2))
+    pill = np.hypot(np.maximum(0, np.abs(x) - 0.36), y) < 0.38
+    dot = np.hypot(x - 0.36, y) < 0.25
+    for i, mask in enumerate((ring | glyph, pill & ~dot)):
+        icon = Image.fromarray(np.where(mask, 32, 245).astype("u1")).convert("RGB")
+        scaled = icon.resize((64, 64), Image.Resampling.LANCZOS)
+        for colors in (8, 16, 32):
+            yield "icon", f"icon_{i}_{colors:02}", scaled.quantize(colors, dither=Image.Dither.NONE)
+
+
 def controls():
     for colors in (2, 3):
         for seed in range(100):
@@ -47,6 +61,8 @@ def controls():
         else:
             data = rng.choice([0, 1], p=[0.75, 0.25], size=(48, 72))
         yield "extra_noise", str(i), Image.fromarray((120 * data).astype("u1"))
+
+    yield from icons()
 
     photos = [Image.fromarray(load_sample_image(name)) for name in ("china.jpg", "flower.jpg")]
     y, x = np.indices((56, 80))
