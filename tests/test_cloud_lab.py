@@ -388,3 +388,64 @@ def test_changed_paired_reference_cannot_publish_without_strokes(sample, tmp_pat
     with pytest.raises(ValueError, match="paired reference data changed"):
         bench.publish(io.BytesIO(reply.getvalue()), out, device="cpu")
     assert not out.exists()
+
+
+def test_detached_handoff(sample, tmp_path, monkeypatch):
+    import runpy
+    from pathlib import Path
+
+    from pixelarter.cloud_lab import runpod
+
+    pytest.importorskip("cryptography")
+    client = runpy.run_path(str(Path(__file__).parents[1] / "scripts/cloud_lab_remote.py"))
+    policy = {
+        "run_id": "3494c30a-1ff6-4af0-ab52-21e2718eeb02",
+        "policy": {
+            "cloud": "SECURE",
+            "gpu_id": "NVIDIA GeForce RTX 4090",
+            "max_gpu_usd_hour": "0.89",
+            "max_total_cents": 125,
+            "fixed_cost_cents": 8,
+            "deadline_seconds": 7200,
+            "reserved_paid_seconds": 2700,
+        },
+    }
+    doc, _, approval = runpod.proposal(Bench(sample), policy)
+    calls = []
+    ident = policy["run_id"]
+    receipt = {"accepted": True, "run_id": ident, "approval": approval}
+
+    def exchange(host, command, stream, reply, timeout, limit):
+        assert host == "demo"
+        stream.seek(0)
+        header = wire.header(stream)
+        calls.append(command)
+        if command.endswith("/launch.py check"):
+            assert header == {"request": doc, "approval": approval}
+            reply.write(b"ready\n")
+        elif command.endswith("/handoff.py submit --confirm-paid " + approval):
+            assert header["approval"] == approval and header["request"] == doc
+            assert header["key"] not in command
+            assert stream.read(8)
+            wire.put_header(reply, receipt)
+        elif command.endswith("/handoff.py status"):
+            assert header == {"run_id": ident, "approval": approval}
+            wire.put_header(reply, {"run_id": ident, "events": [{"stage": "grant"}]})
+        else:
+            pytest.fail("unexpected SSH command")
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setitem(client["submit"].__globals__, "exchange", exchange)
+    args = ("demo", sample, policy, approval)
+    with pytest.raises(ValueError, match="explicit paid"):
+        client["submit"](*args)
+    with pytest.raises(ValueError, match="plan changed"):
+        client["submit"](*args[:3], "1" * 64, confirm_paid=True)
+    assert calls == []
+    assert client["submit"](*args, confirm_paid=True) == receipt
+    with pytest.raises(ValueError, match="already claimed"):
+        client["submit"](*args, confirm_paid=True)
+    assert len(calls) == 2
+    sample.unlink()
+    assert client["status"]("demo", ident, approval)["events"] == [{"stage": "grant"}]
+    assert len(calls) == 3
