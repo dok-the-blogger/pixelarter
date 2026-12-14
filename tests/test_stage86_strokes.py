@@ -10,7 +10,7 @@ import pytest
 import torch
 from PIL import Image
 
-from pixelarter.config import STROKE_ARMS, load_config
+from pixelarter.config import LEGACY_STROKE_ARMS, load_config
 from pixelarter.data.pseudo_pixelart import _pack_rgb
 from pixelarter.data.strokes import candidates, corrupt_strokes
 from pixelarter.formats.pixelart import save_pixelart
@@ -145,7 +145,7 @@ def test_three_arms_match_before_corruption_and_share_exact_gaps():
     state = random.getstate(), torch.get_rng_state()
     stats = []
     outputs = []
-    for arm in STROKE_ARMS:
+    for arm in LEGACY_STROKE_ARMS:
         trial = StrokeTrial(arm, 42, 1)
         batch, target = trial.apply(x.clone(), y, valid)
         stats.append(trial.report())
@@ -174,7 +174,7 @@ def test_config_resume_guard_and_fixed_strength_draws():
     old = load_config("configs/unified_palette_stage85_train.yaml")
     with pytest.raises(ValueError):
         old.with_stroke_arm("gaps")
-    for arm in STROKE_ARMS:
+    for arm in LEGACY_STROKE_ARMS:
         cfg = base.with_stroke_arm(arm)
         assert cfg.training.preservation_ring_mult == 2 and cfg.training.preservation_weight == 0.15
         assert cfg.training.save_dir.endswith("_" + arm)
@@ -347,7 +347,7 @@ def test_stroke_trial_last_mask_matches_edited_pixels():
     valid = torch.ones((96, 16, 16), dtype=torch.bool)
     masks = {}
     reports = {}
-    for arm in STROKE_ARMS:
+    for arm in LEGACY_STROKE_ARMS:
         trial = StrokeTrial(arm, 42, 0)
         out, _ = trial.apply(x.clone(), y, valid)
         mask = trial.last_mask

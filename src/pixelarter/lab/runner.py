@@ -959,6 +959,7 @@ class LabRunner:
             "cache_stats": stats.__dict__,
         }
 
+        self._train_diagnostic(registry, digest_payload, auto_paired)
         if strokes_digest is not None:
             digest_payload["strokes"] = strokes_digest
 
@@ -980,6 +981,13 @@ class LabRunner:
         atomic_write_json(self.lab_dir / "ai_digest.json", digest_payload)
         atomic_write_text(self.lab_dir / "index.html", template_html)
         return stats
+
+    def _train_diagnostic(self, registry, digest_payload, auto_paired):
+        spec = self.lab_dir / "train_strokes.json"
+        if auto_paired and spec.is_file():
+            from .train_strokes import train_stroke_report
+
+            digest_payload["train_strokes"] = train_stroke_report(self, registry, spec)
 
     def _curator_view(self, template_html, digest_payload, has_bench):
         if not (self.lab_dir / "curator.json").is_file():

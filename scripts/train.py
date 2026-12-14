@@ -13,6 +13,8 @@ def _apply_cli_overrides(config, args, parser):
             config = config.with_stroke_loss_weight(args.stroke_loss_weight)
         if args.stroke_arm:
             config = config.with_stroke_arm(args.stroke_arm)
+        if args.stroke_protect_weight is not None:
+            config = config.with_stroke_protect_weight(args.stroke_protect_weight)
         if args.preservation_arm:
             if not (args.resume or args.init_weights or config.training.init_weights):
                 parser.error("Start each arm with --init-weights or resume its own checkpoint")
@@ -60,7 +62,15 @@ def main():
     )
     arms = parser.add_mutually_exclusive_group()
     arms.add_argument(
-        "--stroke-arm", choices=STROKE_ARMS, help="Run one matched Stage 8.6 trial from 8.5 strong."
+        "--stroke-arm",
+        choices=STROKE_ARMS,
+        help="Run a matched stroke trial from a full parent checkpoint.",
+    )
+    parser.add_argument(
+        "--stroke-protect-weight",
+        type=float,
+        default=None,
+        help="Additional weight on untouched intentional spaces and junctions.",
     )
     parser.add_argument(
         "--stroke-loss-weight",

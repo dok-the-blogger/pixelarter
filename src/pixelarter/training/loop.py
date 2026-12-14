@@ -210,6 +210,13 @@ def _validate_resume_schedule(
 ) -> None:
     if saved_training.get("stroke_arm") != training.stroke_arm:
         raise ValueError("Cannot change stroke_arm on resume")
+    sampling = training.stroke_sampling
+    if saved_training.get("stroke_sampling") != (
+        asdict(sampling) if sampling is not None else None
+    ):
+        raise ValueError("Cannot change stroke_sampling on resume")
+    if saved_training.get("stroke_protect_weight", 0.0) != training.stroke_protect_weight:
+        raise ValueError("Cannot change stroke_protect_weight on resume")
     if saved_training.get("stroke_loss_weight", 0.0) != training.stroke_loss_weight:
         raise ValueError("Cannot change stroke_loss_weight on resume. Use --init-weights instead.")
     if saved_training.get("preservation_weight", 0.0) != training.preservation_weight:
@@ -592,6 +599,8 @@ def _unified_rgb_auxiliary(
     *,
     stroke_loss_weight: float = 0.0,
     stroke_mask: torch.Tensor | None = None,
+    stroke_protect_weight: float = 0.0,
+    protect_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Keep the legacy stem objective and optionally protect/restore RGB outputs."""
     total = UNIFIED_STEM_AUX_WEIGHT * criterion(mid, target)
@@ -610,6 +619,13 @@ def _unified_rgb_auxiliary(
         )
         components["stroke"] = stroke.detach().item()
         total = total + stroke
+    if stroke_protect_weight > 0.0 and protect_mask is not None:
+        protect = stroke_protect_weight * (
+            stroke_edit_loss(pred, target, protect_mask)
+            + UNIFIED_STEM_AUX_WEIGHT * stroke_edit_loss(mid, target, protect_mask)
+        )
+        components["stroke_protect"] = protect.detach().item()
+        total = total + protect
     return total
 
 
@@ -642,6 +658,7 @@ def _run_epoch(
     preservation_weight: float = 0.0,
     preservation_ring_mult: float = 1.0,
     stroke_trial: StrokeTrial | None = None,
+    stroke_protect_weight: float = 0.0,
     stroke_loss_weight: float = 0.0,
 ) -> tuple[float, dict[str, float] | None, _EpochGradients]:
     model.train()
@@ -657,7 +674,10 @@ def _run_epoch(
         structural_criterion, UnifiedContourArtLoss
     )
     stem_aux_criterion = CraftFlatCoherentLoss().to(device) if uses_unified_aux else None
-    progress_bar = tqdm(dataloader, desc=epoch_desc)
+    stream = (
+        stroke_trial.batches(dataloader, SELF_REFINE_EVERY_N_STEPS) if stroke_trial else dataloader
+    )
+    progress_bar = tqdm(stream, total=len(dataloader), desc=epoch_desc)
     for i, batch in enumerate(progress_bar):
         inputs, targets, palettes = _unpack_training_batch(
             batch, stroke_trial, device, non_blocking
@@ -727,6 +747,8 @@ def _run_epoch(
                     batch_comps,
                     stroke_loss_weight=stroke_loss_weight,
                     stroke_mask=stroke_trial.last_mask if stroke_trial is not None else None,
+                    stroke_protect_weight=stroke_protect_weight,
+                    protect_mask=stroke_trial.last_protect if stroke_trial is not None else None,
                 )
             if stroke_trial is not None:
                 stroke_trial.finish_step(
@@ -737,6 +759,7 @@ def _run_epoch(
                     ),
                     self_refine=active_inputs is not inputs,
                     active=stroke_loss_weight > 0.0,
+                    protecting=stroke_protect_weight > 0.0,
                 )
             if uses_unified_aux and barrier_map is not None and active_inputs is inputs:
                 barrier_cropped = (
@@ -847,6 +870,7 @@ def _build_timing_summary(
         "preservation_weight": config.training.preservation_weight,
         "preservation_ring_mult": config.training.preservation_ring_mult,
         "stroke_loss_weight": config.training.stroke_loss_weight,
+        "stroke_protect_weight": config.training.stroke_protect_weight,
         "last_loss": avg_loss,
         "last_loss_components": avg_components,
         "last_gradients": summary,
@@ -1028,6 +1052,8 @@ def _training_dataset(config, resume_from, resolved_init, resolved_tail_init, te
     dataset = PixelartDataset(config.dataset, config.degradation)
     if stroke_arm:
         dataset.stroke_visibility = True
+        if config.training.stroke_sampling is not None:
+            dataset.indexed_dataset.enable_stroke_metadata()
     return dataset
 
 
@@ -1118,7 +1144,11 @@ def train_loop(
         current_lr = _update_epoch_lr(model, optimizer, config.training, epoch + 1)
         print(f"Epoch [{epoch + 1}/{config.training.epochs}] lr={current_lr:.12g}")
 
-        trial = StrokeTrial(stroke_arm, config.training.seed, epoch) if stroke_arm else None
+        trial = (
+            StrokeTrial(stroke_arm, config.training.seed, epoch, config.training.stroke_sampling)
+            if stroke_arm
+            else None
+        )
         avg_loss, avg_comps, gradients = _run_epoch(
             model,
             trainable_params,
@@ -1137,6 +1167,7 @@ def train_loop(
             preservation_ring_mult=config.training.preservation_ring_mult,
             stroke_trial=trial,
             stroke_loss_weight=config.training.stroke_loss_weight,
+            stroke_protect_weight=config.training.stroke_protect_weight,
         )
         _synchronize_if_cuda(device)
         epoch_sec = max(0.0, time.perf_counter() - epoch_t0)
