@@ -196,6 +196,19 @@ def _breakdown(train, pool, skipped):
     return [counts[k] for k in sorted(counts)]
 
 
+def _demozoo_stats(pool, skipped):
+    passed = [r for r in pool if r.get("feed") == "demozoo"]
+    excluded = [r for r in skipped if r.get("feed") == "demozoo"]
+    return {
+        "input": len(passed) + len(excluded),
+        "accepted": len(passed),
+        "artists": len({a for r in passed for a in r["contributors"]}),
+        "review": sum(r["structure"]["verdict"] == "review" for r in passed),
+        "stages": sum(r.get("stages", 0) for r in passed + excluded),
+        "reasons": dict(Counter(r["reason"] for r in excluded)),
+    }
+
+
 def _summary(train, pool, skipped, config, guard, signals, feedback, table, stats, selection):
     authors = Counter(r["author_id"] for r in train if r["author_id"])
     by_source = [r for r in pool if r["admission"] == "train_by_source"]
@@ -219,6 +232,7 @@ def _summary(train, pool, skipped, config, guard, signals, feedback, table, stat
             "shortlisted": sum("pick" in r for r in by_source),
         },
         "breakdown": _breakdown(train, pool, skipped),
+        "demozoo": _demozoo_stats(pool, skipped),
         "pool_credits": len({r["author_id"] for r in pool if r["author_id"]}),
         "new_credits": len({r["author_id"] for r in pool if r["author_id"]} - set(authors)),
         "shortlist": [

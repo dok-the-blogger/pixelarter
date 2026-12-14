@@ -171,6 +171,15 @@ def _metadata(path, base, sources, rec, config, manifest_tags=()):
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         raise ValueError("Expected a list of tags")
     members = []
+    if aid and meta.get("feed") == "demozoo" and meta.get("author_id"):
+        members = sorted(
+            {aid}
+            | {
+                canonical(aliases.get(canonical(t), t))
+                for t in meta.get("contributors", [])
+                if canonical(t)
+            }
+        )
     if aid and meta.get("feed") in ("pmd", "lpc"):
         members = sorted(
             {canonical(aliases.get(canonical(t), t)) for t in author.split(",") if canonical(t)}
@@ -201,6 +210,11 @@ def _metadata(path, base, sources, rec, config, manifest_tags=()):
                 "revision",
             )
         },
+        **(
+            {k: meta[k] for k in ("member", "stages", "original_scale", "repair") if k in meta}
+            if meta.get("feed") == "demozoo"
+            else {}
+        ),
         cleared=meta.get("cleared") is True,
     )
 

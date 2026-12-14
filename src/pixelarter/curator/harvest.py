@@ -16,6 +16,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from pixelarter.curator import demozoo
 from pixelarter.curator.build import LOCK, build
 from pixelarter.curator.feeds import FEEDS, GitHub, catalog, complete_credit, image
 from pixelarter.curator.library import inside, source_rows
@@ -110,13 +111,13 @@ def _fill_credit(key, row, repo, credits):
             row.update(credits[row["origin"]])
 
 
-def _download(temp, limit, saved, prepared):
+def _download(temp, limit, saved, prepared, budget, attempts):
     schedule, queues, feeds, errors, seen, hashes = prepared
     stats = Counter()
     cap = max(2, limit // 35) if len(queues) > 1 else limit
     accepted, authors, failures = [], Counter(), Counter()
     size = 0
-    while schedule and len(accepted) < limit and stats["attempted"] < limit * 2:
+    while schedule and len(accepted) < limit and stats["attempted"] < attempts:
         key = schedule.popleft()
         if not queues[key] or failures[key] >= 3:
             continue
@@ -148,7 +149,7 @@ def _download(temp, limit, saved, prepared):
             saved[key]["duplicates"][row["origin"]] = sha
             stats["duplicate_files"] += 1
             continue
-        if size + len(data) > MAX_TOTAL_BYTES:
+        if size + len(data) > budget:
             stats["byte_limit"] = 1
             break
         size += len(data)
@@ -169,18 +170,32 @@ def _download(temp, limit, saved, prepared):
 def _collect(folder, limit, keys, factory):
     if type(limit) is not int or not 1 <= limit <= MAX_BATCH:
         raise ValueError("Expected 1–1000 new files")
-    if not keys or not set(keys) <= FEEDS.keys():
+    if not keys or not set(keys) <= (FEEDS.keys() | {"demozoo"}):
         raise ValueError("Unknown or empty feed list")
     inbox = inside(folder, folder / "inbox")
     inbox.mkdir(exist_ok=True)
     history = inside(folder, folder / "cache" / "feeds-v1" / "history.json")
     saved = json.loads(history.read_text("utf8")) if history.is_file() else {}
     history.parent.mkdir(parents=True, exist_ok=True)
-    prepared = _prepare(folder, keys, factory, saved)
+    github_keys = [k for k in keys if k != "demozoo"]
+    prepared = _prepare(folder, github_keys, factory, saved)
     batch = "batch-" + uuid.uuid4().hex[:12]
     temp = Path(tempfile.mkdtemp(prefix="curator-", dir=folder))
     try:
-        accepted, stats = _download(temp, limit, saved, prepared)
+        accepted, extra = [], Counter()
+        if "demozoo" in keys:
+            _, _, _, errors, seen, hashes = prepared
+            slots = min(limit, 4) if github_keys else limit
+            accepted, extra = demozoo.acquire(
+                folder, temp, slots, saved, seen, hashes, errors, MAX_TOTAL_BYTES
+            )
+        remaining = MAX_TOTAL_BYTES - extra["bytes"] - extra["stage_bytes"]
+        more, stats = _download(
+            temp, limit - len(accepted), saved, prepared, remaining, limit * 2 - extra["attempted"]
+        )
+        accepted.extend(more)
+        for key, n in extra.items():
+            stats[key] = stats.get(key, 0) + n
         if accepted:
             (temp / "sources.jsonl").write_text(
                 "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in accepted), encoding="utf8"
@@ -203,7 +218,11 @@ def _collect(folder, limit, keys, factory):
 def collect(folder: Path, limit=24, keys=None, *, factory=GitHub):
     with COLLECT_LOCK:
         folder = folder.resolve()
-        result = _collect(folder, limit, list(FEEDS) if keys is None else keys, factory)
+        if keys is None:
+            keys = list(FEEDS)
+            if demozoo.catalog_path(folder).is_file():
+                keys.append("demozoo")
+        result = _collect(folder, limit, keys, factory)
         atomic_write_json(inside(folder, folder / "last-harvest.json"), result)
         return result
 
@@ -213,7 +232,11 @@ def settings(folder):
     config = json.loads(path.read_text("utf-8-sig")) if path.is_file() else {}
     receipt = inside(folder, folder / "last-harvest.json")
     last = json.loads(receipt.read_text("utf8")) if receipt.is_file() else {}
-    return {"daily": config.get("daily") is True, "last": last}
+    return {
+        "daily": config.get("daily") is True,
+        "last": last,
+        "demozoo": demozoo.catalog_path(folder).is_file(),
+    }
 
 
 def set_daily(folder, daily):
@@ -223,7 +246,7 @@ def set_daily(folder, daily):
     return settings(folder)
 
 
-def refresh(folder, *, automatic=False):
+def refresh(folder, *, automatic=False, demozoo_only=False):
     """Daily catch-up on Live Lab visits. Recheck the clock under lock across browser tabs."""
     with COLLECT_LOCK:
         config = settings(folder)
@@ -231,7 +254,7 @@ def refresh(folder, *, automatic=False):
             not config["daily"] or time.time() - config["last"].get("completed", 0) < 86400
         ):
             return {"skipped": True}
-        result = collect(folder)
+        result = collect(folder, keys=["demozoo"]) if demozoo_only else collect(folder)
         if result["downloaded"]:
             build(folder)
         return result
@@ -251,4 +274,11 @@ def handle(folder, operation, data):
         and isinstance(data["automatic"], bool)
     ):
         return refresh(folder, automatic=data["automatic"])
+    if (
+        operation == "collect"
+        and data.get("automatic") is False
+        and data == {"automatic": False, "feed": "demozoo"}
+        and demozoo.catalog_path(folder).is_file()
+    ):
+        return refresh(folder, demozoo_only=True)
     raise ValueError("Invalid collection request")

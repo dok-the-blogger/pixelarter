@@ -694,6 +694,7 @@
             <div class="notice" id="status" role="status"></div>
             <div class="row" id="acquire" hidden>
                 <button id="collect">Найти ещё 24</button>
+                <button id="collectDz" hidden>Ещё 24 из Demozoo</button>
                 <button id="daily" aria-pressed="false">Автосбор</button>
                 <small id="receipt" role="status"></small>
                 <button id="reload" hidden>Показать обновления</button>
@@ -705,6 +706,7 @@
                     <option value="">Все работы</option>
                     <option value="unique">По одной из группы</option>
                     <option value="fresh">Без оценки</option>
+                    <option value="demozoo" hidden>Demozoo</option>
                     <option value="structure">Проверить структуру</option>
                     <option value="train_by_source">В обучение по источнику</option>
                     <option value="more">Больше подобных</option>
@@ -965,6 +967,7 @@
     <div class="side"><div class="bar"><small>${r.role === "inbox" ? "Кандидат" : "Корпус"} ${pos < 0 ? "" : pos + 1 + " / " + list.length}</small><button id="close" class="right" aria-label="Закрыть">×</button></div>
     <div><h2>${text(r.title)}</h2><p class="muted">${text(r.author || "Автор неизвестен")} ${r.published ? "· " + text(r.published) : ""}</p></div>
     <small>${source} ${text([r.platform, r.era, r.license].filter(Boolean).join(" · "))}</small>
+    ${r.feed === "demozoo" ? `<small>${text([r.member || "Прямой PNG", r.stages ? "Этапов отдельно — " + r.stages : "", r.original_scale > 1 ? "Исходный масштаб ×" + r.original_scale : "", r.repair === "append_IEND" ? "Восстановлен блок IEND" : ""].filter(Boolean).join(" · "))}</small><small>«Эталон» повышает приоритет других работ автора при сборе из Demozoo.</small>` : ""}
     ${r.source_group ? `<small>${text(sourceGroup(r))}</small>` : ""}
     ${r.admission ? `<small>${text(r.decision ? decisions[r.decision] : ({
         train: "После одобрения — в обучение по автору",
@@ -1030,6 +1033,7 @@
                     " · Групп " +
                     summary.groups;
                 $("filter").querySelector('[value="train_by_source"]').hidden = tab === "train";
+                $("filter").querySelector('[value="demozoo"]').hidden = tab === "train" || !db.pool.some((r) => r.feed === "demozoo");
                 $("filter").querySelector('[value="structure"]').hidden = tab === "train";
                 $("filters").hidden = !["train", "pool", "picks"].includes(tab);
                 const result = $("results");
@@ -1072,6 +1076,8 @@
                     list = list.filter(
                         (r) => votes[r.id] !== "reject" && !used.has(r.cluster) && used.add(r.cluster),
                     );
+                } else if (filter === "demozoo") {
+                    list = list.filter((r) => r.feed === "demozoo");
                 } else if (filter === "structure") {
                     list = list.filter((r) => r.structure?.verdict === "review");
                 } else if (filter === "train_by_source") {
@@ -1108,35 +1114,37 @@
             let collecting = false;
             function showSettings(config) {
                 $("acquire").hidden = false;
+                $("collectDz").hidden = !config.demozoo;
                 $("daily").setAttribute("aria-pressed", String(config.daily));
                 $("daily").textContent = config.daily ? "Автосбор включён" : "Автосбор выключен";
                 const last = config.last;
                 const info = last.completed
                     ? "Последний сбор " + new Date(last.completed * 1000).toLocaleString("ru", { dateStyle: "short", timeStyle: "short" }) +
                         " · Получено " + last.downloaded +
+                        (last.by_source?.demozoo ? " · Demozoo " + last.by_source.demozoo : "") +
                         (last.errors?.length ? " · Ошибок " + last.errors.length : "")
                     : "Сбор ещё не запускался";
                 $("receipt").textContent = (config.daily ? "Раз в сутки при работающем Lab · " : "") + info;
             }
-            async function collect(automatic) {
+            async function collect(automatic, demozooOnly = false) {
                 if (collecting) return;
                 collecting = true;
-                $("collect").disabled = $("daily").disabled = true;
+                $("collectDz").disabled = $("collect").disabled = $("daily").disabled = true;
                 try {
                     const settings = await api("settings", {});
                     showSettings(settings);
                     if (automatic && !settings.daily) return;
                     $("receipt").textContent = "Проверяю источники… Можно продолжать оценку.";
-                    const result = await api("collect", { automatic });
+                    const result = await api("collect", demozooOnly ? { automatic: false, feed: "demozoo" } : { automatic });
                     if (result.downloaded || (result.skipped && settings.last.downloaded && settings.last.batch !== summary.last_batch)) $("reload").hidden = false;
                     showSettings(await api("settings", {}));
-                    if (result.errors?.length) message("Не все источники ответили. Подробности в last-harvest.json.", true);
+                    if (result.errors?.length) message("Часть файлов или источников пропущена. Подробности в last-harvest.json.", true);
                 } catch (e) {
                     $("receipt").textContent = "Сбор прерван. " + e.message;
                     message(e.message, true);
                 } finally {
                     collecting = false;
-                    $("collect").disabled = $("daily").disabled = false;
+                    $("collectDz").disabled = $("collect").disabled = $("daily").disabled = false;
                 }
             }
             $("daily").onclick = async () => {
@@ -1148,6 +1156,7 @@
                     message(e.message, true);
                 }
             };
+            $("collectDz").onclick = () => collect(false, true);
             $("collect").onclick = () => collect(false);
             $("reload").onclick = () => { if (!busy) location.reload(); };
             if (live) {
