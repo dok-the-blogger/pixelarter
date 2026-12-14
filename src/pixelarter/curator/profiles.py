@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from pixelarter.curator.structure import assess
 from pixelarter.data.corpus import dhash64, pixel_content_sha256
 from pixelarter.data.grid_audit import audit_native_1x_grid
 from pixelarter.data.inbox_ingest import _evaluate_lossless, _isolated_1px_stats
@@ -24,7 +25,8 @@ from pixelarter.formats.png import hex_to_rgb
 from pixelarter.lab.registry import atomic_write_json, sha256_file
 from pixelarter.palette.registry import get_builtin_palette
 
-CACHE_VERSION = "profile-v3"
+CACHE_VERSION = "profile-v4"
+REFERENCE_CACHE_VERSION = "profile-v3"
 MAX_PIXELS = 4096 * 4096
 
 
@@ -145,7 +147,7 @@ def _strokes(rgb, visible, keys, count):
     }
 
 
-def measure(rgb: np.ndarray, visible: np.ndarray) -> dict:
+def measure(rgb: np.ndarray, visible: np.ndarray, *, check_structure: bool = False) -> dict:
     h, w = visible.shape
     keys = np.where(visible, _pack_rgb(rgb), -1)
     count = int(visible.sum())
@@ -190,6 +192,8 @@ def measure(rgb: np.ndarray, visible: np.ndarray) -> dict:
         "transition_bits": entropy,
         **_strokes(rgb, visible, keys, count),
     }
+    if check_structure:
+        metrics["structure"] = assess(keys, populations, metrics)
     return {k: round(v, 7) if isinstance(v, float) else v for k, v in metrics.items()}
 
 
@@ -215,7 +219,7 @@ def describe(path: Path, folder: Path, *, candidate: bool, protected: bool = Fal
     cache = (
         folder
         / "cache"
-        / CACHE_VERSION
+        / (CACHE_VERSION if candidate else REFERENCE_CACHE_VERSION)
         / ("pool" if candidate else "holdout" if protected else "train")
         / (sha + ".json")
     )
@@ -233,8 +237,20 @@ def describe(path: Path, folder: Path, *, candidate: bool, protected: bool = Fal
     return _extract(path, folder, sha, cache, candidate, protected)
 
 
+def _profile(info, rgb, visible, candidate, pattern):
+    metrics = measure(rgb, visible, check_structure=candidate)
+    if candidate:
+        result = metrics.pop("structure")
+        if pattern:
+            reason = "dense_dither" if metrics["dither_ratio"] >= 0.60 else "hatching"
+            result.update(verdict="review", reason=reason)
+        info["structure"] = result
+    info["metrics"] = metrics
+
+
 def _extract(path, folder, sha, cache, candidate, protected):
     info = {"sha256": sha, "scale": 1, "semi_alpha": False}
+    pattern = False
     if path.suffix.lower() == ".pixelart":
         art = load_pixelart(path)
         info["scale"] = art.metadata.get("cell_size") or 1
@@ -247,12 +263,13 @@ def _extract(path, folder, sha, cache, candidate, protected):
             alpha = src.convert("RGBA").getchannel("A").histogram()
             if sum(alpha[1:255]):
                 return dict(info, semi_alpha=True, reason="semi_alpha")
-        art, audit = _evaluate_lossless(path, sha, sha, 16)
+        art, audit = _evaluate_lossless(path, sha, sha, 16, review_patterns=candidate)
         info.update(scale=audit.cell_size or 1, score=audit.inspect_score, warnings=audit.warnings)
         if art is None:
             info.update(reason="grid_or_noise", details=audit.reasons + audit.grid_audit_reasons)
             atomic_write_json(cache, info)
             return info
+        pattern = art.metadata.pop("review_pattern", False)
     colors = get_builtin_palette(art.palette_id) if art.palette_mode == "builtin" else art.palette
     palette = np.array([hex_to_rgb(x) for x in colors], dtype=np.uint8)
     rgb = palette[art.indices]
@@ -282,13 +299,12 @@ def _extract(path, folder, sha, cache, candidate, protected):
     info.update(native=audit.is_native_1x, grid_reasons=list(audit.reasons))
     if candidate and not audit.is_native_1x:
         return dict(info, reason="non_native_grid")
-    metrics = measure(rgb, visible)
+    _profile(info, rgb, visible, candidate, pattern)
     img = Image.fromarray(np.dstack([rgb, visible.astype(np.uint8) * 255]))
     # A tiny colour layout descriptor supports a fully offline, no-weights first run.
     composite = Image.new("RGB", img.size, (112, 112, 112))
     composite.paste(img, mask=img.getchannel("A"))
     info["layout"] = np.asarray(composite.resize((6, 6), Image.Resampling.BOX)).ravel().tolist()
-    info["metrics"] = metrics
     out = io.BytesIO()
     img.save(out, format="PNG")
     _write(folder / "images" / (key + ".png"), out.getvalue())

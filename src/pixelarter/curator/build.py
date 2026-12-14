@@ -12,6 +12,7 @@ from pathlib import Path
 
 from pixelarter.curator.library import inside, scan
 from pixelarter.curator.ranking import RATINGS, coverage, lab_signals, plan, rank
+from pixelarter.curator.structure import NOTES
 from pixelarter.lab.registry import atomic_write_json, atomic_write_text
 
 LOCK = threading.RLock()
@@ -201,7 +202,13 @@ def _summary(train, pool, skipped, config, guard, signals, feedback, table, stat
     cap = int(config.get("max_per_source_group", config.get("max_per_author", 8)))
     groups = {r["source_group"] for r in by_source}
     return {
-        "profile_version": 2,
+        "profile_version": 3,
+        "structure": {
+            "review": sum(r["structure"]["verdict"] == "review" for r in pool),
+            "rejected": sum(r["reason"] == "random_texture" for r in skipped),
+            "retained_by_rating": sum(bool(r["structure"].get("retained_by_rating")) for r in pool),
+            "notes": NOTES,
+        },
         "admission": dict(Counter(r["admission"] for r in pool)),
         "train_by_source": {
             "eligible": len(by_source),
