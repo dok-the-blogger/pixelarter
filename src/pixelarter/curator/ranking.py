@@ -324,16 +324,20 @@ def plan(train, pool, config, guards):
     accepted = [r for r in pool if r.get("rating") in ("star", "more", "use")]
     accepted.sort(key=lambda r: -RATINGS[r["rating"]])
     training_groups = {k for r in train for k in group_keys(r)}
-    training_groups.update(k for r in accepted if r["admission"] == "train" for k in group_keys(r))
-    for r in pool:
-        if r["admission"] == "unseen" and training_groups.intersection(group_keys(r)):
-            r["admission"] = "unverified"
-    totals = _allocate(accepted, author_cap, group_cap, limit)
-    # An anonymous training addition makes even a separately credited test
-    # artist impossible to verify. Refill freed slots without changing votes.
-    if any(r["admission"] == "train_by_source" and r["decision"] == "train" for r in accepted):
-        for r in pool:
-            if r["admission"] == "unseen":
-                r["admission"] = "unverified"
+    # Only exported additions can introduce new conflicts. Refill the slots
+    # vacated by tests, then recheck any newly selected training groups.
+    # Every retry removes at least one remaining evaluation candidate.
+    while True:
         totals = _allocate(accepted, author_cap, group_cap, limit)
-    return totals
+        additions = [r for r in accepted if r["decision"] == "train"]
+        anonymous = any(r["admission"] == "train_by_source" for r in additions)
+        groups = training_groups.union(k for r in additions for k in group_keys(r))
+        conflicts = [
+            r
+            for r in pool
+            if r["admission"] == "unseen" and (anonymous or groups.intersection(group_keys(r)))
+        ]
+        if not conflicts:
+            return totals
+        for row in conflicts:
+            row["admission"] = "unverified"

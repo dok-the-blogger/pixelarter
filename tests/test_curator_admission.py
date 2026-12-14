@@ -123,3 +123,31 @@ def test_annotated_local_work_draft_roundtrip(tmp_path):
     assert not draft.read_bytes() and json.loads(unseen.read_text("utf8"))["author_id"] == "reed"
     review(folder, {key: None})
     assert not build(folder)["selection"] and not unseen.read_bytes()
+
+
+def test_only_allocated_training_groups_block_unseen():
+    selected = candidate("alice", "https://example.org/a", rating="star")
+    excess = candidate("alice", "https://example.org/b")
+    held = candidate("bob", "https://example.org/b")
+    rows = [selected, excess, held]
+    assert decide(rows, unseen_authors=["bob"], max_per_author=1) == {
+        "train": 1,
+        "quota": 1,
+        "unseen": 1,
+    }
+    assert held["decision"] == "unseen" and excess["decision"] == "quota"
+    # A global limit can keep the training row out as well.
+    assert decide([held, excess], unseen_authors=["bob"], limit=1) == {"unseen": 1, "quota": 1}
+    assert decide(rows, unseen_authors=["bob"], max_per_author=2) == {"train": 2, "unverified": 1}
+
+
+def test_refilling_after_conflict_rechecks_newly_selected_groups():
+    first = candidate("a", "https://example.org/first", rating="star")
+    second = candidate("b", "https://example.org/second", rating="star")
+    x = candidate("x", first["source"])
+    y = candidate("y", second["source"])
+    z = candidate("z", "https://example.org/third")
+    # Initially x displaces a. Freeing that slot lets y displace b, then z fits.
+    out = decide([first, second, x, y, z], unseen_authors=["a", "b", "z"], limit=3)
+    assert out == {"train": 2, "unverified": 2, "unseen": 1}
+    assert z["decision"] == "unseen"
