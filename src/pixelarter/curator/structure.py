@@ -16,6 +16,7 @@ NOTES = {
     "mixed_pattern": "Плотная шахматная заливка соседствует с другими цветовыми переходами. Проверь остальную часть работы.",
     "quantized": "Цвета распределены почти равномерно, много разных переходов. Возможна автоматическая постеризация.",
     "smooth": "Большие однотонные области почти без тонких штрихов. Проверь контур на уменьшение или постеризацию.",
+    "faint_edges": "В рисунке есть резкие границы и много переходов между почти одинаковыми цветами. Проверь, нет ли следов уменьшения со сглаживанием.",
 }
 
 
@@ -40,7 +41,27 @@ def _correlation(keys, chance):
     return float(peak), support
 
 
-def assess(keys: np.ndarray, populations: np.ndarray, m: dict) -> dict:
+def _faint_edges(pairs, counts):
+    """Look for very small RGB steps alongside strong edges after resampling."""
+    total = int(counts.sum())
+    if total < 128:
+        return False
+    # Each distinct visible edge is an unordered pair of packed 24-bit colours.
+    # Measure per-channel differences, never the distance between packed integers.
+    delta = np.maximum.reduce(
+        [np.abs(((pairs >> shift) & 255) - ((pairs >> (shift + 24)) & 255)) for shift in (0, 8, 16)]
+    )
+    faint = delta <= 4
+    return (
+        np.count_nonzero(faint) >= 2
+        and counts[faint].sum() >= 0.10 * total
+        and counts[delta >= 24].sum() >= 0.10 * total
+    )
+
+
+def assess(
+    keys: np.ndarray, populations: np.ndarray, m: dict, pairs: np.ndarray, counts: np.ndarray
+) -> dict:
     """Return raw evidence before duplicate checks, ratings or source attribution."""
     n = m["visible"]
     colors = len(populations)
@@ -99,6 +120,8 @@ def assess(keys: np.ndarray, populations: np.ndarray, m: dict) -> dict:
         return review("weak_structure")
 
     reason = _review_reason(m, p, sustained)
+    if reason is None and n >= 1024 and colors >= 4 and _faint_edges(pairs, counts):
+        reason = "faint_edges"
     return review(reason) if reason else dict(evidence, verdict="pass")
 
 

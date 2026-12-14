@@ -86,7 +86,7 @@ def test_dense_checker_only_recovers_for_curator_review(folder, scale):
     assert pool[0]["scale"] == scale
     assert pool[0]["structure"]["reason"] == "dense_dither"
     assert pool[0]["structure"]["verdict"] == "review"
-    assert (folder / "cache" / "profile-v4" / "pool" / f"{digest}.json").is_file()
+    assert (folder / "cache" / "profile-v5" / "pool" / f"{digest}.json").is_file()
     assert _evaluate_lossless(path, "sha", "id", 16)[0] is None
 
 
@@ -165,3 +165,43 @@ def test_reduced_palette_and_mixed_texture_are_warnings_only():
     mixed = np.where(x < 32, 50 + (x + y) % 2, reduced)
     result = screen(mixed)
     assert result["verdict"] == "review" and result["reason"] == "mixed_pattern"
+
+
+def test_faint_edges_need_several_similar_pairs_and_strong_contrast():
+    # Only the blue channel changes. Packed RGB distance would miss the faint steps.
+    index = np.tile(np.repeat(np.arange(4), 3), (48, 5))
+    rgb = np.zeros((*index.shape, 3), dtype="u1")
+    visible = np.ones(index.shape, bool)
+
+    def check(colors):
+        rgb[:, :, 2] = np.array(colors)[index]
+        return measure(rgb, visible, check_structure=True)["structure"]
+
+    result = check([0, 4, 8, 101])
+    assert result["verdict"] == "review" and result["reason"] == "faint_edges"
+    assert "structure" not in measure(rgb, visible)
+    assert check([0, 4, 15, 101])["verdict"] == "pass"
+    assert check([0, 4, 8, 16])["verdict"] == "pass"
+    visible[index == 3] = False
+    assert check([0, 4, 8, 101]).get("reason") != "faint_edges"
+
+
+def test_reduced_icon_is_reviewed_even_after_an_old_pass(folder):
+    y, x = np.mgrid[-1:1:512j, -1:1:512j]
+    mask = np.hypot(np.maximum(0, np.abs(x) - 0.36), y) < 0.38
+    mask &= np.hypot(x - 0.36, y) >= 0.25
+    image = Image.fromarray(np.where(mask, 32, 245).astype("u1")).convert("RGB")
+    path = folder / "inbox" / "switch.png"
+    image.resize((64, 64), Image.Resampling.LANCZOS).quantize(8, dither=Image.Dither.NONE).save(
+        path
+    )
+    prior = folder / "cache" / "profile-v4" / "pool"
+    prior.mkdir(parents=True)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    (prior / f"{digest}.json").write_text('{"structure":{"verdict":"pass"}}')
+    row = describe(path, folder, candidate=True)
+    assert row["structure"]["verdict"] == "review"
+    assert row["structure"]["reason"] == "faint_edges"
+    summary = build(folder)
+    assert summary["accepted"] == summary["structure"]["review"] == 1
+    assert summary["profile_version"] == 4
