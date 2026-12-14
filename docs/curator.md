@@ -59,6 +59,12 @@ For manual acquisition, supply `inbox/sources.jsonl` with a row for each inbox-r
 
 License and clearance fields are optional archival metadata. They do not affect local discovery, ranking or draft export. A downloaded file retains its source metadata even if it fails the technical screen. `annotations.json` and `feedback.json` key edits and ratings by logical pixel SHA-256, so renames and lossless rescaling preserve them. File-backed annotations override raw metadata. Retain all three metadata files with the originals.
 
+### Topic labels
+
+Adult-themed pixel art is eligible. The Curator applies the same technical, duplicate, provenance, review and split checks to all topics. NSFW and LEWD are ordinary tags and carry no penalty. Like other scarce topics they can raise a work's priority. A positive rating is still required for export. The built-in feeds cover specific collections and file patterns, so the available themes depend on their catalogs.
+
+**Покрытие** counts works tagged NSFW or LEWD in the reference corpus, candidate pool and proposed train additions. A work with both labels counts once per set. Counts use explicit tags only, ignoring case and surrounding whitespace. Zero labels tell us nothing about the actual images. To tag a work, use **Уточнить данные** and rebuild. The training manifest and configured reference catalogs contribute string labels from their `tags` arrays alongside legacy categories. An explicit local tag list overrides imported labels, including when cleared.
+
 ## Connect a reference corpus
 
 An example of a fully configured `curator.json` follows. All paths below are relative to the common parent. Use only datasets that exist on the machine. A missing configured reference, missing evaluation file or unavailable named Lab measurement stops the build. Leave out the digest and model together to use coverage alone.

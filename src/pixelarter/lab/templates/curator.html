@@ -869,6 +869,8 @@
                     <p>Среди прошедших отбор — ${num(summary.pool_credits)} разных подписей авторов и коллективов. Из них ${num(summary.new_credits)} отсутствуют в известных подписях корпуса. Название игры или репозитория не заменяет имя художника.</p></div>`;
             }
             function coverage() {
+                const tagged = (r) => r.tags.some((tag) => tag === "nsfw" || tag === "lewd");
+                const labeledPool = db.pool.filter(tagged);
                 const rows = summary.coverage
                     .map(
                         (
@@ -878,7 +880,8 @@
   <td><div class="track"><i style="width:${Math.round(c.need * 100)}%;background:${c.need > 0.65 ? "var(--sun)" : "var(--mint)"}"></i></div></td></tr>`,
                     )
                     .join("");
-                return `<div class="note"><h3>Что искать дальше</h3><p>Порог покрытия — ${summary.target} работ на категорию. Приоритет растёт, если примеров мало или модель часто ошибается. ${summary.model ? "Для " + text(summary.model) + " показано число успешных восстановлений из всех проверок." : ""}</p><p>У ${num(summary.untagged)} работ нет тематических меток. Ноль в строке «По меткам» означает отсутствие разметки по этой теме.</p></div>
+                return `<div class="note"><h3>Что искать дальше</h3><p>Порог покрытия — ${summary.target} работ на категорию. Приоритет растёт, если примеров мало или модель часто ошибается. ${summary.model ? "Для " + text(summary.model) + " показано число успешных восстановлений из всех проверок." : ""}</p><p>У ${num(summary.untagged)} работ нет тематических меток. Ноль в строке «По меткам» означает отсутствие разметки по этой теме.</p>
+    <p><strong>NSFW / LEWD</strong> · В корпусе — ${num(db.train.filter(tagged).length)}, среди кандидатов — ${num(labeledPool.length)}, в черновике обучения — ${num(labeledPool.filter((r) => r.decision === "train").length)}. Учитываются только явные метки. Работа с обеими метками считается один раз.</p></div>
     <div class="table-box"><table><thead><tr><th>Категория</th><th>В обучении</th><th>Кандидаты</th><th>Восстановлено</th><th colspan="2">Потребность</th></tr></thead><tbody>${rows}</tbody></table></div>
     <div class="note"><h3>Разделение по авторам</h3><p>Указано авторов и коллективов — ${summary.artists}. Неизвестно авторство у ${num(summary.unknown_authors)} работ. В контрольных наборах проверено ${summary.protected} работ. Известных совпадений по авторам между выборками — ${summary.author_overlap.length}.</p>
     <p>${summary.unknown_authors || summary.train_by_source?.selected ? "До уточнения авторства независимость Calib Unseen не подтверждена." : "Новые тестовые работы резервируются целиком по авторам."}</p>
