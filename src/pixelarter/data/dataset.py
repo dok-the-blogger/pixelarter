@@ -241,7 +241,10 @@ class PixelartDataset(Dataset):
         sample = self.indexed_dataset[idx]
         if self.stroke_visibility:
             visible = sample["valid_mask"] & ~sample["transparent_mask"]
-            return sample["input_rgb"], sample["target_rgb"], visible
+            batch = sample["input_rgb"], sample["target_rgb"], visible
+            if "stroke_meta" in sample:
+                return *batch, sample["stroke_meta"]
+            return batch
         if self._return_candidate_palette:
             return sample["input_rgb"], sample["target_rgb"], sample["candidate_palette"]
         return sample["input_rgb"], sample["target_rgb"]

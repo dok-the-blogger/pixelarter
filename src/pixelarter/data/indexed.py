@@ -337,6 +337,7 @@ class IndexedPixelartDataset(Dataset):
         self.image_paths, self.image_pools = resolve_pixelart_sources_with_pools(
             config.data_dir, manifest_path=manifest_path
         )
+        self.stroke_ids = None
         self._art_pool_paths = [
             p for p, pool in zip(self.image_paths, self.image_pools, strict=True) if pool == ART_V4_POOL_NAME
         ]
@@ -496,6 +497,12 @@ class IndexedPixelartDataset(Dataset):
             context[~valid] = 0
         return _hwc_uint8_to_tensor(context)
 
+    def enable_stroke_metadata(self) -> None:
+        self.stroke_ids = {
+            path: (i, int(pool == ART_V4_POOL_NAME))
+            for i, (path, pool) in enumerate(zip(self.image_paths, self.image_pools, strict=True))
+        }
+
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         if not -len(self) <= idx < len(self):
             raise IndexError(idx)
@@ -543,6 +550,12 @@ class IndexedPixelartDataset(Dataset):
             "transparent_index": torch.tensor(transparent_index, dtype=torch.long),
             "valid_mask": torch.from_numpy(valid[center, center].copy()),
         }
+        if self.stroke_ids is not None:
+            # Manifest ordinals survive anonymisation on the training host.
+            work_id, art = self.stroke_ids[chosen_path]
+            result["stroke_meta"] = torch.tensor(
+                [work_id, art, int(ys[start]), int(xs[start])], dtype=torch.long
+            )
         if cand_palette is not None:
             result["candidate_palette"] = cand_palette
         return result

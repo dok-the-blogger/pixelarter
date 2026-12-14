@@ -93,7 +93,44 @@ def _validate_cosine_schedule(training: "TrainingConfig") -> None:
         )
 
 
-STROKE_ARMS = ("control", "gaps", "bidirectional")
+LEGACY_STROKE_ARMS = ("control", "gaps", "bidirectional")
+PROTECTED_ARMS = ("protected", "balanced")
+STROKE_ARMS = LEGACY_STROKE_ARMS + PROTECTED_ARMS
+
+
+@dataclass(frozen=True)
+class StrokeSampling:
+    """Stage 8.6c. Only the balanced arm changes the length mix and fading."""
+
+    quota_steps: int
+    long_probability: float
+    short_trace_probability: float
+    edge: tuple[float, float]
+    center: tuple[float, float]
+    short: tuple[float, float]
+
+    def __post_init__(self):
+        if type(self.quota_steps) is not int or not 1 <= self.quota_steps <= 64:
+            raise ValueError("quota_steps must be an integer in 1..64")
+        for key in ("edge", "center", "short"):
+            bounds = getattr(self, key)
+            if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+                raise ValueError(f"Invalid stroke sampling range: {key}")
+            object.__setattr__(self, key, tuple(bounds))
+        for value in (
+            self.long_probability,
+            self.short_trace_probability,
+            *self.edge,
+            *self.center,
+            *self.short,
+        ):
+            if type(value) not in (float, int) or not 0 < value < 1:
+                raise ValueError("Stroke probabilities and fractions must be in (0,1)")
+        if not (
+            self.edge[0] <= self.edge[1] <= self.center[0] <= self.center[1]
+            and self.short[0] <= self.short[1]
+        ):
+            raise ValueError("Stroke fade ranges must be ordered")
 
 
 @dataclass
@@ -129,6 +166,8 @@ class TrainingConfig:
     preservation_ring_mult: float = 1.0
     stroke_arm: str | None = None
     stroke_loss_weight: float = 0.0
+    stroke_protect_weight: float = 0.0
+    stroke_sampling: StrokeSampling | None = None
 
     def __post_init__(self):
         if self.lr_schedule not in ("constant", "cosine"):
@@ -188,7 +227,18 @@ class TrainingConfig:
                 "training.stem_lr_mult must be a finite float in (0, 2.0] or None, "
                 f"got {self.stem_lr_mult!r}"
             )
-        for key in ("preservation_weight", "preservation_ring_mult", "stroke_loss_weight"):
+        if isinstance(self.stroke_sampling, dict):
+            self.stroke_sampling = StrokeSampling(**self.stroke_sampling)
+        if self.stroke_sampling is not None and not isinstance(
+            self.stroke_sampling, StrokeSampling
+        ):
+            raise ValueError("Invalid stroke_sampling")
+        for key in (
+            "preservation_weight",
+            "preservation_ring_mult",
+            "stroke_loss_weight",
+            "stroke_protect_weight",
+        ):
             value = getattr(self, key)
             if (
                 isinstance(value, bool)
@@ -261,6 +311,10 @@ class Config:
     degradation: DegradationConfig = field(default_factory=DegradationConfig)
 
     def __post_init__(self) -> None:
+        if self.training.stroke_arm in PROTECTED_ARMS and self.training.stroke_sampling is None:
+            raise ValueError("Protected trials require stroke_sampling")
+        if self.training.stroke_protect_weight and self.training.stroke_arm not in PROTECTED_ARMS:
+            raise ValueError("stroke_protect_weight requires a protected or balanced arm")
         if self.training.stroke_loss_weight > 0.0 and self.training.stroke_arm is None:
             raise ValueError("training.stroke_loss_weight requires training.stroke_arm")
         if self.training.stroke_arm is not None and (
@@ -305,6 +359,9 @@ class Config:
             training=training,
             degradation=self.degradation,
         )
+
+    def with_stroke_protect_weight(self, weight: float) -> "Config":
+        return replace(self, training=replace(self.training, stroke_protect_weight=weight))
 
     def with_save_dir(self, save_dir: str) -> "Config":
         if not isinstance(save_dir, str) or not save_dir.strip():
