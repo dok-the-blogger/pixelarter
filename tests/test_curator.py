@@ -489,3 +489,25 @@ def test_reviewed_original_survives_earlier_sorting_batch(folder):
     assert kept["id"] == row["id"] and kept["path"] == row["path"]
     review(folder, {row["id"]: "reject"})
     assert not build(folder)["shortlist"]
+
+
+def test_protected_group_blocks_uncredited_variants_even_with_different_pixels(folder):
+    hold = write_art(folder.parent / "datasets/holdout" / "ref.pixelart", 42)
+    write_art(folder / "inbox" / "a.pixelart", 3)
+    write_art(folder / "inbox" / "b.pixelart", 4)
+    write_art(folder / "inbox" / "c.pixelart", 5)
+    before = hold.read_bytes()
+    source = "https://example.org/packs/tiles"
+    rows = [
+        {"path": "datasets/holdout/ref.pixelart", "source": source, "source_group": "Tiles"},
+        {"path": "a.pixelart", "source": "Local Archive", "source_group": "TILES"},
+        {"path": "b.pixelart", "source": source + "?page=1", "source_group": "Another label"},
+        {"path": "c.pixelart", "source": "https://example.org/other"},
+    ]
+    (folder / "metadata.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    dump(folder / "curator.json", {"schema_version": 1, "protect": ["datasets/holdout"]})
+    initial = build(folder)
+    assert initial["admission"] == {"protected_source": 2, "train_by_source": 1}
+    review(folder, {r["id"]: "more" for r in initial["shortlist"]})
+    assert build(folder)["selection"] == {"protected_source": 2, "train": 1}
+    assert hold.read_bytes() == before

@@ -3,21 +3,17 @@
 from __future__ import annotations
 
 import json
-import unicodedata
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 from pixelarter.curator.profiles import describe
+from pixelarter.curator.provenance import UNKNOWN, canonical, group_keys, source_group
 from pixelarter.data.corpus import DEFAULT_DHASH_THRESHOLD
 
 SUFFIXES = {".png", ".bmp", ".gif", ".pixelart", ".jpeg", ".jpg", ".webp"}
 BIT_COUNT = np.array([i.bit_count() for i in range(256)], dtype=np.uint8)
-
-
-def canonical(name):
-    return " ".join(unicodedata.normalize("NFKC", name or "").casefold().split())
 
 
 def tag_name(tag):
@@ -89,10 +85,14 @@ def _catalog(root, folder, config):
             for row in _items(path):
                 work = inside(path.parent, path.parent / row["path"]).relative_to(root)
                 sources[("catalog", work)] = {
-                    "source": row.get("source_repo", ""),
+                    "source": row.get("source_repo") or row.get("source", ""),
+                    "source_group": row.get("source_group", ""),
+                    "feed": row.get("feed", ""),
+                    "group": row.get("group", ""),
+                    "author_id": row.get("author_id", ""),
                     "source_file": row.get("source_file", ""),
                     "platform": row.get("pool", ""),
-                    "author": row.get("artist", ""),
+                    "author": row.get("artist") or row.get("author", ""),
                 }
         else:
             raw = json.loads(path.read_text("utf-8-sig"))
@@ -143,7 +143,7 @@ def _metadata(path, base, sources, rec, config):
     aliases = config.get("author_aliases", {})
     token = canonical(meta.get("author_id") or author)
     aid = canonical(aliases.get(token, token))
-    if aid in ("anonymous", "unknown", "various", "неизвестно", "неизвестен", "n/a", "?", "-"):
+    if aid in UNKNOWN:
         aid = ""
     tags = meta.get("tags") or []
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
@@ -155,6 +155,8 @@ def _metadata(path, base, sources, rec, config):
         )
     return dict(
         path=name,
+        source_group=source_group(meta),
+        declared_group=meta.get("source_group") or "",
         title=meta.get("title") or path.stem,
         author=author,
         author_id=aid,
@@ -270,11 +272,13 @@ def scan(folder, config, feedback=None):
     index = DuplicateIndex(len(train) + len(protected) + len(paths))
     reference, pool, skipped = [], [], []
     reserved = set()
+    protected_groups = set()
     overlap = []
     for path in protected:
         rec = describe(path, folder, candidate=False, protected=True)
         meta = _metadata(path, root, catalog, rec, config)
         reserved.update(meta["contributors"])
+        protected_groups.update(group_keys(meta))
         index.add({**rec, **meta, "role": "protected"})
     reserved.discard("")
     for path in train:
@@ -318,6 +322,7 @@ def scan(folder, config, feedback=None):
         {
             "protected": len(protected),
             "reserved": sorted(reserved),
+            "protected_groups": sorted(protected_groups),
             "author_overlap": sorted(set(overlap)),
         },
     )

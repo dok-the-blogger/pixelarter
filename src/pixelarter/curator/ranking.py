@@ -10,7 +10,8 @@ from sklearn.linear_model import Ridge
 from sklearn.neighbors import NearestNeighbors
 from threadpoolctl import threadpool_limits
 
-from pixelarter.curator.library import canonical, tag_name
+from pixelarter.curator.library import tag_name
+from pixelarter.curator.provenance import UNKNOWN, canonical, group_keys, has_source, source_group
 from pixelarter.curator.vision import features, group
 
 RATINGS = {"star": 1.0, "more": 0.85, "use": 0.55, "reject": 0.0}
@@ -262,34 +263,77 @@ def _partition(author, known, reserved, config):
     return "train"
 
 
-def plan(train, pool, config, guards):
-    """Approved new work only. Never alter an existing split or infer missing attribution."""
-    known = {a for r in train for a in (r.get("contributors") or [r["author_id"]])}
-    reserved = set(guards["reserved"])
-    cap = int(config.get("max_per_author", 8))
-    limit = int(config.get("limit", 300))
-    if cap < 1 or limit < 1:
-        raise ValueError("Expected positive selection limits")
-    selected = Counter()
-    totals = Counter()
-    accepted = [r for r in pool if r.get("rating") in ("star", "more", "use")]
-    for r in sorted(accepted, key=lambda r: -RATINGS[r["rating"]]):
-        author = r["author_id"]
-        members = r.get("contributors") or [author]
-        splits = {_partition(a, known, reserved, config) for a in members}
-        if not author or not r["source"]:
-            decision = "metadata"
-        elif "protected" in splits:
-            decision = "protected"
-        elif len(splits) != 1 or "unverified" in splits:
-            decision = "unverified"
-        elif (
-            any(selected[a] >= cap for a in members) or totals["train"] + totals["unseen"] >= limit
-        ):
+def _admission(row, known, reserved, protected_groups, config):
+    """Eligibility before votes and quotas. A group never stands in for an author."""
+    key = source_group(row)
+    row["source_group"] = key
+    members = row.get("contributors") or [row["author_id"]]
+    if protected_groups.intersection(group_keys(row)):
+        return "protected_source"
+    if reserved.intersection(members):
+        return "protected"
+    if not has_source(row):
+        return "metadata"
+    if canonical(row["author_id"]) in UNKNOWN:
+        return "train_by_source" if key else "metadata"
+    if any(canonical(member) in UNKNOWN for member in members):
+        return "unverified"
+    splits = {_partition(a, known, reserved, config) for a in members}
+    return next(iter(splits)) if len(splits) == 1 else "unverified"
+
+
+def _allocate(accepted, author_cap, group_cap, limit):
+    artists, groups, totals = Counter(), Counter(), Counter()
+    for row in accepted:
+        route = row["admission"]
+        key = row["source_group"]
+        members = row.get("contributors") or [row["author_id"]]
+        if route not in {"train", "train_by_source", "unseen"}:
+            decision = route
+        elif totals["train"] + totals["unseen"] >= limit:
+            decision = "quota"
+        elif route == "train_by_source":
+            decision = "train" if groups[key] < group_cap else "source_quota"
+            if decision == "train":
+                groups[key] += 1
+        elif any(artists[a] >= author_cap for a in members):
             decision = "quota"
         else:
-            decision = next(iter(splits))
-            selected.update(members)
-        r["decision"] = decision
+            decision = route
+            artists.update(members)
+        row["decision"] = decision
         totals[decision] += 1
     return dict(totals)
+
+
+def plan(train, pool, config, guards):
+    """Keep independent evaluation strict, including the proposed train additions."""
+    known = {a for r in train for a in (r.get("contributors") or [r["author_id"]])}
+    if any(canonical(a) in UNKNOWN for a in known):
+        known.add("")
+    reserved = set(guards["reserved"])
+    protected_groups = set(guards.get("protected_groups", []))
+    author_cap = int(config.get("max_per_author", 8))
+    group_cap = int(config.get("max_per_source_group", author_cap))
+    limit = int(config.get("limit", 300))
+    if min(author_cap, group_cap, limit) < 1:
+        raise ValueError("Expected positive selection limits")
+    for row in pool:
+        row.pop("decision", None)
+        row["admission"] = _admission(row, known, reserved, protected_groups, config)
+    accepted = [r for r in pool if r.get("rating") in ("star", "more", "use")]
+    accepted.sort(key=lambda r: -RATINGS[r["rating"]])
+    training_groups = {k for r in train for k in group_keys(r)}
+    training_groups.update(k for r in accepted if r["admission"] == "train" for k in group_keys(r))
+    for r in pool:
+        if r["admission"] == "unseen" and training_groups.intersection(group_keys(r)):
+            r["admission"] = "unverified"
+    totals = _allocate(accepted, author_cap, group_cap, limit)
+    # An anonymous training addition makes even a separately credited test
+    # artist impossible to verify. Refill freed slots without changing votes.
+    if any(r["admission"] == "train_by_source" and r["decision"] == "train" for r in accepted):
+        for r in pool:
+            if r["admission"] == "unseen":
+                r["admission"] = "unverified"
+        totals = _allocate(accepted, author_cap, group_cap, limit)
+    return totals

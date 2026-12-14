@@ -16,7 +16,7 @@
 
 ## Pixelarter Curator
 
-[Curator in Pixelarter Lab](docs/curator.md) can collect new pixel art daily, check duplicates and protected sets, compare restoration opportunities across sources and present 24 candidates for review. Approved works go into separate drafts by artist. It runs locally on CPU.
+[Curator in Pixelarter Lab](docs/curator.md) can collect new pixel art daily, check duplicates and protected sets, compare restoration opportunities across sources and present 24 candidates for review. Approved works with documented provenance can enter the training draft even if the artist is unknown. Independent evaluation requires verified authorship. It runs locally on CPU.
 
 ## Project Setup
 
