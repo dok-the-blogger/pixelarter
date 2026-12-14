@@ -367,3 +367,24 @@ def test_preflight_cpu_lab_has_no_network_or_inference(sample, monkeypatch):
     meta.write_text(json.dumps(config))
     with pytest.raises(ValueError):
         LabRunner(root, device="cpu").publish(registry)
+
+
+def test_changed_paired_reference_cannot_publish_without_strokes(sample, tmp_path):
+    manifest = tmp_path / "bench/paired_suite.json"
+    suite = json.loads(manifest.read_bytes())
+    suite["strokes"] = False
+    suite["cases"] = ["clean"]
+    manifest.write_text(json.dumps(suite))
+    spec = json.loads(sample.read_bytes())
+    spec["suites"][0].pop("strokes_sha256")
+    spec["suites"][0]["paired_sha256"] = sha256_file(manifest)
+    sample.write_text(json.dumps(spec))
+    bench = Bench(sample)
+    reply = io.BytesIO()
+    worker.run(packet(bench), reply, device="cpu")
+    # Same RGB grids. Only the fingerprint of the underlying dataset has changed.
+    (tmp_path / "bench/hidden-name.pixelart").rename(tmp_path / "bench/renamed.pixelart")
+    out = tmp_path / "report"
+    with pytest.raises(ValueError, match="paired reference data changed"):
+        bench.publish(io.BytesIO(reply.getvalue()), out, device="cpu")
+    assert not out.exists()

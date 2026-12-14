@@ -168,7 +168,7 @@ class Bench:
                 for case in QUASI_CASES:
                     self._add(np.asarray(inputs[case], dtype=np.uint8))
         wild = self._wild(root, spec)
-        self.suites[name] = (spec, paired, quasi, wild)
+        self.suites[name] = (spec, paired, quasi, wild, digest)
         return [benchmark, digest, quasi[2] if quasi else None]
 
     def _wild(self, root, spec):
@@ -248,7 +248,7 @@ class Bench:
             cache = TwoLevelCache(Path(tmp) / "predictions")
             receipt = self._receive(stream, cache, device)
             report = Path(tmp) / "report"
-            for name, (spec, paired, quasi, wild) in self.suites.items():
+            for name, (spec, paired, quasi, wild, paired_digest) in self.suites.items():
                 _verified(paired, spec["paired_sha256"])
                 runner = CacheOnly(report / name, device="cpu", batch_size=16)
                 runner.cache = cache
@@ -278,6 +278,11 @@ class Bench:
                     "unexpected local inference",
                 )
                 output = json.loads((runner.lab_dir / "ai_digest.json").read_bytes())
+                # Compare the digest of the works actually scored, before the atomic rename.
+                check(
+                    output["paired"]["benchmark_sha256"] == paired_digest,
+                    "paired reference data changed during evaluation",
+                )
                 if "strokes_sha256" in spec:
                     check(
                         output["strokes"]["suite_sha256"] == spec["strokes_sha256"],
