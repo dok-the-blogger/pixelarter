@@ -109,8 +109,15 @@ def _publish_draft(folder, pool):
                     for k in (
                         "author",
                         "author_id",
+                        "contributors",
+                        "origin",
+                        "feed",
+                        "revision",
+                        "source_file",
+                        "credit_file",
                         "source",
                         "license",
+                        "cleared",
                         "rating",
                         "sha256",
                         "tags",
@@ -138,9 +145,64 @@ def _lab(folder, config):
     return lab_signals(_read(source), config["model"])
 
 
+def _breakdown(train, pool, skipped):
+    def entry(name):
+        return {
+            "name": name,
+            "files": 0,
+            "passed": 0,
+            "credited": 0,
+            "long": 0,
+            "internal": 0,
+            "faded": 0,
+            "spaced": 0,
+            "openings": 0,
+            "bars": 0,
+            "trace_works": 0,
+        }
+
+    counts = {}
+    for row in [*train, *pool, *skipped]:
+        if row.get("role") == "train":
+            parts = Path(row["path"]).parts
+            group = parts[1] if parts[0] == "datasets" and len(parts) > 2 else parts[0]
+            split = "train"
+        else:
+            split = "pool"
+            group = row.get("platform") or (
+                "OpenGameArt"
+                if row.get("source", "").startswith("https://opengameart.org/")
+                else "Локальные"
+            )
+        r = counts.setdefault((split, group), dict(entry(group), split=split))
+        r["files"] += 1
+        if row.get("reason"):
+            continue
+        r["passed"] += 1
+        r["credited"] += bool(row.get("author_id"))
+        m = row["metrics"]
+        r["long"] += sum(m["gaps"][2:])
+        r["internal"] += m["long_interior"]
+        r["faded"] += m["trace75"]
+        r["spaced"] += m["separated"]
+        r["trace_works"] += bool(m["separated"])
+        r["openings"] += m["openings"]
+        r["bars"] += m["crossbars"]
+    return [counts[k] for k in sorted(counts)]
+
+
 def _summary(train, pool, skipped, config, guard, signals, feedback, table, stats, selection):
     authors = Counter(r["author_id"] for r in train if r["author_id"])
     return {
+        "profile_version": 2,
+        "breakdown": _breakdown(train, pool, skipped),
+        "pool_credits": len({r["author_id"] for r in pool if r["author_id"]}),
+        "new_credits": len({r["author_id"] for r in pool if r["author_id"]} - set(authors)),
+        "shortlist": [
+            {"id": r["id"], "title": r["title"], "why": r["pick_reason"]}
+            for r in sorted(pool, key=lambda x: x.get("pick", 999))
+            if "pick" in r
+        ],
         "train": len(train),
         "artists": len(authors),
         "unknown_authors": sum(not r["author_id"] for r in train),
@@ -175,7 +237,7 @@ def _build(folder):
         inside(folder, folder / sub)
     signals = _lab(folder, config)
     feedback = votes(folder)
-    train, pool, skipped, guard = scan(folder, config)
+    train, pool, skipped, guard = scan(folder, config, feedback)
     for r in train + pool:
         r["rating"] = feedback.get(r["id"])
     table = coverage(train, pool, config, signals)
@@ -184,6 +246,8 @@ def _build(folder):
     summary = _summary(
         train, pool, skipped, config, guard, signals, feedback, table, stats, selection
     )
+    receipt = inside(folder, folder / "last-harvest.json")
+    summary["last_batch"] = _read(receipt).get("batch") if receipt.is_file() else None
     for r in train + pool:
         r.pop("layout", None)
     report = {
@@ -195,6 +259,9 @@ def _build(folder):
         "votes": feedback,
     }
     _publish_draft(folder, pool)
+    picks = sorted((r for r in pool if "pick" in r), key=lambda r: r["pick"])
+    atomic_write_json(inside(folder, folder / "curator-picks.json"), picks)
+    atomic_write_json(inside(folder, folder / "curator-summary.json"), summary)
     atomic_write_json(folder / "curator-report.json", report)
     js = json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace(
         "<", "\\u003c"

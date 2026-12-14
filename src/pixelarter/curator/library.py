@@ -20,6 +20,16 @@ def canonical(name):
     return " ".join(unicodedata.normalize("NFKC", name or "").casefold().split())
 
 
+def tag_name(tag):
+    value = canonical(tag)
+    return {
+        "ui_font": "интерфейс",
+        "tileset": "тайлы",
+        "sprite": "спрайты",
+        "background": "фоны",
+    }.get(value, value)
+
+
 def inside(base: Path, path: Path) -> Path:
     resolved = path.resolve()
     if not resolved.is_relative_to(base.resolve()):
@@ -49,6 +59,21 @@ def _sources(root, names):
         if not paths or any(not p.is_file() or p.suffix.lower() != ".pixelart" for p in paths):
             raise ValueError(f"Missing or empty reference set: {name}")
         yield from paths
+
+
+def source_rows(folder):
+    """Respect batch-local names, then explicit workspace overrides."""
+    inbox = inside(folder, folder / "inbox")
+    for manifest in sorted(inbox.rglob("sources.jsonl")):
+        parent = manifest.parent.relative_to(inbox)
+        for row in _items(inside(inbox, manifest)):
+            key = Path(row["path"])
+            if key.is_absolute() or ".." in key.parts:
+                raise ValueError("Invalid batch path")
+            yield {**row, "path": (parent / key).as_posix()}
+    overlay = inside(folder, folder / "metadata.jsonl")
+    if overlay.is_file():
+        yield from _items(overlay)
 
 
 def _catalog(root, folder, config):
@@ -83,11 +108,8 @@ def _catalog(root, folder, config):
                     "group": row.get("source_group", ""),
                     "title": row.get("title_ru") or row.get("title", ""),
                 }
-    for path in (folder / "inbox" / "sources.jsonl", folder / "metadata.jsonl"):
-        if inside(folder, path).is_file():
-            for row in _items(path):
-                key = row["path"]
-                sources[key] = row
+    for row in source_rows(folder):
+        sources[row["path"]] = row
     annotations = inside(folder, folder / "annotations.json")
     if annotations.exists():
         sources.update(
@@ -126,12 +148,18 @@ def _metadata(path, base, sources, rec, config):
     tags = meta.get("tags") or []
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         raise ValueError("Expected a list of tags")
+    members = []
+    if aid and meta.get("feed") in ("pmd", "lpc"):
+        members = sorted(
+            {canonical(aliases.get(canonical(t), t)) for t in author.split(",") if canonical(t)}
+        )
     return dict(
         path=name,
         title=meta.get("title") or path.stem,
         author=author,
         author_id=aid,
-        tags=sorted({canonical(t) for t in tags if canonical(t)}),
+        contributors=members or ([aid] if aid else []),
+        tags=sorted({tag_name(t) for t in tags if tag_name(t)}),
         **{
             k: meta.get(k) or ""
             for k in (
@@ -143,6 +171,10 @@ def _metadata(path, base, sources, rec, config):
                 "published",
                 "platform",
                 "group",
+                "origin",
+                "feed",
+                "credit_file",
+                "revision",
             )
         },
         cleared=meta.get("cleared") is True,
@@ -162,6 +194,22 @@ class DuplicateIndex:
         self.hashes[len(self.rows)] = int(rec["dhash"], 16)
         self.rows.append(rec)
 
+    @staticmethod
+    def _same_mask(a, b):
+        if not a.get("silhouette") or not b.get("silhouette"):
+            return True
+        if a["shape"] != b["shape"]:
+            return False
+        h, w = (min(x, 256) for x in a["shape"])
+
+        def mask(r):
+            return np.unpackbits(
+                np.frombuffer(bytes.fromhex(r["silhouette"]), np.uint8), count=w * h
+            ).reshape(h, w)
+
+        x, y = mask(a), mask(b)
+        return any((x & t).sum() >= 0.90 * max(1, (x | t).sum()) for t in (y, y[:, ::-1]))
+
     def match(self, rec):
         if rec["id"] in self.exact:
             return self.exact[rec["id"]], "exact", 0
@@ -171,9 +219,11 @@ class DuplicateIndex:
                 bits = self.hashes[: len(self.rows)] ^ np.uint64(int(rec[name], 16))
                 diffs.append(BIT_COUNT[bits.view(np.uint8).reshape(-1, 8)].sum(axis=1))
             distances = np.minimum(*diffs)
-            i = int(distances.argmin())
-            if distances[i] <= DEFAULT_DHASH_THRESHOLD:
-                return self.rows[i], "near", int(distances[i])
+            close = np.flatnonzero(distances <= DEFAULT_DHASH_THRESHOLD)
+            for i in close[np.argsort(distances[close], kind="stable")]:
+                other = self.rows[i]
+                if other["role"] == "protected" or self._same_mask(rec, other):
+                    return other, "near", int(distances[i])
         return None
 
 
@@ -196,12 +246,25 @@ def _candidate(folder, path, catalog, config):
         return {"path": rel, "reason": "invalid", "details": [str(exc)[:240]]}
 
 
-def scan(folder, config):
+def _prioritize_reviews(folder, rows, feedback):
+    """Keep the rated logical image and prefer its established credit record on exact ties."""
+    if not feedback:
+        return
+    previous = inside(folder, folder / "curator-report.json")
+    pool = json.loads(previous.read_text("utf8"))["pool"] if previous.is_file() else []
+    paths = {r["id"]: r["path"] for r in pool if r["id"] in feedback}
+    rows.sort(key=lambda r: (r.get("id") not in feedback, paths.get(r.get("id")) != r["path"]))
+
+
+def scan(folder, config, feedback=None):
     root = folder.parent
     inbox = inside(folder, folder / "inbox")
     inbox.mkdir(exist_ok=True)
     catalog = _catalog(root, folder, config)
-    paths = sorted(p for p in inbox.rglob("*") if p.is_file() and p.suffix.lower() in SUFFIXES)
+    paths = sorted(
+        (p for p in inbox.rglob("*") if p.is_file() and p.suffix.lower() in SUFFIXES),
+        key=lambda p: (p.parent != inbox, p),
+    )
     train = list(dict.fromkeys(_sources(root, config.get("train", []))))
     protected = list(dict.fromkeys(_sources(root, config.get("protect", []))))
     index = DuplicateIndex(len(train) + len(protected) + len(paths))
@@ -211,7 +274,7 @@ def scan(folder, config):
     for path in protected:
         rec = describe(path, folder, candidate=False, protected=True)
         meta = _metadata(path, root, catalog, rec, config)
-        reserved.add(meta["author_id"])
+        reserved.update(meta["contributors"])
         index.add({**rec, **meta, "role": "protected"})
     reserved.discard("")
     for path in train:
@@ -220,13 +283,13 @@ def scan(folder, config):
         existing = index.exact.get(rec["id"])
         if existing and existing["role"] == "protected":
             raise ValueError(f"Training work in protected set: {path.name}")
-        if meta["author_id"] in reserved:
-            overlap.append(meta["author_id"])
+        overlap.extend(reserved.intersection(meta["contributors"]))
         row = {**rec, **meta, "role": "train"}
         reference.append(row)
         index.add(row)
-    for path in paths:
-        rec = _candidate(folder, path, catalog, config)
+    rows = [_candidate(folder, path, catalog, config) for path in paths]
+    _prioritize_reviews(folder, rows, feedback)
+    for rec in rows:
         if rec.get("reason"):
             skipped.append(rec)
             continue
@@ -234,7 +297,7 @@ def scan(folder, config):
         if match:
             other, kind, distance = match
             skipped.append(
-                {k: v for k, v in rec.items() if k not in ("layout", "metrics")}
+                {k: v for k, v in rec.items() if k not in ("layout", "metrics", "silhouette")}
                 | {
                     "reason": kind,
                     "against": other["role"],
@@ -246,6 +309,8 @@ def scan(folder, config):
         rec.update(role="inbox")
         pool.append(rec)
         index.add(rec)
+    for rec in reference + pool:
+        rec.pop("silhouette", None)
     return (
         reference,
         pool,

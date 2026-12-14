@@ -1,4 +1,4 @@
-"""Explicit CLI-only acquisition. No credentials, model calls or uploads."""
+"""CLI acquisition from public PNG records. No credentials, model calls or uploads."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from html import unescape
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from pixelarter.curator.library import canonical, inside
+from pixelarter.curator.library import canonical, inside, source_rows
 from pixelarter.lab.registry import atomic_write_text
 
 MAX_BYTES = 8 * 1024 * 1024
@@ -28,7 +28,7 @@ def _get(url):
     request = Request(
         url,
         headers={
-            "User-Agent": "Pixelarter-Curator/1.0 (https://github.com/dok-the-blogger/pixelarter)"
+            "User-Agent": "Pixelarter-Curator/2.0 (https://github.com/dok-the-blogger/pixelarter)"
         },
     )
     with build_opener(_NoRedirect()).open(request, timeout=20) as res:
@@ -43,7 +43,7 @@ def _plain(text):
 
 
 def commons(query, limit):
-    """Public CC0 PNG discovery. Search terms are weak hints, not verified subject labels."""
+    """Public PNG discovery. Search terms are weak hints, not verified subject labels."""
     params = {
         "action": "query",
         "format": "json",
@@ -64,18 +64,14 @@ def commons(query, limit):
             continue
         item = page["imageinfo"][0]
         meta = item.get("extmetadata", {})
-        if (
-            item["mime"] != "image/png"
-            or item["size"] > MAX_BYTES
-            or meta.get("LicenseShortName", {}).get("value") != "CC0"
-        ):
+        if item["mime"] != "image/png" or item["size"] > MAX_BYTES:
             continue
         yield {
             "source": item["descriptionurl"],
             "url": item["url"],
             "author": _plain(meta.get("Artist", {}).get("value", "")),
             "title": page["title"].removeprefix("File:"),
-            "license": "CC0-1.0",
+            "license": _plain(meta.get("LicenseShortName", {}).get("value", "")),
             "era": _plain(meta.get("DateTimeOriginal", {}).get("value", "")),
             "query": query,
             "tags": [],
@@ -93,8 +89,8 @@ def _download(row, inbox):
         or target.fragment
     ):
         raise ValueError("Unsupported image URL")
-    if not row.get("source") or row.get("license") not in {"CC0", "CC0-1.0"}:
-        raise ValueError("Source and CC0 marking required")
+    if not row.get("source"):
+        raise ValueError("Source required")
     data = _get(row["url"])
     digest = hashlib.sha256(data).hexdigest()
     if not data.startswith(b"\x89PNG\r\n\x1a\n") or row.get("sha256", digest) != digest:
@@ -116,7 +112,7 @@ def fetch(folder, catalog, tags, limit, query=None):
     inbox.mkdir(parents=True, exist_ok=True)
     path = inside(folder, inbox / "sources.jsonl")
     lines = path.read_text("utf-8-sig").splitlines() if path.exists() else []
-    seen = {json.loads(line).get("url") for line in lines if line.strip()}
+    seen = {row.get("url") for row in source_rows(folder)}
     if query:
         rows = list(commons(query, limit))
     else:

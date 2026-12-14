@@ -10,7 +10,7 @@ from sklearn.linear_model import Ridge
 from sklearn.neighbors import NearestNeighbors
 from threadpoolctl import threadpool_limits
 
-from pixelarter.curator.library import canonical
+from pixelarter.curator.library import canonical, tag_name
 from pixelarter.curator.vision import features, group
 
 RATINGS = {"star": 1.0, "more": 0.85, "use": 0.55, "reject": 0.0}
@@ -18,8 +18,13 @@ TECHNIQUES = {
     "Дизеринг": ("dither_ratio", 0.005),
     "Диагонали": ("diagonal_ratio", 0.04),
     "Одиночные пиксели": ("isolated_ratio", 0.04),
-    "Тонкие штрихи": ("gap_density", 0.01),
+    "Тонкие штрихи": ("short_density", 0.01),
     "Длинные штрихи": ("long_density", 0.003),
+    "Выцветание 3–5 px": ("separated", 1),
+    "Авторские просветы": ("openings", 1),
+    "Пунктир": ("dotted", 1),
+    "Параллельные линии": ("parallel", 1),
+    "Перемычки": ("crossbars", 1),
     "Сложные переходы": ("transition_bits", 5.0),
 }
 
@@ -38,10 +43,22 @@ def lab_signals(report, model):
         {},
     )
     data = {}
-    for name, key in (("Длинные штрихи", "gap_long"), ("Тонкие штрихи", "gap_short")):
+    for name, key in (
+        ("Длинные штрихи", "gap_long"),
+        ("Тонкие штрихи", "gap_short"),
+        ("Выцветание 3–5 px", "gap_long_interior"),
+    ):
         metric = strokes.get(key, {})
         if metric.get("total", 0) > 0:
             data[name] = {"hits": metric["hits"], "total": metric["total"]}
+    for name, key in (
+        ("Авторские просветы", "false_join"),
+        ("Параллельные линии", "false_join_parallel"),
+        ("Пунктир", "false_join_dotted"),
+    ):
+        metric = strokes.get(key, {})
+        if metric.get("total", 0) > 0:
+            data[name] = {"hits": metric["total"] - metric["hits"], "total": metric["total"]}
     if single.get("authorial_1px_total", 0) > 0:
         data["Одиночные пиксели"] = {
             "hits": single["authorial_1px_color_matched"],
@@ -62,7 +79,7 @@ def _topics(row):
 
 
 def coverage(train, pool, config, signals):
-    defined = set(TECHNIQUES) | {canonical(s) for s in config.get("topics", [])}
+    defined = set(TECHNIQUES) | {tag_name(s) for s in config.get("topics", [])}
     counts = []
     for rows in (train, pool):
         counts.append(Counter(t for row in rows for t in _topics(row)))
@@ -99,12 +116,51 @@ def _focus(m, signals):
     """Response to measured misses, saturating so a solid texture cannot dominate."""
     strength = {}
     for name, metric in signals.items():
+        if name == "Длинные штрихи" and "Выцветание 3–5 px" in signals:
+            continue
         key, threshold = TECHNIQUES[name]
         value = m[key] / (m[key] + threshold)
         strength[name] = (1 - metric["hits"] / metric["total"]) * value
     return max(strength.values(), default=0), max(strength, key=strength.get) if any(
         strength.values()
     ) else ""
+
+
+def _selection(pool, count=24):
+    """Round-robin restoration tasks, favouring new artists, sources and groups."""
+    targets = [
+        ("Выцветание", lambda m: m["separated"]),
+        ("Просветы", lambda m: m["openings"] + m["crossbars"]),
+        ("Дизеринг", lambda m: m["sustained_dither"]),
+        ("Параллели и точки", lambda m: m["parallel"] + m["dotted"]),
+        ("Новый стиль", None),
+        ("Одиночные пиксели", lambda m: m["isolated"]),
+    ]
+    authors, feeds, groups = Counter(), Counter(), Counter()
+    todo = [r for r in pool if not r.get("rating")]
+    for i in range(min(count, len(todo))):
+        name, measure = targets[i % len(targets)]
+
+        def value(r, measure=measure):
+            return measure(r["metrics"]) if measure else r["novelty"]
+
+        eligible = [r for r in todo if value(r) > 0]
+
+        def score(r, measure=measure, value=value):
+            feed = r["feed"] or r["platform"] or "local"
+            artist = r["author_id"] or r["origin"] or r["id"]
+            diversity = authors[artist] * 3 + feeds[feed] + groups[r["cluster"]]
+            power = value(r)
+            benefit = power if not measure else power / (power + 12)
+            return (0.55 * benefit + 0.45 * r["priority"] / 100) / (1 + diversity)
+
+        selected = max(eligible or todo, key=score)
+        selected["pick"] = i + 1
+        selected["pick_reason"] = name if eligible else "Разнообразие"
+        authors[selected["author_id"] or selected["origin"] or selected["id"]] += 1
+        feeds[selected["feed"] or selected["platform"] or "local"] += 1
+        groups[selected["cluster"]] += 1
+        todo.remove(selected)
 
 
 def _order(pool):
@@ -170,7 +226,11 @@ def rank(folder, train, pool, feedback, coverage_rows, signals):
             + 0.14 * rarity
             + 0.12 * artist
             + 0.16 * bool(gaps)
-            + 0.20 * focus
+            + 0.12 * focus
+            + 0.05 * r["metrics"]["separated"] / (r["metrics"]["separated"] + 8)
+            + 0.03
+            * r["metrics"]["protection_density"]
+            / (r["metrics"]["protection_density"] + 0.01)
             + 0.12 * pref
         )
         r.update(
@@ -181,6 +241,7 @@ def rank(folder, train, pool, feedback, coverage_rows, signals):
             preference=round(pref, 3) if prediction is not None else None,
         )
     _order(pool)
+    _selection(pool)
     return {
         "backend": backend,
         "learned": prediction is not None,
@@ -203,7 +264,7 @@ def _partition(author, known, reserved, config):
 
 def plan(train, pool, config, guards):
     """Approved new work only. Never alter an existing split or infer missing attribution."""
-    known = {r["author_id"] for r in train}
+    known = {a for r in train for a in (r.get("contributors") or [r["author_id"]])}
     reserved = set(guards["reserved"])
     cap = int(config.get("max_per_author", 8))
     limit = int(config.get("limit", 300))
@@ -214,18 +275,21 @@ def plan(train, pool, config, guards):
     accepted = [r for r in pool if r.get("rating") in ("star", "more", "use")]
     for r in sorted(accepted, key=lambda r: -RATINGS[r["rating"]]):
         author = r["author_id"]
-        split = _partition(author, known, reserved, config)
-        if not author or not r["source"] or not r["license"]:
+        members = r.get("contributors") or [author]
+        splits = {_partition(a, known, reserved, config) for a in members}
+        if not author or not r["source"]:
             decision = "metadata"
-        elif not r["cleared"] and r["license"] not in ("CC0", "CC0-1.0"):
-            decision = "rights"
-        elif split not in {"train", "unseen"}:
-            decision = split
-        elif selected[author] >= cap or sum(selected.values()) >= limit:
+        elif "protected" in splits:
+            decision = "protected"
+        elif len(splits) != 1 or "unverified" in splits:
+            decision = "unverified"
+        elif (
+            any(selected[a] >= cap for a in members) or totals["train"] + totals["unseen"] >= limit
+        ):
             decision = "quota"
         else:
-            decision = split
-            selected[author] += 1
+            decision = next(iter(splits))
+            selected.update(members)
         r["decision"] = decision
         totals[decision] += 1
     return dict(totals)
