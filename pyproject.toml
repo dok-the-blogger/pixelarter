@@ -24,6 +24,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cloud = ["cryptography>=43"]
 dev = [
     "pytest>=7.0.0",
     "ruff>=0.1.0"
@@ -39,6 +40,7 @@ where = ["src"]
 "pixelarter.view" = ["ink_paper.html"]
 "pixelarter.calib45" = ["*.json", "*.html"]
 "pixelarter.calib43" = ["*.json"]
+"pixelarter.calib43_quasi" = ["*.json", "*.html"]
 "pixelarter.lab" = ["templates/*.html"]
 
 [tool.ruff]
