@@ -212,7 +212,7 @@ def test_train_and_replay(setup, tmp_path):
     assert all(p.grad is None for p in model.parameters())
 
 
-def test_lab_audit_is_train_only_and_hashed(setup, tmp_path):
+def test_lab_audit_is_train_only_and_hashed(setup, tmp_path, monkeypatch):
     cfg, manifest, art = setup
     corpus = hashlib.sha256(
         b"merged/work.pixelart" + bytes(1) + bytes.fromhex(sha256_file(art))
@@ -257,6 +257,33 @@ def test_lab_audit_is_train_only_and_hashed(setup, tmp_path):
     assert (
         sha256_file(lab.lab_dir / "train_diagnostics" / (report["map_sha256"] + ".json"))
         == report["map_sha256"]
+    )
+    from pixelarter.lab import train_strokes
+
+    # The isolated desktop worker contains only src/pixelarter/.
+    monkeypatch.setattr(train_strokes, "RECIPE", tmp_path / "absent" / RECIPE.name)
+    path.write_text(json.dumps({**spec, "gradient_parent": "zero"}))
+    local = lab.lab_dir / RECIPE.name
+    with pytest.raises(ValueError, match="recipe"):
+        train_stroke_report(lab, registry, path)
+    local.write_bytes(RECIPE.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="recipe"):
+        train_stroke_report(lab, registry, path)
+    local.write_bytes(RECIPE.read_bytes())
+    cached = lab._get_model(registry.get("zero"))
+
+    def probe(probe_model, data, *, config_path):
+        assert probe_model.training and probe_model is not cached
+        assert config_path == local and data == manifest
+        return {}
+
+    monkeypatch.setattr(train_strokes, "probe_gradients", probe)
+    verified = train_stroke_report(lab, registry, path)
+    assert not cached.training
+    assert verified["recipe_sha256"] == sha256_file(RECIPE)
+    assert verified["map_sha256"] == report["map_sha256"]
+    assert verified["gradient_sha256"] == sha256_file(
+        lab.lab_dir / "train_diagnostics" / "gradients.json"
     )
     path.write_text(json.dumps({**spec, "train_only": False}))
     with pytest.raises(ValueError):
