@@ -868,6 +868,13 @@ class LabRunner:
     ) -> BuildStats:
         """Atomically publish `index.html`, `lab-data.js`, and `ai_digest.json`."""
         self.lab_dir.mkdir(parents=True, exist_ok=True)
+        if self.lab_dir.name.startswith("lab-cloud-plan-") and (
+            self.lab_dir / "cloud-preflight.json"
+        ).is_file():
+            from pixelarter.cloud_lab.preflight import publish
+
+            return publish(self, registry)
+
         strokes_digest = None
         if paired_ui is None and paired_digest is None and auto_paired:
             paired_path = paired_path or self.lab_dir / "paired_suite.json"

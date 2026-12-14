@@ -172,3 +172,9 @@ runs/*
 *.pt
 *.pth
 *.ckpt
+
+# Private Cloud Lab jobs and raw inference streams
+*.pxlab
+*.pxrgb
+*.cloud-lab.json
+*.pxkey

@@ -177,6 +177,17 @@ def stroke_report(lab_dir: Path, aliases, *, device=None, works=None, batch_size
     )
 
 
+def fingerprinted_inputs(work, fingerprint):
+    """Use exactly the same frozen stroke fingerprint in preflight and scoring."""
+    cases = stroke_inputs(work)
+    fingerprint.update(work["id"].encode() + b"\0")
+    fingerprint.update(work["target_rgba"].tobytes())
+    for image, events in cases.values():
+        fingerprint.update(image.tobytes())
+        fingerprint.update(repr(events).encode())
+    return cases
+
+
 def evaluate_strokes(
     runner, reg, entries, benchmark, digest, selected, *, screen=False, wild_path=None
 ):
@@ -185,14 +196,9 @@ def evaluate_strokes(
     totals = {e.alias: Counter() for e in entries}
     details = []
     for work in selected:
-        cases = stroke_inputs(work)
+        cases = fingerprinted_inputs(work, fingerprint)
         rgba = work["target_rgba"]
         natural = list(candidates(rgba[:, :, :3], rgba[:, :, 3] != 0, bridge=True))
-        fingerprint.update(work["id"].encode() + b"\0")
-        fingerprint.update(work["target_rgba"].tobytes())
-        for image, events in cases.values():
-            fingerprint.update(image.tobytes())
-            fingerprint.update(repr(events).encode())
         row = {}
         for entry in entries:
             counts = score_work(runner, reg, entry, work, cases, natural)
