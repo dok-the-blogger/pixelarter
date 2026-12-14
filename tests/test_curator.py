@@ -249,6 +249,109 @@ def test_review_rename_annotation_batch_validation(folder):
         annotate(folder, {"id": key, "path": "something"})
 
 
+@pytest.mark.parametrize("author, admission", [("Test Artist", "train"), ("", "train_by_source")])
+def test_topic_labels_survive_fetch_review_and_training_export(
+    folder, monkeypatch, author, admission
+):
+    # Only metadata changes. Use the same four-by-four demo throughout.
+    image = (EXAMPLES / "small_demo.png").read_bytes()
+    monkeypatch.setattr(sources, "_get", lambda url: image)
+    catalog = folder / "catalog.jsonl"
+    dump(
+        catalog,
+        {
+            "title": "Demo (NSFW)",
+            "url": "https://opengameart.org/sites/default/files/demo-LEWD.png",
+            "author": author,
+            "source": "https://opengameart.org/content/example",
+            "source_group": "Demo series",
+            "tags": [" NSFW ", "LeWd", "nsfw"],
+        },
+    )
+    assert sources.fetch(folder, catalog, [], 1)["downloaded"] == 1
+    assert build(folder)["selection"] == {}
+    report_path = folder / "curator-report.json"
+    [marked] = json.loads(report_path.read_text("utf8"))["pool"]
+    assert marked["tags"] == ["lewd", "nsfw"] and marked["admission"] == admission
+    metadata = {key: marked[key] for key in ("id", "author", "source", "title", "era", "license")}
+    metadata["source_group"] = "Demo series"
+    dump(folder / "metadata.jsonl", {"path": marked["path"], "author": "Correction"})
+    [corrected] = scan(folder, {})[1]
+    assert corrected["author"] == "Correction" and corrected["tags"] == marked["tags"]
+    (folder / "metadata.jsonl").unlink()
+    annotate(folder, {**metadata, "tags": ""})
+    build(folder)
+    [plain] = json.loads(report_path.read_text("utf8"))["pool"]
+    assert plain["tags"] == [] and plain["admission"] == admission
+    assert marked["priority"] >= plain["priority"]
+    annotate(folder, {**metadata, "tags": "portrait, city"})
+    build(folder)
+    [control] = json.loads(report_path.read_text("utf8"))["pool"]
+    assert marked["priority"] == control["priority"]
+    annotate(folder, {**metadata, "tags": "ＮＳＦＷ, lewd"})
+    review(folder, {marked["id"]: "use"})
+    assert build(folder)["selection"] == {"train": 1}
+    draft = folder / "draft/train-additions.jsonl"
+    row = json.loads(draft.read_text("utf8"))
+    assert row["tags"] == ["lewd", "nsfw"] and row["admission"] == admission
+    assert load_manifest_paths(draft) == [
+        (folder / "normalized" / (marked["id"] + ".pixelart")).resolve()
+    ]
+    review(folder, {marked["id"]: "reject"})
+    assert build(folder)["selection"] == {} and not draft.read_bytes()
+
+
+def test_reference_tags_merge_by_path_and_count_each_label_once(folder):
+    root = folder.parent
+    d = root / "datasets"
+    v3 = root / "corpus-v3"
+    v3.mkdir()
+    write_art(d / "corpus-v3/a.pixelart", 1)
+    write_art(d / "corpus-v4/b.pixelart", 2)
+    dump(
+        v3 / "manifest.json",
+        {
+            "samples": [
+                {"path": "a.pixelart", "category": "sprite", "tags": ["NSFW", 42]},
+            ]
+        },
+    )
+    dump(d / "corpus-v4/manifest.jsonl", {"path": "b.pixelart", "tags": ["LEWD"]})
+    entries = [
+        {"path": "corpus-v3/a.pixelart", "tags": ["nsfw", "LEWD"]},
+        {"path": "corpus-v4/b.pixelart", "tags": "malformed"},
+    ]
+    (d / "train.jsonl").write_text("".join(json.dumps(row) + "\n" for row in entries))
+    dump(
+        folder / "curator.json",
+        {
+            "schema_version": 1,
+            "train": ["datasets/train.jsonl", "datasets/corpus-v3"],
+            "catalogs": ["corpus-v3/manifest.json", "datasets/corpus-v4/manifest.jsonl"],
+        },
+    )
+    summary = build(folder)
+    counts = {row["name"]: row["train"] for row in summary["coverage"]}
+    assert summary["train"] == 2 and summary["untagged"] == 0
+    assert counts["спрайты"] == counts["nsfw"] == 1 and counts["lewd"] == 2
+    report = json.loads((folder / "curator-report.json").read_text("utf8"))
+    first, second = report["train"]
+    assert first["tags"] == ["lewd", "nsfw", "спрайты"] and second["tags"] == ["lewd"]
+    annotate(
+        folder,
+        {
+            "id": first["id"],
+            "author": "",
+            "title": "Demo",
+            "source": "",
+            "license": "",
+            "era": "",
+            "tags": "",
+        },
+    )
+    assert build(folder)["untagged"] == 1
+
+
 def test_fetch_catalogue_hash_and_public_search(folder, monkeypatch):
     data = (EXAMPLES / "small_demo.png").read_bytes()
     url = "https://opengameart.org/sites/default/files/example.png"

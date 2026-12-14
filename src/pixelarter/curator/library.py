@@ -39,22 +39,36 @@ def _items(path):
             yield json.loads(line)
 
 
+def _reference_tags(row):
+    """Only string labels in a list are usable in external dataset manifests."""
+    tags = row.get("tags")
+    return [t for t in tags if isinstance(t, str)] if isinstance(tags, list) else []
+
+
 def _sources(root, names):
     """Only .pixelart works within known dataset trees, including manifest references."""
+    works = {}
     for name in names:
         path = inside(root, root / name)
         parent = root / path.relative_to(root).parts[0] if path != root else root
         if parent.name not in {"datasets", "corpus-v1", "corpus-v2", "corpus-v3", "corpus-v4"}:
             raise ValueError("Expected a local dataset path")
         if path.suffix == ".jsonl":
-            paths = [inside(parent, path.parent / item["path"]) for item in _items(path)]
+            entries = [
+                (inside(parent, path.parent / row["path"]), _reference_tags(row))
+                for row in _items(path)
+            ]
         elif path.is_dir():
-            paths = sorted(inside(parent, p) for p in path.rglob("*.pixelart"))
+            entries = [(p, []) for p in sorted(inside(parent, p) for p in path.rglob("*.pixelart"))]
         else:
-            paths = [path]
-        if not paths or any(not p.is_file() or p.suffix.lower() != ".pixelart" for p in paths):
+            entries = [(path, [])]
+        if not entries or any(
+            not p.is_file() or p.suffix.lower() != ".pixelart" for p, _ in entries
+        ):
             raise ValueError(f"Missing or empty reference set: {name}")
-        yield from paths
+        for work, tags in entries:
+            works.setdefault(work, []).extend(tags)
+    return works
 
 
 def source_rows(folder):
@@ -92,6 +106,7 @@ def _catalog(root, folder, config):
                     "author_id": row.get("author_id", ""),
                     "source_file": row.get("source_file", ""),
                     "platform": row.get("pool", ""),
+                    "tags": _reference_tags(row),
                     "author": row.get("artist") or row.get("author", ""),
                 }
         else:
@@ -104,11 +119,15 @@ def _catalog(root, folder, config):
                     "author": row.get("artist") or group.get("listed_author", ""),
                     "source": row.get("source_url") or group.get("page_url", ""),
                     "license": ", ".join(row.get("licenses") or group.get("licenses") or []),
-                    "tags": [row["category"]] if row.get("category") else [],
+                    "tags": _reference_tags(row)
+                    + ([row["category"]] if row.get("category") else []),
                     "group": row.get("source_group", ""),
                     "title": row.get("title_ru") or row.get("title", ""),
                 }
     for row in source_rows(folder):
+        previous = sources.get(row["path"], {})
+        if "tags" not in row and "tags" in previous:
+            row = {**row, "tags": previous["tags"]}
         sources[row["path"]] = row
     annotations = inside(folder, folder / "annotations.json")
     if annotations.exists():
@@ -118,20 +137,22 @@ def _catalog(root, folder, config):
     return sources
 
 
-def _metadata(path, base, sources, rec, config):
+def _metadata(path, base, sources, rec, config, manifest_tags=()):
     relative = path.relative_to(base)
     name = relative.as_posix()
-    meta = sources.get(name)
-    if meta is None and base.name != "inbox":
-        meta = sources.get(("catalog", relative))
+    meta = sources.get(name, {})
+    if base.name != "inbox" and "tags" not in meta:
+        catalog = sources.get(("catalog", relative))
         # The merged manifest uses copies of v2/v3 under datasets/. Keep the
         # entire split and subdirectory path when matching the original credits.
-        if meta is None and relative.parts[:2] in (
+        if catalog is None and relative.parts[:2] in (
             ("datasets", "corpus-v2"),
             ("datasets", "corpus-v3"),
         ):
-            meta = sources.get(("catalog", relative.relative_to("datasets")))
-    meta = meta or {}
+            catalog = sources.get(("catalog", relative.relative_to("datasets")))
+        tags = (catalog or {}).get("tags", []) + list(manifest_tags)
+        # An explicit local tag list (even an empty one) replaces imported labels.
+        meta = {**(meta or catalog or {}), "tags": tags}
     if meta.get("sha256") and meta["sha256"] != rec["sha256"]:
         raise ValueError("metadata_hash_mismatch")
     edit = sources.get(("edit", rec.get("id", "")), {})
@@ -267,8 +288,8 @@ def scan(folder, config, feedback=None):
         (p for p in inbox.rglob("*") if p.is_file() and p.suffix.lower() in SUFFIXES),
         key=lambda p: (p.parent != inbox, p),
     )
-    train = list(dict.fromkeys(_sources(root, config.get("train", []))))
-    protected = list(dict.fromkeys(_sources(root, config.get("protect", []))))
+    train = _sources(root, config.get("train", []))
+    protected = _sources(root, config.get("protect", []))
     index = DuplicateIndex(len(train) + len(protected) + len(paths))
     reference, pool, skipped = [], [], []
     reserved = set()
@@ -281,9 +302,9 @@ def scan(folder, config, feedback=None):
         protected_groups.update(group_keys(meta))
         index.add({**rec, **meta, "role": "protected"})
     reserved.discard("")
-    for path in train:
+    for path, tags in train.items():
         rec = describe(path, folder, candidate=False)
-        meta = _metadata(path, root, catalog, rec, config)
+        meta = _metadata(path, root, catalog, rec, config, tags)
         existing = index.exact.get(rec["id"])
         if existing and existing["role"] == "protected":
             raise ValueError(f"Training work in protected set: {path.name}")
