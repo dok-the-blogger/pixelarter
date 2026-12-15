@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "pixelarter_ref": "6d16775367fcf200eceea718511e3d6fe78209b5",
+  "config": "configs/unified_palette_stage87_train.yaml",
+  "config_sha256": "136cf093ebb4e4037ba39e961cae3e91643575f279b52a40b6dc17af3247d17c",
+  "parent_sha256": "1c1f42bea2972430e15e267b585bedb11f3ac5b0a4dcec85820be57da043cab1",
+  "parent_bytes": 103300045,
+  "epochs": 24,
+  "arms": [
+    {
+      "name": "gaps0",
+      "args": [
+        "--stroke-loss-weight",
+        "0.0",
+        "--stroke-protect-weight",
+        "0.0",
+        "--save-dir",
+        "run_gaps0"
+      ],
+      "output": "run_gaps0/latest_model.pth"
+    }
+  ],
+  "match": []
+}
