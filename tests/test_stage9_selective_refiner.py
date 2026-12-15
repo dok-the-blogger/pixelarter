@@ -407,3 +407,23 @@ def test_lab_runner_cache_isolates_visible_mask_without_base_alias(tmp_path: Pat
     assert runner.model_forward_calls > calls_after_a, "Different visible_mask must not hit same cache key"
     assert np.array_equal(raw_b[:32, :32], img[:32, :32])
     assert not np.array_equal(raw_a[:32, :32], raw_b[:32, :32])
+
+
+def test_palette_projection_exact_rgb8_tie_breaking_matches_lab() -> None:
+    """Exact d^2=59 tie (deceiver_23) must pick the first palette entry deterministically."""
+    from pixelarter.models.selective_refiner import _project_to_palette_batch
+
+    # rgb=(87,36,25) has exact d^2=59 to both (94,35,22) and (82,39,30).
+    pal = torch.tensor([[94, 35, 22], [82, 39, 30]], dtype=torch.float32) / 255.0
+    rgb = torch.tensor([87, 36, 25], dtype=torch.float32).view(1, 3, 1, 1) / 255.0
+    target = torch.tensor([94, 35, 22], dtype=torch.float32).view(1, 3, 1, 1) / 255.0
+
+    proj, _ = _project_to_palette_batch(rgb, target, target_palette=pal)
+    proj_u8 = (proj[0, :, 0, 0] * 255.0).round().to(torch.int32).tolist()
+    assert proj_u8 == [94, 35, 22], f"Expected first tie entry [94, 35, 22], got {proj_u8}"
+
+    # Reversing palette order must deterministically pick [82, 39, 30].
+    pal_rev = torch.tensor([[82, 39, 30], [94, 35, 22]], dtype=torch.float32) / 255.0
+    proj_rev, _ = _project_to_palette_batch(rgb, target, target_palette=pal_rev)
+    proj_rev_u8 = (proj_rev[0, :, 0, 0] * 255.0).round().to(torch.int32).tolist()
+    assert proj_rev_u8 == [82, 39, 30]

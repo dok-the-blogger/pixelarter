@@ -442,25 +442,31 @@ def _project_to_palette_batch(
                 ((uniq >> 16) & 255, (uniq >> 8) & 255, uniq & 255), dim=-1
             ).float() / 255.0
 
-        # Chunked nearest-palette projection so memory stays O(chunk * P) even on large palettes.
-        pix = rgb_f[i].permute(1, 2, 0).reshape(-1, 3)  # (N, 3)
-        t_pix = targ_f[i].permute(1, 2, 0).reshape(-1, 3)  # (N, 3)
-        n_pix = pix.shape[0]
+        # Exact int32 RGB8 nearest-palette projection matching Lab's tie-breaking order
+        # (first palette index wins on exact d² ties; no float cdist/matmul rounding drift).
+        pal_i32 = (pal.clamp(0.0, 1.0) * 255.0).round().to(torch.int32)  # (P, 3)
+        pix_i32 = (rgb_f[i].clamp(0.0, 1.0) * 255.0).round().to(torch.int32).permute(1, 2, 0).reshape(-1, 3)
+        t_pix_i32 = (targ_f[i].clamp(0.0, 1.0) * 255.0).round().to(torch.int32).permute(1, 2, 0).reshape(-1, 3)
+        pix_f = rgb_f[i].permute(1, 2, 0).reshape(-1, 3)
+        n_pix = pix_i32.shape[0]
         nearest_idx = torch.empty(n_pix, device=rgb.device, dtype=torch.long)
         min_wrong = torch.empty(n_pix, device=rgb.device, dtype=torch.float32)
-        chunk_size = 1024
+        chunk_size = 512
         for start in range(0, n_pix, chunk_size):
             end = min(start + chunk_size, n_pix)
-            p_chunk = pix[start:end]
-            t_chunk = t_pix[start:end]
-            dist2 = torch.cdist(p_chunk, pal, p=2.0).square()  # (C, P)
-            nearest_idx[start:end] = dist2.argmin(dim=-1)
-            t_dist_linf = torch.cdist(t_chunk, pal, p=float("inf"))
-            dist2_wrong = dist2.masked_fill(t_dist_linf <= (0.5 / 255.0), float("inf"))
+            diff_i32 = pix_i32[start:end].unsqueeze(1) - pal_i32.unsqueeze(0)  # (C, P, 3)
+            dist2_i32 = (diff_i32 * diff_i32).sum(dim=-1)  # (C, P) exact int32
+            nearest_idx[start:end] = dist2_i32.argmin(dim=-1)
+
+            # Continuous squared distance to nearest palette color != target (for margin penalty).
+            diff_f = pix_f[start:end].unsqueeze(1) - pal.unsqueeze(0)
+            dist2_f = (diff_f * diff_f).sum(dim=-1)
+            is_target_color = (t_pix_i32[start:end].unsqueeze(1) == pal_i32.unsqueeze(0)).all(dim=-1)
+            dist2_wrong = dist2_f.masked_fill(is_target_color, float("inf"))
             mw = dist2_wrong.amin(dim=-1)
             min_wrong[start:end] = torch.where(torch.isfinite(mw), mw, torch.full_like(mw, 1.0))
 
-        proj_out[i] = pal[nearest_idx].reshape(h, w, 3).permute(2, 0, 1)
+        proj_out[i] = (pal_i32[nearest_idx].float() / 255.0).reshape(h, w, 3).permute(2, 0, 1)
         wrong_dist_out[i, 0] = min_wrong.reshape(h, w)
 
     return proj_out, wrong_dist_out
@@ -537,9 +543,10 @@ class SelectiveRefinerLoss(nn.Module):
 
         vis_denom = vis.sum().clamp_min(1.0)
         with torch.no_grad():
+            target_q = (target.float().clamp(0.0, 1.0) * 255.0).round() / 255.0
             if self.use_palette_projection:
                 f_proj, _ = _project_to_palette_batch(f_raw, target, target_palette=target_palette)
-                f_err_linf = (f_proj - target.float()).abs().amax(dim=1, keepdim=True)
+                f_err_linf = (f_proj - target_q).abs().amax(dim=1, keepdim=True)
             else:
                 f_err_linf = (f_raw.float() - target.float()).abs().amax(dim=1, keepdim=True)
             is_f_wrong = (f_err_linf > self.residual_error_eps).float() * vis
@@ -596,7 +603,7 @@ class SelectiveRefinerLoss(nn.Module):
                     composed_rgb, target, target_palette=target_palette
                 )
                 out_wrong = (
-                    (out_proj - target.float()).abs().amax(dim=1, keepdim=True)
+                    (out_proj - target_q).abs().amax(dim=1, keepdim=True)
                     > self.residual_error_eps
                 ).float() * vis
             else:
