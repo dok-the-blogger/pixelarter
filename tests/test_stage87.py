@@ -1,5 +1,7 @@
 """Stage 8.7 recipe checks, without a dataset, checkpoint or optimizer."""
 
+import hashlib
+import json
 from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
@@ -87,3 +89,26 @@ def test_only_preservation_term_scales():
     assert old_preserve > 0
     assert preserve == pytest.approx(old_preserve * 4 / 3)
     assert total - preserve == pytest.approx(old_total - old_preserve)
+
+
+def test_stage87_manifest_tracks_one_fixed_recipe():
+    manifest = json.loads((ROOT / "configs/experiments/stage87.json").read_text(encoding="utf-8"))
+    assert ROOT / manifest["config"] == RECIPE
+    assert hashlib.sha256(RECIPE.read_bytes()).hexdigest() == manifest["config_sha256"]
+    previous = json.loads((ROOT / "configs/experiments/stage86c.json").read_text(encoding="utf-8"))
+    for key in ("parent_sha256", "parent_bytes"):
+        assert manifest[key] == previous[key]
+    cfg = load_config(RECIPE)
+    assert manifest["epochs"] == cfg.training.epochs
+    (arm,) = manifest["arms"]
+    assert manifest["match"] == []
+    assert arm["name"] == "gaps0"
+    assert arm["args"] == [
+        "--stroke-loss-weight",
+        "0.0",
+        "--stroke-protect-weight",
+        "0.0",
+        "--save-dir",
+        "run_gaps0",
+    ]
+    assert arm["output"] == "run_gaps0/latest_model.pth"
