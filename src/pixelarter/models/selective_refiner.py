@@ -182,16 +182,18 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         visible_mask: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x_corrupt = f_raw if source_rgb is None else source_rgb.to(device=f_raw.device, dtype=f_raw.dtype)
+        b, _, h, w = f_raw.shape
         if visible_mask is None:
-            vis = torch.ones(
-                (f_raw.shape[0], 1, f_raw.shape[2], f_raw.shape[3]),
-                device=f_raw.device,
-                dtype=f_raw.dtype,
-            )
+            vis = torch.ones((b, 1, h, w), device=f_raw.device, dtype=f_raw.dtype)
         else:
-            vis = visible_mask.to(device=f_raw.device, dtype=f_raw.dtype)
-            if vis.ndim == 3:
-                vis = vis.unsqueeze(1)
+            vm = visible_mask.to(device=f_raw.device)
+            if vm.ndim == 3:
+                vm = vm.unsqueeze(1)
+            if vm.ndim != 4 or vm.shape != (b, 1, h, w):
+                raise ValueError(
+                    f"visible_mask must have shape {(b, h, w)} or {(b, 1, h, w)}, got {tuple(visible_mask.shape)}"
+                )
+            vis = (vm > 0).to(dtype=f_raw.dtype)
         inp = torch.cat((x_corrupt, f_raw, x_corrupt - f_raw, vis), dim=1)
         return inp, vis
 
@@ -403,37 +405,102 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         return out_canvas
 
 
-class SelectiveRefinerLoss(nn.Module):
-    """Stage 9 selective refiner loss supervising residual errors of F_raw with asymmetric safety.
+def _project_to_palette_batch(
+    rgb: torch.Tensor,
+    target: torch.Tensor,
+    target_palette: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Project `rgb` to nearest color in `target_palette` (training/loss-only, never model input).
 
-    - Gate head is supervised on `is_f_wrong = (||F_raw - target||_inf > eps)`, NOT `x_corrupt != target`.
-    - Pixels where `F_raw == target` receive a higher `false_edit_weight` so the refiner avoids
-      damaging already-correct Pass-1 pixels.
-    - Color proposal head is supervised on `target` (L1 + OKLab), focused on `is_f_wrong` pixels.
-    - Composed output receives L1 + OKLab reconstruction loss plus an explicit false-edit drift
-      penalty on `|out_rgb - f_raw|` wherever `F_raw == target`.
+    When `target_palette` is omitted, extracts the exact unique RGB palette of each `target`
+    sample in the batch. Returns `(projected_rgb, nearest_wrong_dist)` where
+    `nearest_wrong_dist` is the squared RGB distance from `rgb` to the closest palette color
+    different from `target`.
+    """
+    b, _, h, w = rgb.shape
+    rgb_f = rgb.float()
+    targ_f = target.float()
+    proj_out = torch.empty_like(rgb_f)
+    wrong_dist_out = torch.empty((b, 1, h, w), device=rgb.device, dtype=torch.float32)
+
+    for i in range(b):
+        if target_palette is not None:
+            pal = (
+                target_palette.to(device=rgb.device, dtype=torch.float32)
+                if target_palette.ndim == 2
+                else target_palette[i].to(device=rgb.device, dtype=torch.float32)
+            )
+            # Filter out padded negative entries if caller padded variable-length palettes.
+            valid = (pal >= 0.0).all(dim=-1)
+            pal = pal[valid] if valid.any() else pal[:1]
+        else:
+            # Quantize target to 8-bit levels so unique() yields exact pixel-art palette entries.
+            t_u8 = (targ_f[i].clamp(0.0, 1.0) * 255.0).round().to(torch.int32)
+            packed = (t_u8[0] << 16) | (t_u8[1] << 8) | t_u8[2]
+            uniq = torch.unique(packed.reshape(-1))
+            pal = torch.stack(
+                ((uniq >> 16) & 255, (uniq >> 8) & 255, uniq & 255), dim=-1
+            ).float() / 255.0
+
+        # Chunked nearest-palette projection so memory stays O(chunk * P) even on large palettes.
+        pix = rgb_f[i].permute(1, 2, 0).reshape(-1, 3)  # (N, 3)
+        t_pix = targ_f[i].permute(1, 2, 0).reshape(-1, 3)  # (N, 3)
+        n_pix = pix.shape[0]
+        nearest_idx = torch.empty(n_pix, device=rgb.device, dtype=torch.long)
+        min_wrong = torch.empty(n_pix, device=rgb.device, dtype=torch.float32)
+        chunk_size = 1024
+        for start in range(0, n_pix, chunk_size):
+            end = min(start + chunk_size, n_pix)
+            p_chunk = pix[start:end]
+            t_chunk = t_pix[start:end]
+            dist2 = torch.cdist(p_chunk, pal, p=2.0).square()  # (C, P)
+            nearest_idx[start:end] = dist2.argmin(dim=-1)
+            t_dist_linf = torch.cdist(t_chunk, pal, p=float("inf"))
+            dist2_wrong = dist2.masked_fill(t_dist_linf <= (0.5 / 255.0), float("inf"))
+            mw = dist2_wrong.amin(dim=-1)
+            min_wrong[start:end] = torch.where(torch.isfinite(mw), mw, torch.full_like(mw, 1.0))
+
+        proj_out[i] = pal[nearest_idx].reshape(h, w, 3).permute(2, 0, 1)
+        wrong_dist_out[i, 0] = min_wrong.reshape(h, w)
+
+    return proj_out, wrong_dist_out
+
+
+class SelectiveRefinerLoss(nn.Module):
+    """Stage 9 selective refiner loss supervising decision-space errors of F_raw.
+
+    - Gate head is supervised on **projected** residual error `project(F_raw, target_palette) != target`
+      (training/loss-only; target palette is NEVER fed to the model), preventing sub-1-code RGB
+      jitter in `F_raw` from triggering edits on already-correct projected pixels.
+    - Pixels where projected `F_raw == target` receive a higher `false_edit_weight` plus an
+      explicit harmful-flip penalty if the refiner moves them closer to a wrong palette color.
+    - Color proposal head is supervised on `target` (L1 + OKLab), focused on true error pixels.
     """
 
     def __init__(
         self,
         *,
         residual_error_eps: float = 0.5 / 255.0,
+        use_palette_projection: bool = True,
         false_edit_weight: float = 5.0,
         miss_edit_weight: float = 2.0,
         gate_loss_weight: float = 1.0,
         proposal_loss_weight: float = 1.0,
         composed_loss_weight: float = 1.0,
         false_edit_rgb_weight: float = 4.0,
+        harmful_flip_weight: float = 4.0,
         oklab_weight: float = 0.5,
     ):
         super().__init__()
         self.residual_error_eps = float(residual_error_eps)
+        self.use_palette_projection = bool(use_palette_projection)
         self.false_edit_weight = float(false_edit_weight)
         self.miss_edit_weight = float(miss_edit_weight)
         self.gate_loss_weight = float(gate_loss_weight)
         self.proposal_loss_weight = float(proposal_loss_weight)
         self.composed_loss_weight = float(composed_loss_weight)
         self.false_edit_rgb_weight = float(false_edit_rgb_weight)
+        self.harmful_flip_weight = float(harmful_flip_weight)
         self.oklab_weight = float(oklab_weight)
 
     def _rgb_oklab_error_map(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -453,28 +520,39 @@ class SelectiveRefinerLoss(nn.Module):
         f_raw: torch.Tensor,
         target: torch.Tensor,
         visible_mask: torch.Tensor | None = None,
+        target_palette: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
+        b, _, h, w = edit_logits.shape
         if visible_mask is None:
             vis = torch.ones_like(edit_logits, dtype=torch.float32)
         else:
-            vis = visible_mask.to(device=edit_logits.device, dtype=torch.float32)
-            if vis.ndim == 3:
-                vis = vis.unsqueeze(1)
-            vis = (vis > 0.5).float()
+            vm = visible_mask.to(device=edit_logits.device)
+            if vm.ndim == 3:
+                vm = vm.unsqueeze(1)
+            if vm.ndim != 4 or vm.shape != (b, 1, h, w):
+                raise ValueError(
+                    f"visible_mask must have shape {(b, h, w)} or {(b, 1, h, w)}, got {tuple(visible_mask.shape)}"
+                )
+            vis = (vm > 0).float()
 
         vis_denom = vis.sum().clamp_min(1.0)
-        f_err_linf = (f_raw.float() - target.float()).abs().amax(dim=1, keepdim=True)
-        is_f_wrong = (f_err_linf > self.residual_error_eps).float() * vis
-        is_f_right = (1.0 - is_f_wrong) * vis
+        with torch.no_grad():
+            if self.use_palette_projection:
+                f_proj, _ = _project_to_palette_batch(f_raw, target, target_palette=target_palette)
+                f_err_linf = (f_proj - target.float()).abs().amax(dim=1, keepdim=True)
+            else:
+                f_err_linf = (f_raw.float() - target.float()).abs().amax(dim=1, keepdim=True)
+            is_f_wrong = (f_err_linf > self.residual_error_eps).float() * vis
+            is_f_right = (1.0 - is_f_wrong) * vis
 
-        # 1. Asymmetric BCE loss on decision head.
+        # 1. Asymmetric BCE loss on decision head (in projected decision space).
         bce_map = F.binary_cross_entropy_with_logits(
             edit_logits.float(), is_f_wrong, reduction="none"
         )
         gate_weights = self.false_edit_weight * is_f_right + self.miss_edit_weight * is_f_wrong
         loss_gate = (bce_map * gate_weights).sum() / gate_weights.sum().clamp_min(1.0)
 
-        # 2. Color proposal loss focused on F_raw error pixels (+ light stabilizer on all visible).
+        # 2. Color proposal loss focused on true F_raw error pixels (+ light stabilizer on all visible).
         prop_err = self._rgb_oklab_error_map(proposed_rgb, target)
         err_count = is_f_wrong.sum()
         if err_count.item() > 0.0:
@@ -491,22 +569,53 @@ class SelectiveRefinerLoss(nn.Module):
         false_drift = (composed_rgb.float() - f_raw.float()).abs().mean(dim=1, keepdim=True)
         loss_false_edit = (false_drift * is_f_right).sum() / is_f_right.sum().clamp_min(1.0)
 
+        # 4. Harmful-flip margin penalty: on already-correct F_raw pixels, penalize moving
+        #    composed_rgb closer to a wrong palette color than to target.
+        if self.use_palette_projection and self.harmful_flip_weight > 0.0:
+            _, nearest_wrong_d2 = _project_to_palette_batch(
+                composed_rgb.detach(), target, target_palette=target_palette
+            )
+            dist2_target = ((composed_rgb.float() - target.float()) ** 2).sum(dim=1, keepdim=True)
+            flip_violation = F.relu(dist2_target - nearest_wrong_d2 + 1e-4)
+            loss_harmful_flip = (flip_violation * is_f_right).sum() / is_f_right.sum().clamp_min(1.0)
+        else:
+            loss_harmful_flip = torch.zeros((), device=composed_rgb.device, dtype=torch.float32)
+
         total = (
             self.gate_loss_weight * loss_gate
             + self.proposal_loss_weight * loss_proposal
             + self.composed_loss_weight * loss_composed
             + self.false_edit_rgb_weight * loss_false_edit
+            + self.harmful_flip_weight * loss_harmful_flip
         )
 
         with torch.no_grad():
             edit_prob = torch.sigmoid(edit_logits.float())
+            if self.use_palette_projection:
+                out_proj, _ = _project_to_palette_batch(
+                    composed_rgb, target, target_palette=target_palette
+                )
+                out_wrong = (
+                    (out_proj - target.float()).abs().amax(dim=1, keepdim=True)
+                    > self.residual_error_eps
+                ).float() * vis
+            else:
+                out_wrong = (
+                    (composed_rgb.float() - target.float()).abs().amax(dim=1, keepdim=True)
+                    > self.residual_error_eps
+                ).float() * vis
+            helpful = (is_f_wrong * (1.0 - out_wrong)).sum()
+            harmful = (is_f_right * out_wrong).sum()
             metrics = {
                 "loss_total": float(total.item()),
                 "loss_gate": float(loss_gate.item()),
                 "loss_proposal": float(loss_proposal.item()),
                 "loss_composed": float(loss_composed.item()),
                 "loss_false_edit": float(loss_false_edit.item()),
+                "loss_harmful_flip": float(loss_harmful_flip.item()),
                 "f_error_rate": float((is_f_wrong.sum() / vis_denom).item()),
                 "pred_edit_rate": float((((edit_prob >= 0.5).float() * vis).sum() / vis_denom).item()),
+                "helpful_edit_rate": float((helpful / vis_denom).item()),
+                "harmful_edit_rate": float((harmful / vis_denom).item()),
             }
         return total, metrics

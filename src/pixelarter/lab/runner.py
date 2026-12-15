@@ -304,8 +304,8 @@ class LabRunner:
 
         uses_source_rgb = entry.architecture in SOURCE_AWARE_ARCHITECTURES
         input_sha = hash_rgb_bytes(stage_input_rgb)
-        if uses_source_rgb and entry.base_model_alias:
-            src_sha = hash_rgb_bytes(input_rgb)
+        if uses_source_rgb:
+            src_sha = hash_rgb_bytes(input_rgb) if entry.base_model_alias else "self"
             vis_sha = (
                 hashlib.sha256(np.ascontiguousarray(visible_mask > 0, dtype=np.uint8).tobytes()).hexdigest()
                 if visible_mask is not None
