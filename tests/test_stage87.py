@@ -129,3 +129,18 @@ def test_fonts05_only_changes_sampling_and_paths():
         )
         == base
     )
+
+
+def test_fonts05_manifest_matches_the_control_arm_and_parent():
+    folder = ROOT / "configs/experiments"
+    control = json.loads((folder / "stage87.json").read_text(encoding="utf-8"))
+    fonts = json.loads((folder / "stage87_fonts05.json").read_text(encoding="utf-8"))
+    recipe = RECIPE.with_name("unified_palette_stage87_fonts05_train.yaml")
+    assert ROOT / fonts["config"] == recipe
+    assert hashlib.sha256(recipe.read_bytes()).hexdigest() == fonts["config_sha256"]
+    assert {k for k in control if control[k] != fonts[k]} == {
+        "config",
+        "config_sha256",
+        "pixelarter_ref",
+    }
+    assert control.keys() == fonts.keys()
