@@ -317,9 +317,17 @@ class Config:
             raise ValueError("stroke_protect_weight requires a protected or balanced arm")
         if self.training.stroke_loss_weight > 0.0 and self.training.stroke_arm is None:
             raise ValueError("training.stroke_loss_weight requires training.stroke_arm")
+        # Stage 8.7 fixes the arm before any CLI overrides. Keep the legacy
+        # selector and all trials with additional stroke losses at 0.15.
+        data_only_gaps = (
+            self.training.stroke_arm == "gaps"
+            and self.training.stroke_loss_weight == 0.0
+            and self.training.stroke_protect_weight == 0.0
+            and self.training.preservation_weight == 0.20
+        )
         if self.training.stroke_arm is not None and (
             self.training.stroke_arm not in ("select", *STROKE_ARMS)
-            or self.training.preservation_weight != 0.15
+            or (self.training.preservation_weight != 0.15 and not data_only_gaps)
             or self.training.preservation_ring_mult != 2.0
             or self.training.seed is None
             or self.training.seed < 0
