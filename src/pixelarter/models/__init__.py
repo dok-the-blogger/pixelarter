@@ -13,8 +13,15 @@ from .palette_refiner import (
 )
 from .polished_gated import PolishedGatedCNN, PolishedGatedResidualBlock, is_polish_param_name
 from .residual import ResidualBlock, ResidualCNN
+from .selective_refiner import (
+    AxialStrokeContextBlock,
+    SelectiveMultiScaleRefinerCNN,
+    SelectiveRefinerLoss,
+)
+from .unified_palette import UnifiedPaletteCNN
 
 __all__ = [
+    "AxialStrokeContextBlock",
     "BaselineCNN",
     "ContextResidualBlock",
     "ContextResidualCNN",
@@ -23,12 +30,14 @@ __all__ = [
     "GlobalCanvasPalette",
     "PalettePointerHead",
     "PaletteRefinerCNN",
-    "UnifiedPaletteCNN",
     "PolishedGatedCNN",
     "PolishedGatedResidualBlock",
     "ResidualBlock",
     "ResidualCNN",
     "SUPPORTED_MODEL_NAMES",
+    "SelectiveMultiScaleRefinerCNN",
+    "SelectiveRefinerLoss",
+    "UnifiedPaletteCNN",
     "build_model",
     "build_single_tile_stage82_palette",
     "canonical_model_name",

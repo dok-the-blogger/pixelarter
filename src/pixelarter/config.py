@@ -72,6 +72,7 @@ class ModelConfig:
             "polished_gated_cnn",
             "palette_refiner_cnn",
             "unified_palette_cnn",
+            "selective_multiscale_refiner_cnn",
         ):
             raise ValueError(f"Unknown model name: {self.name!r}")
         if self.base_channels < 1:

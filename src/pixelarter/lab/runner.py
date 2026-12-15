@@ -119,6 +119,9 @@ def _load_torch_model(entry: ModelEntry, device: str) -> torch.nn.Module:
     return network.eval().to(device)
 
 
+SOURCE_AWARE_ARCHITECTURES = frozenset({"selective_multiscale_refiner_cnn"})
+
+
 @torch.inference_mode()
 def _tiled_infer(
     model: torch.nn.Module,
@@ -127,9 +130,22 @@ def _tiled_infer(
     target: int,
     device: str,
     batch_size: int = 16,
+    *,
+    source_rgb: np.ndarray | None = None,
+    visible_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     infer_full = getattr(model, "infer_full_canvas", None)
     if callable(infer_full):
+        if getattr(model, "accepts_source_rgb", False):
+            return infer_full(
+                image,
+                source_rgb=source_rgb,
+                visible_mask=visible_mask,
+                window=window,
+                target=target,
+                device=device,
+                batch_size=batch_size,
+            )
         return infer_full(image, window=window, target=target, device=device, batch_size=batch_size)
     height, width = image.shape[:2]
     use_global = bool(getattr(model, "uses_global_canvas_palette", False))
@@ -286,10 +302,21 @@ class LabRunner:
                 _chain_seen=_chain_seen | {entry.alias},
             )
 
+        uses_source_rgb = entry.architecture in SOURCE_AWARE_ARCHITECTURES
+        input_sha = hash_rgb_bytes(stage_input_rgb)
+        if uses_source_rgb and entry.base_model_alias:
+            src_sha = hash_rgb_bytes(input_rgb)
+            vis_sha = (
+                hashlib.sha256(np.ascontiguousarray(visible_mask > 0, dtype=np.uint8).tobytes()).hexdigest()
+                if visible_mask is not None
+                else "all"
+            )
+            input_sha = hashlib.sha256(f"{input_sha}:{src_sha}:{vis_sha}".encode("ascii")).hexdigest()
+
         h, w = stage_input_rgb.shape[:2]
         raw_key = RawPredKey(
             weights_sha256=self._weights_sha(entry),
-            input_rgb_sha256=hash_rgb_bytes(stage_input_rgb),
+            input_rgb_sha256=input_sha,
             height=h,
             width=w,
             window=entry.input_size,
@@ -310,6 +337,8 @@ class LabRunner:
                 target=entry.target_size,
                 device=self.device,
                 batch_size=self.batch_size,
+                source_rgb=input_rgb if (uses_source_rgb and entry.base_model_alias) else None,
+                visible_mask=visible_mask if uses_source_rgb else None,
             )
 
         return self.cache.get_or_compute(raw_key, palette, visible_mask, _compute)
