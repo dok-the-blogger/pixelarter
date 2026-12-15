@@ -1,0 +1,60 @@
+# Stage 8.7 Train v5. Supply the labeled manifest with three disjoint pools.
+# Warm-start with the full Stage 8.6 Gaps checkpoint. This recipe fixes the arm.
+dataset:
+  data_dir: "pixelarter/datasets/merged/stage87_fonts05.jsonl"
+  input_size: 64
+  target_size: 16
+  epoch_length: 5000
+  source_format: "pixelart"
+  pixelart_cache_mib: 512
+  art_v4_pool_prob: 0.50
+  fonts_ui_pool_prob: 0.05
+
+dataloader:
+  batch_size: 16
+  num_workers: 4
+  shuffle: true
+  persistent_workers: true
+  pin_memory: true
+  prefetch_factor: 4
+
+model:
+  name: "unified_palette_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 128
+  num_blocks: 16
+
+training:
+  stroke_arm: gaps
+  stroke_protect_weight: 0.0
+  stroke_sampling:
+    quota_steps: 32
+    long_probability: 0.5
+    short_trace_probability: 0.5
+    edge: [0.45, 0.70]
+    center: [0.70, 0.90]
+    short: [0.75, 0.90]
+  stroke_loss_weight: 0.0
+  epochs: 24
+  lr: 0.000015
+  device: "cuda"
+  save_dir: "runs/unified_palette_stage87_fonts05"
+  log_every_n_steps: 50
+  loss: "structural_v7"
+  seed: 8603
+  lr_schedule: "cosine"
+  min_lr: 0.0000015
+  lr_decay_start_epoch: 2
+  lr_decay_end_epoch: 24
+  warmup_epochs: 1
+  amp: "bf16"
+  max_grad_norm: 1.0
+  stem_lr_mult: 0.25
+  preservation_weight: 0.20
+  preservation_ring_mult: 2.0
+
+degradation:
+  enabled: true
+  profile: "unified_art_v2"

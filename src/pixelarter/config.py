@@ -16,6 +16,7 @@ class DatasetConfig:
     pixelart_cache_mib: int = 512
     manifest_path: str | None = None
     art_v4_pool_prob: float = 0.35
+    fonts_ui_pool_prob: float = 0.0
 
     def __post_init__(self):
         if (
@@ -27,6 +28,11 @@ class DatasetConfig:
             raise ValueError(
                 f"dataset.art_v4_pool_prob must be a finite float in [0, 1], got {self.art_v4_pool_prob!r}"
             )
+        p = self.fonts_ui_pool_prob
+        if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0 <= p <= 1:
+            raise ValueError("dataset.fonts_ui_pool_prob must be a finite float in [0, 1]")
+        if p > 0 and p + self.art_v4_pool_prob >= 1:
+            raise ValueError("fonts_ui and art_v4 must leave positive probability for other works")
 
 
 @dataclass

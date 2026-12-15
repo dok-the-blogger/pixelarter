@@ -32,6 +32,7 @@ SPARSE_REPLACEMENT_ANCHOR_PROB = 0.75
 DETAIL_OVERSAMPLE_PROB = 0.35
 GLOBAL_PALETTE_DROPOUT_PROB = 0.08
 ART_V4_POOL_NAME = "art_v4"
+FONTS_UI_POOL_NAME = "fonts_ui"
 ART_V4_POOL_PROB = 0.35
 
 _PatchReplacement = tuple[int, int, tuple[int, int, int]]
@@ -338,13 +339,7 @@ class IndexedPixelartDataset(Dataset):
             config.data_dir, manifest_path=manifest_path
         )
         self.stroke_ids = None
-        self._art_pool_paths = [
-            p for p, pool in zip(self.image_paths, self.image_pools, strict=True) if pool == ART_V4_POOL_NAME
-        ]
-        self._base_pool_paths = [
-            p for p, pool in zip(self.image_paths, self.image_pools, strict=True) if pool != ART_V4_POOL_NAME
-        ]
-        self._art_v4_pool_prob = float(getattr(config, "art_v4_pool_prob", ART_V4_POOL_PROB))
+        self._configure_pools(config)
         if not self.image_paths:
             source_desc = manifest_path or config.data_dir
             raise ValueError(f"No .pixelart works found in {source_desc}")
@@ -352,6 +347,27 @@ class IndexedPixelartDataset(Dataset):
         self._candidate_palette_size = 64
         self._teacher_cache: Any = None
         self._teacher_mix_prob = 0.38
+
+    def _configure_pools(self, config: DatasetConfig) -> None:
+        self._art_v4_pool_prob = float(getattr(config, "art_v4_pool_prob", ART_V4_POOL_PROB))
+        self._fonts_ui_pool_prob = float(getattr(config, "fonts_ui_pool_prob", 0.0))
+        self._art_pool_paths = []
+        self._fonts_ui_pool_paths = []
+        self._base_pool_paths = []
+        for path, pool in zip(self.image_paths, self.image_pools, strict=True):
+            if pool == ART_V4_POOL_NAME:
+                self._art_pool_paths.append(path)
+            elif self._fonts_ui_pool_prob and pool == FONTS_UI_POOL_NAME:
+                self._fonts_ui_pool_paths.append(path)
+            else:
+                self._base_pool_paths.append(path)
+        if self._fonts_ui_pool_prob:
+            if not self._fonts_ui_pool_paths or not self._base_pool_paths:
+                raise ValueError("fonts_ui sampling requires labeled fonts_ui and ordinary works")
+            if self._art_v4_pool_prob and not self._art_pool_paths:
+                raise ValueError("fonts_ui sampling with positive art_v4 probability requires Art")
+            if len(set(self.image_paths)) != len(self.image_paths):
+                raise ValueError("fonts_ui sampling requires unique work paths")
 
     def enable_candidate_palette(self, palette_size: int = 64) -> None:
         self._return_candidate_palette = True
@@ -503,17 +519,21 @@ class IndexedPixelartDataset(Dataset):
             for i, (path, pool) in enumerate(zip(self.image_paths, self.image_pools, strict=True))
         }
 
+    def _choose_work(self) -> Path:
+        # Keep the previous number and order of RNG calls when the extra pool is off.
+        if not self._fonts_ui_pool_paths and not (self._art_pool_paths and self._base_pool_paths):
+            return choice(self.image_paths)
+        draw = random()
+        if draw < self._art_v4_pool_prob:
+            return choice(self._art_pool_paths)
+        if draw < self._art_v4_pool_prob + self._fonts_ui_pool_prob:
+            return choice(self._fonts_ui_pool_paths)
+        return choice(self._base_pool_paths)
+
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         if not -len(self) <= idx < len(self):
             raise IndexError(idx)
-        if self._art_pool_paths and self._base_pool_paths:
-            chosen_path = (
-                choice(self._art_pool_paths)
-                if random() < self._art_v4_pool_prob
-                else choice(self._base_pool_paths)
-            )
-        else:
-            chosen_path = choice(self.image_paths)
+        chosen_path = self._choose_work()
         work = self._cache.load(chosen_path)
         height, width = work.indices.shape
         transparent = work.transparent_index

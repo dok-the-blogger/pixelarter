@@ -112,3 +112,20 @@ def test_stage87_manifest_tracks_one_fixed_recipe():
         "run_gaps0",
     ]
     assert arm["output"] == "run_gaps0/latest_model.pth"
+
+
+def test_fonts05_only_changes_sampling_and_paths():
+    base = load_config(RECIPE)
+    fonts = load_config(RECIPE.with_name("unified_palette_stage87_fonts05_train.yaml"))
+    assert base.dataset.fonts_ui_pool_prob == 0.0
+    assert fonts.dataset.fonts_ui_pool_prob == 0.05
+    assert fonts.dataset.data_dir != base.dataset.data_dir
+    assert fonts.training.save_dir != base.training.save_dir
+    assert (
+        replace(
+            fonts,
+            dataset=replace(fonts.dataset, data_dir=base.dataset.data_dir, fonts_ui_pool_prob=0),
+            training=replace(fonts.training, save_dir=base.training.save_dir),
+        )
+        == base
+    )

@@ -103,6 +103,8 @@ class PixelartDataset(Dataset):
             self.pipeline = self.indexed_dataset.pipeline
             return
 
+        if getattr(config, "fonts_ui_pool_prob", 0.0):
+            raise ValueError("fonts_ui sampling requires a labeled .pixelart manifest")
         self.pipeline = DegradationPipeline(degradation_config)
 
         self.image_paths = sorted(
