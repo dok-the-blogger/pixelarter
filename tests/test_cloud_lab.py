@@ -392,6 +392,8 @@ def test_changed_paired_reference_cannot_publish_without_strokes(sample, tmp_pat
 
 def test_detached_handoff(sample, tmp_path, monkeypatch):
     import runpy
+    import subprocess
+    import sys
     from pathlib import Path
 
     from pixelarter.cloud_lab import runpod
@@ -418,7 +420,21 @@ def test_detached_handoff(sample, tmp_path, monkeypatch):
     def exchange(host, command, stream, reply, timeout, limit):
         assert host == "demo"
         stream.seek(0)
-        header = wire.header(stream)
+        # Pass the actual stdin handle across a process boundary, just like SSH.
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
+            ],
+            stdin=stream,
+            stdout=subprocess.PIPE,
+            check=True,
+            timeout=15,
+        )
+        received = io.BytesIO(probe.stdout)
+        header = wire.header(received)
         calls.append(command)
         if command.endswith("/launch.py check"):
             assert header == {"request": doc, "approval": approval}
@@ -426,7 +442,7 @@ def test_detached_handoff(sample, tmp_path, monkeypatch):
         elif command.endswith("/handoff.py submit --confirm-paid " + approval):
             assert header["approval"] == approval and header["request"] == doc
             assert header["key"] not in command
-            assert stream.read(8)
+            assert received.read(8)
             wire.put_header(reply, receipt)
         elif command.endswith("/handoff.py status"):
             assert header == {"run_id": ident, "approval": approval}
