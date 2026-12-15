@@ -34,9 +34,10 @@ def request(host, command, stream, timeout=60):
 
 def status(host, run_id, approval):
     check(str(uuid.UUID(run_id)) == run_id and wire.SHA.fullmatch(approval))
-    stream = io.BytesIO()
-    wire.put_header(stream, {"run_id": run_id, "approval": approval})
-    result = request(host, HANDOFF + "status", stream)
+    # SSH получает stdin как дескриптор процесса, в том числе для коротких запросов.
+    with tempfile.TemporaryFile() as stream:
+        wire.put_header(stream, {"run_id": run_id, "approval": approval})
+        result = request(host, HANDOFF + "status", stream)
     check(result.keys() == {"run_id", "events"} and result["run_id"] == run_id)
     check(isinstance(result["events"], list) and len(result["events"]) <= 32)
     return result
@@ -54,9 +55,9 @@ def submit(host, config, policy, approved, *, confirm_paid=False):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     keyfile = folder / (doc["run_id"] + ".pxkey")
     check(not keyfile.exists(), "already claimed, use status or fetch")
-    query = io.BytesIO()
-    wire.put_header(query, {"request": doc, "approval": approval})
-    request(host, CLI + "check", query)
+    with tempfile.TemporaryFile() as query:
+        wire.put_header(query, {"request": doc, "approval": approval})
+        request(host, CLI + "check", query)
     # После создания файла ключа этот UUID не может быть повторно отправлен.
     key = runpod.secret_file(keyfile, True)
     with tempfile.TemporaryFile() as stream:
