@@ -112,3 +112,35 @@ def test_stage87_manifest_tracks_one_fixed_recipe():
         "run_gaps0",
     ]
     assert arm["output"] == "run_gaps0/latest_model.pth"
+
+
+def test_fonts05_only_changes_sampling_and_paths():
+    base = load_config(RECIPE)
+    fonts = load_config(RECIPE.with_name("unified_palette_stage87_fonts05_train.yaml"))
+    assert base.dataset.fonts_ui_pool_prob == 0.0
+    assert fonts.dataset.fonts_ui_pool_prob == 0.05
+    assert fonts.dataset.data_dir != base.dataset.data_dir
+    assert fonts.training.save_dir != base.training.save_dir
+    assert (
+        replace(
+            fonts,
+            dataset=replace(fonts.dataset, data_dir=base.dataset.data_dir, fonts_ui_pool_prob=0),
+            training=replace(fonts.training, save_dir=base.training.save_dir),
+        )
+        == base
+    )
+
+
+def test_fonts05_manifest_matches_the_control_arm_and_parent():
+    folder = ROOT / "configs/experiments"
+    control = json.loads((folder / "stage87.json").read_text(encoding="utf-8"))
+    fonts = json.loads((folder / "stage87_fonts05.json").read_text(encoding="utf-8"))
+    recipe = RECIPE.with_name("unified_palette_stage87_fonts05_train.yaml")
+    assert ROOT / fonts["config"] == recipe
+    assert hashlib.sha256(recipe.read_bytes()).hexdigest() == fonts["config_sha256"]
+    assert {k for k in control if control[k] != fonts[k]} == {
+        "config",
+        "config_sha256",
+        "pixelarter_ref",
+    }
+    assert control.keys() == fonts.keys()
