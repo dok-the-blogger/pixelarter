@@ -588,6 +588,11 @@ def test_stage9_pass2_train_loop_and_resume_end_to_end(tmp_path: Path) -> None:
         "harmful_edit_rate",
     ):
         assert key in last_epoch["loss_components"], f"Missing metric {key}"
+    assert metrics_json["session_teacher_cache_seconds"] >= 0
+    assert metrics_json["setup_peak_cuda_memory_mib"] is None
+    assert set(last_epoch["sampled_strokes"]) == {
+        "gap_1px", "gap_2px", "gap_3px", "gap_4px", "gap_5px", "patches_with_long"
+    }
     assert "teacher_strokes" in last_epoch
     assert last_epoch["teacher_strokes"]["works_rendered"] >= 2
 

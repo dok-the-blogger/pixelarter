@@ -713,14 +713,20 @@ def _run_selective_refiner_epoch(
     scaler: torch.amp.GradScaler | None = None,
     non_blocking: bool = False,
     max_grad_norm: float | None = 1.0,
-) -> tuple[float, dict[str, float] | None, _EpochGradients]:
+) -> tuple[float, dict[str, float] | None, _EpochGradients, dict[str, int]]:
     model.train()
     gradients = _EpochGradients()
     total_loss = 0.0
     comp_sums: dict[str, float] = {}
     use_amp = amp_dtype is not None
     progress_bar = tqdm(dataloader, total=len(dataloader), desc=epoch_desc)
+    gap_counts = torch.zeros(5, dtype=torch.int64)
+    patches_with_long = 0
     for i, batch in enumerate(progress_bar):
+        if "sampled_gaps" in batch:
+            counts = batch["sampled_gaps"]
+            gap_counts += counts.sum(0)
+            patches_with_long += int((counts[:, 2:].sum(1) > 0).sum())
         batch_loss, norm, skipped = _run_selective_refiner_step(
             model,
             trainable_params,
@@ -744,7 +750,9 @@ def _run_selective_refiner_epoch(
     steps = len(dataloader)
     avg_loss = float(total_loss / steps)
     avg_comps = {k: float(v / steps) for k, v in comp_sums.items()} if comp_sums else None
-    return avg_loss, avg_comps, gradients
+    exposures = {f"gap_{n}px": int(v) for n, v in enumerate(gap_counts.tolist(), 1)}
+    exposures["patches_with_long"] = patches_with_long
+    return avg_loss, avg_comps, gradients, exposures
 
 
 def _run_epoch(
@@ -911,6 +919,12 @@ def _extract_prior_history(prior_timing: dict, start_epoch: int) -> list[dict]:
     ]
 
 
+def _peak_allocated_mib(device: torch.device) -> float | None:
+    if device.type != "cuda":
+        return None
+    return round(float(torch.cuda.max_memory_allocated(device)) / (1024 * 1024), 2)
+
+
 def _build_timing_summary(
     *,
     config: Config,
@@ -934,11 +948,7 @@ def _build_timing_summary(
     denom = max(session_train_seconds, 1e-9)
     samples_per_sec = float((epochs_ran * samples_per_epoch) / denom)
     steps_per_sec = float((epochs_ran * steps_per_epoch) / denom)
-    peak_cuda_mib = (
-        round(float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0), 2)
-        if device.type == "cuda"
-        else None
-    )
+    peak_cuda_mib = _peak_allocated_mib(device)
     summary = gradients.summary(config.training.max_grad_norm)
     entry: dict = {
         "epoch": epochs_completed,
@@ -1231,10 +1241,13 @@ def train_loop(
         return
 
     amp_dtype, scaler = _init_amp(config, device, resume_from, saved_training, scaler_state)
+    cache_start = time.perf_counter()
     teacher_cache = _attach_teacher_cache_to_dataset(
         dataset, model, teacher_cache, teacher_from, config, device, amp_dtype
     )
 
+    cache_seconds = time.perf_counter() - cache_start
+    setup_peak_mib = _peak_allocated_mib(device)
     dataloader, pin_memory = _build_dataloader(
         dataset,
         config.dataloader,
@@ -1263,7 +1276,9 @@ def train_loop(
             and epoch > start_epoch
             and epoch % TEACHER_REFRESH_EVERY_N_EPOCHS == 0
         ):
+            cache_start = time.perf_counter()
             refreshed = teacher_cache.refresh_shard(device, fraction=0.25, amp_dtype=amp_dtype)
+            cache_seconds += time.perf_counter() - cache_start
             print(f"Refreshed Pass-1 teacher shard ({refreshed} work(s)) before epoch {epoch + 1}.")
 
         _synchronize_if_cuda(device)
@@ -1276,8 +1291,9 @@ def train_loop(
             if stroke_arm
             else None
         )
+        sampled = None
         if isinstance(criterion, SelectiveRefinerLoss):
-            avg_loss, avg_comps, gradients = _run_selective_refiner_epoch(
+            avg_loss, avg_comps, gradients, sampled = _run_selective_refiner_epoch(
                 model,
                 trainable_params,
                 dataloader,
@@ -1338,6 +1354,9 @@ def train_loop(
         if trial is not None:
             timing["epoch_history"][-1]["strokes"] = trial.report()
         if teacher_cache is not None and teacher_cache.include_source:
+            timing["epoch_history"][-1]["sampled_strokes"] = sampled
+            timing["session_teacher_cache_seconds"] = round(cache_seconds, 3)
+            timing["setup_peak_cuda_memory_mib"] = setup_peak_mib
             stroke_stats = teacher_cache.stroke_report()
             timing["teacher_strokes"] = stroke_stats
             timing["epoch_history"][-1]["teacher_strokes"] = stroke_stats
