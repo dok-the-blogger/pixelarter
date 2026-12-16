@@ -1,0 +1,461 @@
+"""Stage 9A selector & proposal diagnostic probe (no training, no RunPod spend).
+
+Triggered inside an isolated Lab directory by placing `selector_probe.json`.
+Reuses an existing Pass-1 `F_raw` cache read-only when provided, runs a single
+Pass-2 forward pass per input via `SelectiveMultiScaleRefinerCNN.infer_full_canvas_aux`,
+and records `edit_prob` quantiles, `proposed_rgb` quality before gating, and a
+full `gate_threshold` sweep across long/short gaps, protected openings, clean, and JPEG.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from pixelarter.data.single_pixel import isolated_single_pixel_mask
+from pixelarter.lab.cache import RawPredKey, TwoLevelCache, hash_rgb_bytes, project_to_palette
+from pixelarter.lab.paired import load_paired_suite
+from pixelarter.lab.registry import ModelEntry, ModelRegistry, atomic_write_json
+from pixelarter.lab.stage9_diagnostics import LENGTHS as LONG_GAP_LENGTHS
+from pixelarter.lab.stage9_diagnostics import openings, score_gaps, score_openings
+from pixelarter.lab.strokes import VERSION as STROKES_VERSION
+from pixelarter.lab.strokes import fingerprinted_inputs
+
+DEFAULT_THRESHOLDS = (0.0, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5)
+_PROB_BUCKETS = (
+    "long_gap_missing",
+    "short_gap_missing",
+    "protected_openings",
+    "clean_f_correct",
+    "clean_f_error",
+    "jpeg_f_error",
+    "jpeg_f_correct",
+)
+_SCOPES = ("long_gaps", "short_gaps", "openings", "clean", "jpeg")
+
+
+@dataclass
+class _SuiteAccum:
+    thresholds: list[float]
+    prob_buckets: dict[str, list[np.ndarray]] = field(init=False)
+    proposal_long: Counter = field(default_factory=Counter)
+    proposal_short: Counter = field(default_factory=Counter)
+    f_raw_cache_hits: int = 0
+    f_raw_cache_misses: int = 0
+    sweep: dict[str, dict[str, Counter]] = field(init=False)
+    f_baseline: dict[str, Counter] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.prob_buckets = {k: [] for k in _PROB_BUCKETS}
+        self.sweep = {f"{t:g}": {s: Counter() for s in _SCOPES} for t in self.thresholds}
+        self.f_baseline = {s: Counter() for s in _SCOPES}
+
+
+def _prob_summary(values: list[np.ndarray], thresholds: list[float]) -> dict[str, Any]:
+    non_empty = [v.reshape(-1) for v in values if v.size > 0]
+    if not non_empty:
+        return {"count": 0}
+    arr = np.concatenate(non_empty).astype(np.float64, copy=False)
+    pcts = np.percentile(arr, [0, 10, 25, 50, 75, 90, 95, 99, 100])
+    return {
+        "count": int(arr.size),
+        "mean": round(float(arr.mean()), 6),
+        "min": round(float(pcts[0]), 6),
+        "p10": round(float(pcts[1]), 6),
+        "p25": round(float(pcts[2]), 6),
+        "p50": round(float(pcts[3]), 6),
+        "p75": round(float(pcts[4]), 6),
+        "p90": round(float(pcts[5]), 6),
+        "p95": round(float(pcts[6]), 6),
+        "p99": round(float(pcts[7]), 6),
+        "max": round(float(pcts[8]), 6),
+        "count_ge": {f"{t:g}": int(np.count_nonzero(arr >= t)) for t in thresholds},
+        "frac_ge": {f"{t:g}": round(float(np.mean(arr >= t)), 6) for t in thresholds},
+    }
+
+
+def _resolve_relative_path(lab_dir: Path, raw_path: str) -> Path:
+    path = Path(raw_path)
+    return path if path.is_absolute() else (lab_dir / path).resolve()
+
+
+def _get_f_raw_readonly_first(
+    runner: Any,
+    registry: ModelRegistry,
+    base_entry: ModelEntry,
+    input_rgb: np.ndarray,
+    palette: np.ndarray,
+    visible: np.ndarray,
+    ro_cache: TwoLevelCache | None,
+    acc: _SuiteAccum,
+) -> np.ndarray:
+    if ro_cache is not None:
+        h, w = input_rgb.shape[:2]
+        raw_key = RawPredKey(
+            weights_sha256=runner._weights_sha(base_entry),
+            input_rgb_sha256=hash_rgb_bytes(input_rgb),
+            height=h,
+            width=w,
+            window=base_entry.input_size,
+            target=base_entry.target_size,
+            polish_strength=base_entry.polish_strength,
+            batch_size=runner.batch_size,
+        )
+        cached = ro_cache.get_raw(raw_key)
+        if cached is not None:
+            acc.f_raw_cache_hits += 1
+            return cached
+    acc.f_raw_cache_misses += 1
+    raw, _ = runner.infer_cached(base_entry, input_rgb, palette, visible, registry=registry)
+    return raw
+
+
+def _gap_mask_from_events(
+    shape: tuple[int, int], events: list[Any], lengths: tuple[int, ...]
+) -> np.ndarray:
+    mask = np.zeros(shape, dtype=bool)
+    for event in events:
+        if event.length in lengths:
+            for y, x in event.path()[1:-1]:
+                mask[y, x] = True
+    return mask
+
+
+def _openings_mask(shape: tuple[int, int], spans: list[Any]) -> np.ndarray:
+    mask = np.zeros(shape, dtype=bool)
+    for span in spans:
+        for y, x in span.path()[1:-1]:
+            mask[y, x] = True
+    return mask
+
+
+def _spurious_and_authorial_1px(
+    truth_rgb: np.ndarray, pred_rgb: np.ndarray, vis: np.ndarray, truth_iso: np.ndarray
+) -> tuple[int, int]:
+    pred_iso = isolated_single_pixel_mask(pred_rgb, vis)
+    spurious = int(np.count_nonzero(pred_iso & ~truth_iso & vis))
+    authorial_matched = int(np.count_nonzero(truth_iso & np.all(pred_rgb == truth_rgb, axis=-1) & vis))
+    return spurious, authorial_matched
+
+
+def _score_short_gaps(truth: np.ndarray, projected: np.ndarray, events: list[Any]) -> Counter:
+    counts: Counter = Counter()
+    for e in events:
+        if e.length not in (1, 2):
+            continue
+        coords = tuple(np.array(e.path()).T)
+        hits = np.all(truth[coords] == projected[coords], axis=1)
+        inner = int(hits[1:-1].sum())
+        counts.update(
+            events=1,
+            inner_pixels=e.length,
+            inner_hits=inner,
+            any_hit=int(inner > 0),
+            whole=int(hits.all()),
+        )
+    return counts
+
+
+def _infer_pass2(
+    runner: Any,
+    pass2_entry: ModelEntry,
+    pass2_model: Any,
+    f_raw: np.ndarray,
+    source_rgb: np.ndarray,
+    vis: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    _, prob, prop = pass2_model.infer_full_canvas_aux(
+        f_raw,
+        source_rgb=source_rgb,
+        visible_mask=vis,
+        window=pass2_entry.input_size,
+        target=pass2_entry.target_size,
+        device=runner.device,
+        batch_size=runner.batch_size,
+        polish_strength=pass2_entry.polish_strength,
+    )
+    return prob, prop
+
+
+def _probe_clean_case(
+    runner: Any,
+    registry: ModelRegistry,
+    pass2_entry: ModelEntry,
+    base_entry: ModelEntry,
+    pass2_model: Any,
+    truth_rgb: np.ndarray,
+    vis: np.ndarray,
+    palette: np.ndarray,
+    truth_iso: np.ndarray,
+    ro_cache: TwoLevelCache | None,
+    acc: _SuiteAccum,
+) -> None:
+    opening_spans = list(openings(truth_rgb, vis))
+    open_mask = _openings_mask(vis.shape, opening_spans)
+    f_raw = _get_f_raw_readonly_first(
+        runner, registry, base_entry, truth_rgb, palette, vis, ro_cache, acc
+    )
+    f_proj = project_to_palette(f_raw, palette, vis)
+    f_ok = np.all(f_proj == truth_rgb, axis=-1) & vis
+    f_spur, f_auth = _spurious_and_authorial_1px(truth_rgb, f_proj, vis, truth_iso)
+    acc.f_baseline["clean"].update(
+        visible=int(vis.sum()),
+        correct=int(f_ok.sum()),
+        spurious_1px=f_spur,
+        authorial_1px=f_auth,
+    )
+    for counts in score_openings(truth_rgb, f_proj, opening_spans).values():
+        acc.f_baseline["openings"].update(counts)
+
+    prob, prop = _infer_pass2(runner, pass2_entry, pass2_model, f_raw, truth_rgb, vis)
+    acc.prob_buckets["clean_f_correct"].append(prob[f_ok])
+    acc.prob_buckets["clean_f_error"].append(prob[vis & ~f_ok])
+    if np.any(open_mask):
+        acc.prob_buckets["protected_openings"].append(prob[open_mask])
+
+    prop_proj = project_to_palette(prop, palette, vis)
+    for t in acc.thresholds:
+        key = f"{t:g}"
+        active = (prob >= t) & vis
+        proj_t = np.where(active[..., None], prop_proj, f_proj)
+        ok_t = np.all(proj_t == truth_rgb, axis=-1) & vis
+        spur_t, auth_t = _spurious_and_authorial_1px(truth_rgb, proj_t, vis, truth_iso)
+        acc.sweep[key]["clean"].update(
+            edited_pixels=int(active.sum()),
+            repaired=int((~f_ok & ok_t & vis).sum()),
+            damaged=int((f_ok & ~ok_t & vis).sum()),
+            spurious_1px_delta=spur_t - f_spur,
+            authorial_1px_delta=auth_t - f_auth,
+        )
+        for counts in score_openings(truth_rgb, proj_t, opening_spans).values():
+            acc.sweep[key]["openings"].update(counts)
+
+
+def _probe_gap_case(
+    runner: Any,
+    registry: ModelRegistry,
+    pass2_entry: ModelEntry,
+    base_entry: ModelEntry,
+    pass2_model: Any,
+    truth_rgb: np.ndarray,
+    gap_rgb: np.ndarray,
+    gap_events: list[Any],
+    vis: np.ndarray,
+    palette: np.ndarray,
+    ro_cache: TwoLevelCache | None,
+    acc: _SuiteAccum,
+) -> None:
+    if not gap_events:
+        return
+    f_raw = _get_f_raw_readonly_first(
+        runner, registry, base_entry, gap_rgb, palette, vis, ro_cache, acc
+    )
+    f_proj = project_to_palette(f_raw, palette, vis)
+    for counts in score_gaps(truth_rgb, gap_rgb, f_raw, f_proj, gap_events, palette).values():
+        acc.f_baseline["long_gaps"].update(counts)
+    acc.f_baseline["short_gaps"].update(_score_short_gaps(truth_rgb, f_proj, gap_events))
+
+    prob, prop = _infer_pass2(runner, pass2_entry, pass2_model, f_raw, gap_rgb, vis)
+    prop_proj = project_to_palette(prop, palette, vis)
+    f_ok = np.all(f_proj == truth_rgb, axis=-1) & vis
+    long_missing = _gap_mask_from_events(vis.shape, gap_events, LONG_GAP_LENGTHS) & ~f_ok & vis
+    short_missing = _gap_mask_from_events(vis.shape, gap_events, (1, 2)) & ~f_ok & vis
+
+    if np.any(long_missing):
+        acc.prob_buckets["long_gap_missing"].append(prob[long_missing])
+        d_f = ((f_raw[long_missing].astype(np.int32) - truth_rgb[long_missing].astype(np.int32)) ** 2).sum(axis=-1)
+        d_p = ((prop[long_missing].astype(np.int32) - truth_rgb[long_missing].astype(np.int32)) ** 2).sum(axis=-1)
+        acc.proposal_long.update(
+            missing_pixels=int(long_missing.sum()),
+            proposed_exact_proj_hits=int(np.all(prop_proj[long_missing] == truth_rgb[long_missing], axis=-1).sum()),
+            proposed_matches_f_proj=int(np.all(prop_proj[long_missing] == f_proj[long_missing], axis=-1).sum()),
+            proposed_matches_gap_bg=int(np.all(prop_proj[long_missing] == gap_rgb[long_missing], axis=-1).sum()),
+            proposed_closer_rgb=int((d_p < d_f).sum()),
+            proposed_further_rgb=int((d_p > d_f).sum()),
+            proposed_same_rgb=int((d_p == d_f).sum()),
+        )
+
+    if np.any(short_missing):
+        acc.prob_buckets["short_gap_missing"].append(prob[short_missing])
+        acc.proposal_short.update(
+            missing_pixels=int(short_missing.sum()),
+            proposed_exact_proj_hits=int(np.all(prop_proj[short_missing] == truth_rgb[short_missing], axis=-1).sum()),
+            proposed_matches_f_proj=int(np.all(prop_proj[short_missing] == f_proj[short_missing], axis=-1).sum()),
+        )
+
+    for t in acc.thresholds:
+        key = f"{t:g}"
+        active = (prob >= t) & vis
+        raw_t = np.where(active[..., None], prop, f_raw)
+        proj_t = np.where(active[..., None], prop_proj, f_proj)
+        for counts in score_gaps(truth_rgb, gap_rgb, raw_t, proj_t, gap_events, palette).values():
+            acc.sweep[key]["long_gaps"].update(counts)
+        acc.sweep[key]["short_gaps"].update(_score_short_gaps(truth_rgb, proj_t, gap_events))
+
+
+def _probe_jpeg_cases(
+    runner: Any,
+    registry: ModelRegistry,
+    pass2_entry: ModelEntry,
+    base_entry: ModelEntry,
+    pass2_model: Any,
+    work: dict[str, Any],
+    truth_rgb: np.ndarray,
+    vis: np.ndarray,
+    palette: np.ndarray,
+    truth_iso: np.ndarray,
+    ro_cache: TwoLevelCache | None,
+    acc: _SuiteAccum,
+) -> None:
+    for case_name, case_rgb_raw in work.get("inputs", {}).items():
+        if not str(case_name).startswith("jpeg"):
+            continue
+        case_rgb = np.ascontiguousarray(case_rgb_raw, dtype=np.uint8)
+        f_raw = _get_f_raw_readonly_first(
+            runner, registry, base_entry, case_rgb, palette, vis, ro_cache, acc
+        )
+        f_proj = project_to_palette(f_raw, palette, vis)
+        f_ok = np.all(f_proj == truth_rgb, axis=-1) & vis
+        f_spur, f_auth = _spurious_and_authorial_1px(truth_rgb, f_proj, vis, truth_iso)
+        acc.f_baseline["jpeg"].update(
+            visible=int(vis.sum()),
+            correct=int(f_ok.sum()),
+            spurious_1px=f_spur,
+            authorial_1px=f_auth,
+        )
+        prob, prop = _infer_pass2(runner, pass2_entry, pass2_model, f_raw, case_rgb, vis)
+        acc.prob_buckets["jpeg_f_error"].append(prob[vis & ~f_ok])
+        acc.prob_buckets["jpeg_f_correct"].append(prob[f_ok])
+        prop_proj = project_to_palette(prop, palette, vis)
+
+        for t in acc.thresholds:
+            key = f"{t:g}"
+            active = (prob >= t) & vis
+            proj_t = np.where(active[..., None], prop_proj, f_proj)
+            ok_t = np.all(proj_t == truth_rgb, axis=-1) & vis
+            spur_t, auth_t = _spurious_and_authorial_1px(truth_rgb, proj_t, vis, truth_iso)
+            acc.sweep[key]["jpeg"].update(
+                edited_pixels=int(active.sum()),
+                repaired=int((~f_ok & ok_t & vis).sum()),
+                damaged=int((f_ok & ~ok_t & vis).sum()),
+                spurious_1px_delta=spur_t - f_spur,
+                authorial_1px_delta=auth_t - f_auth,
+            )
+
+
+def _probe_suite(
+    runner: Any,
+    registry: ModelRegistry,
+    pass2_entry: ModelEntry,
+    base_entry: ModelEntry,
+    pass2_model: Any,
+    suite_cfg: dict[str, Any],
+    thresholds: list[float],
+    *,
+    include_jpeg_cases: bool,
+) -> dict[str, Any]:
+    suite_path = _resolve_relative_path(runner.lab_dir, str(suite_cfg["paired_suite"]))
+    ro_cache = (
+        TwoLevelCache(_resolve_relative_path(runner.lab_dir, str(suite_cfg["f_raw_cache"])))
+        if suite_cfg.get("f_raw_cache")
+        else None
+    )
+    benchmark_name, source_sha256, works = load_paired_suite(suite_path)
+    fingerprint = hashlib.sha256((STROKES_VERSION + source_sha256).encode())
+    acc = _SuiteAccum(thresholds=thresholds)
+
+    for work in works:
+        cases = fingerprinted_inputs(work, fingerprint)
+        gap_rgb, gap_events = cases["gap"]
+        rgba = work["target_rgba"]
+        truth_rgb = np.ascontiguousarray(rgba[:, :, :3], dtype=np.uint8)
+        vis = np.ascontiguousarray(rgba[:, :, 3] != 0, dtype=bool)
+        palette = np.ascontiguousarray(work["palette_rgb"], dtype=np.uint8)
+        truth_iso = isolated_single_pixel_mask(truth_rgb, vis)
+
+        _probe_clean_case(
+            runner, registry, pass2_entry, base_entry, pass2_model,
+            truth_rgb, vis, palette, truth_iso, ro_cache, acc,
+        )
+        _probe_gap_case(
+            runner, registry, pass2_entry, base_entry, pass2_model,
+            truth_rgb, gap_rgb, gap_events, vis, palette, ro_cache, acc,
+        )
+        if include_jpeg_cases:
+            _probe_jpeg_cases(
+                runner, registry, pass2_entry, base_entry, pass2_model,
+                work, truth_rgb, vis, palette, truth_iso, ro_cache, acc,
+            )
+
+    return {
+        "name": str(suite_cfg["name"]),
+        "benchmark": benchmark_name,
+        "source_sha256": source_sha256,
+        "strokes_sha256": fingerprint.hexdigest(),
+        "works": len(works),
+        "f_raw_cache": {"hits": acc.f_raw_cache_hits, "misses": acc.f_raw_cache_misses},
+        "edit_prob": {b: _prob_summary(vals, thresholds) for b, vals in acc.prob_buckets.items()},
+        "proposal_before_gate": {
+            "long_gap_missing": dict(acc.proposal_long),
+            "short_gap_missing": dict(acc.proposal_short),
+        },
+        "f_baseline": {k: dict(v) for k, v in acc.f_baseline.items()},
+        "threshold_sweep": {
+            t_key: {scope: dict(cnt) for scope, cnt in scopes.items()}
+            for t_key, scopes in acc.sweep.items()
+        },
+    }
+
+
+def selector_probe_report(runner: Any, registry: ModelRegistry, spec_path: Path) -> dict[str, Any]:
+    """Run Stage 9A selector & proposal diagnostic from `selector_probe.json`."""
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    if spec.get("version") != 1:
+        raise ValueError("Expected selector_probe.json version == 1")
+    pass2_entry = registry.get(str(spec["model_alias"]))
+    if pass2_entry.architecture != "selective_multiscale_refiner_cnn":
+        raise ValueError(
+            f"Expected selective_multiscale_refiner_cnn, got {pass2_entry.architecture!r}"
+        )
+    base_alias = str(spec.get("base_model_alias") or pass2_entry.base_model_alias or "")
+    if not base_alias:
+        raise ValueError("Missing base_model_alias for Stage 9A selector probe")
+    base_entry = registry.get(base_alias)
+
+    thresholds = [float(t) for t in spec.get("thresholds", DEFAULT_THRESHOLDS)]
+    include_jpeg_cases = bool(spec.get("include_jpeg_cases", True))
+    pass2_model = runner._get_model(pass2_entry)
+
+    suites_out = [
+        _probe_suite(
+            runner,
+            registry,
+            pass2_entry,
+            base_entry,
+            pass2_model,
+            suite_cfg,
+            thresholds,
+            include_jpeg_cases=include_jpeg_cases,
+        )
+        for suite_cfg in spec.get("suites", [])
+    ]
+
+    result = {
+        "metric_set": "stage9a-selector-probe-v1",
+        "device": runner.device,
+        "batch_size": runner.batch_size,
+        "model_alias": pass2_entry.alias,
+        "model_weights_sha256": runner._weights_sha(pass2_entry),
+        "base_model_alias": base_entry.alias,
+        "base_weights_sha256": runner._weights_sha(base_entry),
+        "thresholds": thresholds,
+        "suites": suites_out,
+    }
+    atomic_write_json(runner.lab_dir / "selector_probe_result.json", result)
+    return result

@@ -289,7 +289,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         return out
 
     @torch.inference_mode()
-    def infer_full_canvas(
+    def infer_full_canvas_aux(
         self,
         image: np.ndarray,
         *,
@@ -301,7 +301,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         batch_size: int = 8,
         polish_strength: float | None = None,
         gate_threshold: float | None = None,
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Full-canvas tiled Pass-2 inference returning `(out_canvas_u8, edit_prob_f32, proposed_u8)`."""
         """Full-canvas tiled Pass-2 inference with exact bitwise pass-through on rejected pixels.
 
         Args:
@@ -361,6 +362,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         coords = [(y, x) for y in range(0, height, target) for x in range(0, width, target)]
         # Start from an exact copy of F_raw_u8 so every rejected pixel stays bit-for-bit identical.
         out_canvas = f_raw_u8.copy()
+        edit_prob_canvas = np.zeros((height, width), dtype=np.float32)
+        proposed_canvas = f_raw_u8.copy()
 
         for start in range(0, len(coords), batch_size):
             batch = coords[start : start + batch_size]
@@ -388,6 +391,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 f_tiles.float() + strength * (proposed_rgb.float() - f_tiles.float())
             ).clamp_(0.0, 1.0)
 
+            prob_center = edit_prob[:, 0, before : before + target, before : before + target].cpu().numpy()
             active_center = active[:, 0, before : before + target, before : before + target].cpu().numpy()
             blended_u8 = (
                 (blended[:, :, before : before + target, before : before + target].cpu().permute(0, 2, 3, 1).numpy() * 255.0)
@@ -397,11 +401,41 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             for idx, (y, x) in enumerate(batch):
                 h_cur = min(target, height - y)
                 w_cur = min(target, width - x)
+                edit_prob_canvas[y : y + h_cur, x : x + w_cur] = prob_center[idx, :h_cur, :w_cur]
+                proposed_canvas[y : y + h_cur, x : x + w_cur] = blended_u8[idx, :h_cur, :w_cur]
                 mask_cur = active_center[idx, :h_cur, :w_cur]
                 if np.any(mask_cur):
                     tile_dst = out_canvas[y : y + h_cur, x : x + w_cur]
                     tile_dst[mask_cur] = blended_u8[idx, :h_cur, :w_cur][mask_cur]
 
+        return out_canvas, edit_prob_canvas, proposed_canvas
+
+    @torch.inference_mode()
+    def infer_full_canvas(
+        self,
+        image: np.ndarray,
+        *,
+        source_rgb: np.ndarray | None = None,
+        visible_mask: np.ndarray | None = None,
+        window: int = 128,
+        target: int = 64,
+        device: str | torch.device = "cpu",
+        batch_size: int = 8,
+        polish_strength: float | None = None,
+        gate_threshold: float | None = None,
+    ) -> np.ndarray:
+        """Full-canvas tiled Pass-2 inference with exact bitwise pass-through on rejected pixels."""
+        out_canvas, _, _ = self.infer_full_canvas_aux(
+            image,
+            source_rgb=source_rgb,
+            visible_mask=visible_mask,
+            window=window,
+            target=target,
+            device=device,
+            batch_size=batch_size,
+            polish_strength=polish_strength,
+            gate_threshold=gate_threshold,
+        )
         return out_canvas
 
 
