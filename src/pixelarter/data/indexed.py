@@ -117,6 +117,52 @@ def _sampled_gaps(events: tuple[Stroke, ...], ys: np.ndarray, xs: np.ndarray) ->
     return torch.tensor(counts, dtype=torch.int64)
 
 
+def _mark_window_coords(
+    mask: np.ndarray,
+    points: Sequence[tuple[int, int]],
+    bounds: tuple[int, int, int, int, int, int],
+) -> None:
+    y0, y1, x0, x1, iy_base, ix_base = bounds
+    for py, px in points:
+        if y0 <= py <= y1 and x0 <= px <= x1:
+            mask[0, py + iy_base, px + ix_base] = 1.0
+
+
+def _build_selective_stroke_masks(
+    gaps: tuple[Stroke, ...],
+    openings: tuple[Stroke, ...],
+    t_ys: np.ndarray,
+    t_xs: np.ndarray,
+    t_y_valid: np.ndarray,
+    t_x_valid: np.ndarray,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build loss-only `(gap_mask, opening_mask)` of shape `(1, th, tw)` on the valid target grid."""
+    th, tw = len(t_ys), len(t_xs)
+    gap_np = np.zeros((1, th, tw), dtype=np.float32)
+    open_np = np.zeros((1, th, tw), dtype=np.float32)
+    if not (gaps or openings) or not (t_y_valid.any() and t_x_valid.any()):
+        return torch.from_numpy(gap_np), torch.from_numpy(open_np)
+    vy_idx = np.flatnonzero(t_y_valid)
+    vx_idx = np.flatnonzero(t_x_valid)
+    y0, y1 = int(t_ys[vy_idx[0]]), int(t_ys[vy_idx[-1]])
+    x0, x1 = int(t_xs[vx_idx[0]]), int(t_xs[vx_idx[-1]])
+    bounds = (y0, y1, x0, x1, int(vy_idx[0]) - y0, int(vx_idx[0]) - x0)
+
+    for ev in gaps:
+        path = ev.path()
+        _mark_window_coords(gap_np, path[1:-1], bounds)
+        ring_pts = [path[0], path[-1]]
+        for k in range(1, ev.length + 1):
+            ring_pts.extend(ev.sides(k))
+        _mark_window_coords(open_np, ring_pts, bounds)
+
+    for op in openings:
+        _mark_window_coords(open_np, op.path()[1:-1], bounds)
+
+    open_np[gap_np > 0.5] = 0.0
+    return torch.from_numpy(gap_np), torch.from_numpy(open_np)
+
+
 def _context_axis(
     length: int,
     input_size: int,
@@ -358,6 +404,8 @@ class IndexedPixelartDataset(Dataset):
         self._return_candidate_palette = False
         self._selective_refiner_mode = False
         self._candidate_palette_size = 64
+        self._gap_anchor_prob = 0.0
+        self._opening_anchor_prob = 0.0
         self._teacher_cache: Any = None
         self._teacher_mix_prob = 0.38
 
@@ -386,10 +434,18 @@ class IndexedPixelartDataset(Dataset):
         self._return_candidate_palette = True
         self._candidate_palette_size = int(palette_size)
 
-    def enable_selective_refiner(self, palette_size: int = 64) -> None:
+    def enable_selective_refiner(
+        self,
+        palette_size: int = 64,
+        *,
+        gap_anchor_prob: float = 0.0,
+        opening_anchor_prob: float = 0.0,
+    ) -> None:
         self._return_candidate_palette = True
         self._selective_refiner_mode = True
         self._candidate_palette_size = int(palette_size)
+        self._gap_anchor_prob = float(gap_anchor_prob)
+        self._opening_anchor_prob = float(opening_anchor_prob)
 
     def set_pass1_teacher_cache(self, cache: Any, *, real_mix_prob: float = 0.38) -> None:
         self._teacher_cache = cache
@@ -399,8 +455,26 @@ class IndexedPixelartDataset(Dataset):
         return self.epoch_length
 
     def _select_patch_anchor(
-        self, work: _DecodedWork
+        self, work: _DecodedWork, path: Path | None = None
     ) -> tuple[list[_PatchReplacement] | None, int | None, int | None]:
+        if (
+            self._selective_refiner_mode
+            and path is not None
+            and self._teacher_cache is not None
+            and (self._gap_anchor_prob > 0.0 or self._opening_anchor_prob > 0.0)
+        ):
+            entry = self._teacher_cache.get_selective_entry(path)
+            if entry is not None:
+                draw = random()
+                if entry.gaps and draw < self._gap_anchor_prob:
+                    ev = choice(entry.gaps)
+                    ay, ax = ev.at((ev.length + 1) // 2)
+                    return None, ay, ax
+                if entry.openings and draw < self._gap_anchor_prob + self._opening_anchor_prob:
+                    op = choice(entry.openings)
+                    ay, ax = op.at((op.length + 1) // 2)
+                    return None, ay, ax
+
         sparse_prob = self.pipeline.sparse_replacement_prob()
         if sparse_prob > 0.0 and random() < sparse_prob:
             replacements = _sample_work_replacements(work)
@@ -509,7 +583,15 @@ class IndexedPixelartDataset(Dataset):
         ys: np.ndarray,
         xs: np.ndarray,
         replacements: list[_PatchReplacement] | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, np.ndarray, torch.Tensor, torch.Tensor, tuple[Stroke, ...]]:
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        np.ndarray,
+        torch.Tensor,
+        torch.Tensor,
+        tuple[Stroke, ...],
+        tuple[Stroke, ...],
+    ]:
         """Return the paired crop, masks, palettes and diagnostic event coordinates."""
         entry = (
             self._teacher_cache.get_selective_entry(path)
@@ -533,6 +615,7 @@ class IndexedPixelartDataset(Dataset):
                 torch.from_numpy(cand_np),
                 entry.target_palette_f32.clone(),
                 entry.gaps,
+                getattr(entry, "openings", ()),
             )
 
         full_rgb = work.rgb(work.indices)
@@ -566,7 +649,7 @@ class IndexedPixelartDataset(Dataset):
         )
         target_pal = torch.from_numpy(np.ascontiguousarray(vis_pal)).to(torch.float32).div_(255.0)
         patch_t = _hwc_uint8_to_tensor(patch_u8)
-        return patch_t, patch_t.clone(), vis_full_u8, torch.from_numpy(cand_np), target_pal, ()
+        return patch_t, patch_t.clone(), vis_full_u8, torch.from_numpy(cand_np), target_pal, (), ()
 
     def _render_input_tensor(
         self,
@@ -622,7 +705,7 @@ class IndexedPixelartDataset(Dataset):
         height, width = work.indices.shape
         transparent = work.transparent_index
 
-        replacements, anchor_y, anchor_x = self._select_patch_anchor(work)
+        replacements, anchor_y, anchor_x = self._select_patch_anchor(work, path=chosen_path)
         use_reflect = self.pipeline.uses_reflect_mcu_context()
         axis_fn = _reflect_context_axis if use_reflect else _context_axis
         ys, y_valid = axis_fn(height, self.input_size, self.target_size, anchor=anchor_y)
@@ -637,8 +720,10 @@ class IndexedPixelartDataset(Dataset):
         source_rgb: torch.Tensor | None = None
         vis_full_u8: np.ndarray | None = None
         target_palette: torch.Tensor | None = None
+        gaps: tuple[Stroke, ...] = ()
+        openings: tuple[Stroke, ...] = ()
         if self._selective_refiner_mode:
-            input_rgb, source_rgb, vis_full_u8, cand_palette, target_palette, gaps = (
+            input_rgb, source_rgb, vis_full_u8, cand_palette, target_palette, gaps, openings = (
                 self._render_selective_refiner_patch(chosen_path, work, ys, xs, replacements)
             )
         elif self._return_candidate_palette:
@@ -674,14 +759,21 @@ class IndexedPixelartDataset(Dataset):
             vis_target = (valid[center, center] & (vis_full_u8[center, center] > 0)).astype(
                 np.float32
             )
+            t_ys = ys[center]
+            t_xs = xs[center]
+            t_yv = y_valid[center]
+            t_xv = x_valid[center]
+            gap_mask, opening_mask = _build_selective_stroke_masks(
+                gaps, openings, t_ys, t_xs, t_yv, t_xv
+            )
             result["f_raw"] = input_rgb
             result["source_rgb"] = source_rgb
             result["visible_full"] = torch.from_numpy(vis_full_u8.astype(np.float32)).unsqueeze(0)
             result["visible_target"] = torch.from_numpy(vis_target).unsqueeze(0)
             result["target_palette"] = target_palette
-            result["sampled_gaps"] = _sampled_gaps(
-                gaps, ys[center][y_valid[center]], xs[center][x_valid[center]]
-            )
+            result["gap_mask"] = gap_mask
+            result["opening_mask"] = opening_mask
+            result["sampled_gaps"] = _sampled_gaps(gaps, t_ys[t_yv], t_xs[t_xv])
         return result
 
 

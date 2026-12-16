@@ -158,6 +158,7 @@ class TrainingConfig:
         "structural_v6",
         "structural_v7",
         "selective_refiner_v1",
+        "selective_refiner_v2",
     ] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
@@ -197,6 +198,7 @@ class TrainingConfig:
             "structural_v6",
             "structural_v7",
             "selective_refiner_v1",
+            "selective_refiner_v2",
         ):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
@@ -395,7 +397,7 @@ class Config:
             raise ValueError("Select a known arm and a positive training.preservation_weight")
         output = Path(self.training.save_dir)
         training = replace(
-            self.training,
+            self,
             preservation_weight=0.0 if arm == "control" else self.training.preservation_weight,
             preservation_ring_mult=PRESERVATION_ARMS[arm],
             save_dir=str(output.with_name(f"{output.name}_{arm}")),

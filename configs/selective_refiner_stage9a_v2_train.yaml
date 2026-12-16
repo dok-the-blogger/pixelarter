@@ -1,0 +1,50 @@
+# Stage 9A-v2 Pass-2 Selective Multi-Scale Refiner on Train v5 + 10% fonts_ui.
+# Resolves Stage 9A Branch-B failure (`proposed_rgb` identity lock & gate suppression on 1..5 px gaps):
+# - Coarse color-jump anchor head before K=64 PalettePointerHead (breaking exp(-45) OKLab wall)
+# - `selective_refiner_v2` loss decoupling un-gated gap proposal gradients from JPEG volume
+# - 40% gap-anchored + 15% protected-opening-anchored crop sampling with false-gate margin guard
+dataset:
+  data_dir: "pixelarter/datasets/merged/stage87_fonts05.jsonl"
+  input_size: 128
+  target_size: 64
+  epoch_length: 5000
+  source_format: "pixelart"
+  pixelart_cache_mib: 512
+  art_v4_pool_prob: 0.50
+  fonts_ui_pool_prob: 0.10
+
+dataloader:
+  batch_size: 16
+  num_workers: 4
+  shuffle: true
+  persistent_workers: true
+  pin_memory: true
+  prefetch_factor: 4
+
+model:
+  name: "selective_multiscale_refiner_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 96
+  num_blocks: 8
+
+training:
+  epochs: 24
+  lr: 0.0002
+  device: "cuda"
+  save_dir: "runs/selective_refiner_stage9a_v2"
+  log_every_n_steps: 50
+  loss: "selective_refiner_v2"
+  seed: 8902
+  lr_schedule: "cosine"
+  min_lr: 0.00001
+  lr_decay_start_epoch: 2
+  lr_decay_end_epoch: 24
+  warmup_epochs: 1
+  amp: "bf16"
+  max_grad_norm: 1.0
+
+degradation:
+  enabled: true
+  profile: "unified_art_v2"
