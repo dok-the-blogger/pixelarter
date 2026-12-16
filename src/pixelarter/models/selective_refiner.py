@@ -11,8 +11,11 @@ and optional `visible_mask` — never ground truth or target palette — and app
    error of `F_raw` vs target with an asymmetric penalty for modifying already-correct
    `F_raw` pixels. During inference, rejected pixels (`edit_prob < gate_threshold`) pass
    through `F_raw` bit-for-bit without float round-trip drift.
-3. A dedicated **color proposal head** reusing the Stage 8.2 `K=64` `PalettePointerHead`
-   conditioned on `GlobalCanvasPalette` extracted from the full `F_raw` canvas.
+3. A dedicated **color proposal head** combining a zero-initialized unconstrained coarse
+   color-jump anchor (`coarse_proj`) with the Stage 8.2 `K=64` `PalettePointerHead`
+   conditioned on `GlobalCanvasPalette` extracted from the full `F_raw` canvas, overcoming
+   the exponential OKLab distance barrier when jumping from background color to stroke ink
+   across broken gaps while retaining bit-exact legacy v1 checkpoint compatibility.
 """
 
 from __future__ import annotations
@@ -41,8 +44,12 @@ class AxialStrokeContextBlock(nn.Module):
 
     def __init__(self, channels: int, residual_scale: float = 0.1):
         super().__init__()
-        self.dw_h = nn.Conv2d(channels, channels, kernel_size=(1, 7), padding=(0, 3), groups=channels)
-        self.dw_v = nn.Conv2d(channels, channels, kernel_size=(7, 1), padding=(3, 0), groups=channels)
+        self.dw_h = nn.Conv2d(
+            channels, channels, kernel_size=(1, 7), padding=(0, 3), groups=channels
+        )
+        self.dw_v = nn.Conv2d(
+            channels, channels, kernel_size=(7, 1), padding=(3, 0), groups=channels
+        )
         self.pw = nn.Conv2d(channels * 2, channels, kernel_size=1)
         self.residual_scale = float(residual_scale)
 
@@ -150,16 +157,48 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         nn.init.normal_(self.decision_head[-1].weight, mean=0.0, std=0.01)
         nn.init.constant_(self.decision_head[-1].bias, float(init_gate_bias))
 
-        # Head 2: Fixed K=64 OKLab palette pointer head anchored on F_raw + GlobalCanvasPalette.
+        # Head 2: Fixed K=64 OKLab palette pointer head anchored on coarse_rgb + GlobalCanvasPalette.
         self.pointer_head = PalettePointerHead(
             in_channels=base_channels,
             pointer_dim=pointer_dim,
             residual_cap=residual_cap,
         )
         # Keep the pointer head's internal snap gate open by default so selective gating is
-        # governed cleanly by `decision_head`.
+        # governed cleanly by `decision_head`, while keeping sharp OKLab snapping around coarse_rgb.
         nn.init.constant_(self.pointer_head.snap_gate_proj.bias, 2.0)
         nn.init.normal_(self.pointer_head.query_proj.weight, mean=0.0, std=0.01)
+
+        # Stage 9A-v2 coarse color-jump anchor head (constructed after pointer_head so legacy RNG
+        # stream and step-0 tile-seam sharpness stay bit-exact; zero-init output layer == F_raw at step 0).
+        self.coarse_proj = nn.Sequential(
+            nn.Conv2d(base_channels, gate_hidden, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(gate_hidden, 3, kernel_size=1),
+        )
+        nn.init.zeros_(self.coarse_proj[-1].weight)
+        nn.init.zeros_(self.coarse_proj[-1].bias)
+
+        self._register_load_state_dict_pre_hook(self._upgrade_legacy_state_dict)
+
+    def _upgrade_legacy_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        """Backfill zero-initialized `coarse_proj` on Stage 9A v1 checkpoints for bit-exact parity."""
+        del local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        stem_key = f"{prefix}stem.0.weight"
+        coarse_w0 = f"{prefix}coarse_proj.0.weight"
+        if stem_key in state_dict and coarse_w0 not in state_dict:
+            state_dict[coarse_w0] = torch.zeros_like(self.coarse_proj[0].weight)
+            state_dict[f"{prefix}coarse_proj.0.bias"] = torch.zeros_like(self.coarse_proj[0].bias)
+            state_dict[f"{prefix}coarse_proj.2.weight"] = torch.zeros_like(self.coarse_proj[2].weight)
+            state_dict[f"{prefix}coarse_proj.2.bias"] = torch.zeros_like(self.coarse_proj[2].bias)
 
     def _resolve_strength(
         self, polish_strength: float | torch.Tensor | None, x: torch.Tensor
@@ -181,7 +220,9 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         source_rgb: torch.Tensor | None,
         visible_mask: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        x_corrupt = f_raw if source_rgb is None else source_rgb.to(device=f_raw.device, dtype=f_raw.dtype)
+        x_corrupt = (
+            f_raw if source_rgb is None else source_rgb.to(device=f_raw.device, dtype=f_raw.dtype)
+        )
         b, _, h, w = f_raw.shape
         if visible_mask is None:
             vis = torch.ones((b, 1, h, w), device=f_raw.device, dtype=f_raw.dtype)
@@ -222,7 +263,11 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         quarter_up = F.interpolate(quarter, size=feat_pad.shape[-2:], mode="nearest")
         quarter_up = self.up_quarter_proj(quarter_up)[:, :, :h, :w]
 
-        feat = feat + self.scale_half.to(feat.dtype) * half_up + self.scale_quarter.to(feat.dtype) * quarter_up
+        feat = (
+            feat
+            + self.scale_half.to(feat.dtype) * half_up
+            + self.scale_quarter.to(feat.dtype) * quarter_up
+        )
         for block in self.post_blocks:
             feat = block(feat)
         return self.fuse(feat)
@@ -238,8 +283,12 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         global_palette: GlobalCanvasPalette | list[GlobalCanvasPalette | None] | None = None,
         hard_gate: bool = False,
         gate_threshold: float | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return `(composed_rgb, edit_logits, proposed_rgb)` for Stage 9 training & inference."""
+        return_coarse: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
+        """Return `(composed_rgb, edit_logits, proposed_rgb[, coarse_rgb])` for Stage 9."""
         inp, vis = self._build_input_tensor(f_raw, source_rgb, visible_mask)
         feat = self._extract_features(inp)
 
@@ -252,13 +301,24 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             if cand_palette.ndim == 2:
                 cand_palette = cand_palette.unsqueeze(0).expand(f_raw.shape[0], -1, -1)
 
+        raw_coarse = f_raw.float() + 1.25 * torch.tanh(self.coarse_proj(feat).float())
+        coarse_clamped = raw_coarse.clamp(0.0, 1.0)
+        if self.training:
+            coarse_ste = coarse_clamped + 0.05 * (
+                (raw_coarse - coarse_clamped) - (raw_coarse - coarse_clamped).detach()
+            )
+        else:
+            coarse_ste = coarse_clamped
+
         edit_logits = self.decision_head(feat).float()
-        proposed_rgb = self.pointer_head(feat, f_raw, cand_palette)
+        proposed_rgb = self.pointer_head(feat, coarse_clamped.to(feat.dtype), cand_palette)
 
         s = self._resolve_strength(polish_strength, f_raw)
         edit_prob = torch.sigmoid(edit_logits)
         if hard_gate:
-            thresh = self.default_gate_threshold if gate_threshold is None else float(gate_threshold)
+            thresh = (
+                self.default_gate_threshold if gate_threshold is None else float(gate_threshold)
+            )
             gate = (edit_prob >= thresh).float() * (vis.float() > 0.5).float()
         else:
             gate = edit_prob * vis.float()
@@ -266,6 +326,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         out = f_raw.float() + (s * gate) * (proposed_rgb.float() - f_raw.float())
         if not self.training:
             out = out.clamp(0.0, 1.0)
+        if return_coarse:
+            return out.to(f_raw.dtype), edit_logits, proposed_rgb, coarse_ste
         return out.to(f_raw.dtype), edit_logits, proposed_rgb
 
     def forward(
@@ -303,20 +365,6 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         gate_threshold: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Full-canvas tiled Pass-2 inference returning `(out_canvas_u8, edit_prob_f32, proposed_u8)`."""
-        """Full-canvas tiled Pass-2 inference with exact bitwise pass-through on rejected pixels.
-
-        Args:
-            image: Pass-1 raw uint8 RGB canvas `F_raw` of shape `(H, W, 3)`.
-            source_rgb: Original corrupted uint8 RGB canvas `x_corrupt` of shape `(H, W, 3)`.
-                Defaults to `image` when omitted.
-            visible_mask: Optional boolean/uint8 mask `(H, W)` of visible pixels.
-            window: Tile input size (default 128).
-            target: Tile central output stride (default 64).
-            device: Torch device.
-            batch_size: Tile batch size.
-            polish_strength: Optional blend factor for accepted edits in `[0, 1]`.
-            gate_threshold: Optional decision threshold in `(0, 1)`.
-        """
         if batch_size < 1 or not 0 < target <= window:
             raise ValueError("Expected a positive batch size and 0 < target <= window")
         f_raw_u8 = np.ascontiguousarray(image, dtype=np.uint8)
@@ -394,7 +442,13 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             prob_center = edit_prob[:, 0, before : before + target, before : before + target].cpu().numpy()
             active_center = active[:, 0, before : before + target, before : before + target].cpu().numpy()
             blended_u8 = (
-                (blended[:, :, before : before + target, before : before + target].cpu().permute(0, 2, 3, 1).numpy() * 255.0)
+                (
+                    blended[:, :, before : before + target, before : before + target]
+                    .cpu()
+                    .permute(0, 2, 3, 1)
+                    .numpy()
+                    * 255.0
+                )
                 .round()
                 .astype(np.uint8)
             )
@@ -459,7 +513,9 @@ def _project_to_palette_batch(
         for sample in target.float():
             t = (sample.clamp(0, 1) * 255).round().int()
             keys = torch.unique(((t[0] << 16) | (t[1] << 8) | t[2]).flatten())
-            palettes.append(torch.stack((keys >> 16, (keys >> 8) & 255, keys & 255), -1).float() / 255)
+            palettes.append(
+                torch.stack((keys >> 16, (keys >> 8) & 255, keys & 255), -1).float() / 255
+            )
         target_palette = nn.utils.rnn.pad_sequence(palettes, batch_first=True, padding_value=-1)
     pal = target_palette.to(device=rgb.device, dtype=torch.float32)
     if pal.ndim == 2:
@@ -491,16 +547,15 @@ def _project_to_palette_batch(
     return proj.transpose(1, 2).reshape(b, 3, h, w), wrong.view(b, 1, h, w)
 
 
-
 class SelectiveRefinerLoss(nn.Module):
     """Stage 9 selective refiner loss supervising decision-space errors of F_raw.
 
-    - Gate head is supervised on **projected** residual error `project(F_raw, target_palette) != target`
-      (training/loss-only; target palette is NEVER fed to the model), preventing sub-1-code RGB
-      jitter in `F_raw` from triggering edits on already-correct projected pixels.
-    - Pixels where projected `F_raw == target` receive a higher `false_edit_weight` plus an
-      explicit harmful-flip penalty if the refiner moves them closer to a wrong palette color.
-    - Color proposal head is supervised on `target` (L1 + OKLab), focused on true error pixels.
+    - `selective_refiner_v1` (defaults): original Stage 9A decision-space loss.
+    - `selective_refiner_v2` (`SelectiveRefinerLoss.v2()`): decouples stroke-gap color proposal
+      from JPEG error volume (supervising both `proposed_rgb` and `coarse_rgb` directly on gap
+      errors without gate attenuation) and calibrates `edit_logits` explicitly on missed stroke
+      gaps vs protected natural openings / stroke anchors / side rings with a batch-size-invariant
+      excess false-gate margin penalty.
     """
 
     def __init__(
@@ -516,6 +571,13 @@ class SelectiveRefinerLoss(nn.Module):
         false_edit_rgb_weight: float = 4.0,
         harmful_flip_weight: float = 4.0,
         oklab_weight: float = 0.5,
+        gap_proposal_weight: float = 0.0,
+        coarse_proposal_weight: float = 0.0,
+        right_proposal_weight: float = 0.1,
+        gap_gate_weight: float = 0.0,
+        opening_protect_weight: float = 0.0,
+        false_gate_margin: float = 0.18,
+        false_gate_margin_weight: float = 0.0,
     ):
         super().__init__()
         self.residual_error_eps = float(residual_error_eps)
@@ -528,6 +590,28 @@ class SelectiveRefinerLoss(nn.Module):
         self.false_edit_rgb_weight = float(false_edit_rgb_weight)
         self.harmful_flip_weight = float(harmful_flip_weight)
         self.oklab_weight = float(oklab_weight)
+        self.gap_proposal_weight = float(gap_proposal_weight)
+        self.coarse_proposal_weight = float(coarse_proposal_weight)
+        self.right_proposal_weight = float(right_proposal_weight)
+        self.gap_gate_weight = float(gap_gate_weight)
+        self.opening_protect_weight = float(opening_protect_weight)
+        self.false_gate_margin = float(false_gate_margin)
+        self.false_gate_margin_weight = float(false_gate_margin_weight)
+
+    @classmethod
+    def v2(cls) -> SelectiveRefinerLoss:
+        """Construct calibrated Stage 9A-v2 loss resolving Branch-B gap proposal & gate collapse."""
+        return cls(
+            false_edit_weight=4.0,
+            miss_edit_weight=2.0,
+            gap_proposal_weight=1.5,
+            coarse_proposal_weight=0.75,
+            right_proposal_weight=0.35,
+            gap_gate_weight=1.15,
+            opening_protect_weight=1.15,
+            false_gate_margin=0.18,
+            false_gate_margin_weight=40.0,
+        )
 
     def _rgb_oklab_error_map(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         l1 = (pred.float() - target.float()).abs().mean(dim=1, keepdim=True)
@@ -538,6 +622,82 @@ class SelectiveRefinerLoss(nn.Module):
         lab_l1 = (pred_lab - targ_lab).abs().mean(dim=1, keepdim=True)
         return l1 + self.oklab_weight * lab_l1
 
+    @staticmethod
+    def _validate_spatial_mask(
+        mask: torch.Tensor | None, shape: tuple[int, int, int, int], device: torch.device, name: str
+    ) -> torch.Tensor:
+        b, _, h, w = shape
+        if mask is None:
+            return torch.zeros((b, 1, h, w), device=device, dtype=torch.float32)
+        m = mask.to(device=device)
+        if m.ndim == 3:
+            m = m.unsqueeze(1)
+        if m.ndim != 4 or m.shape != (b, 1, h, w):
+            raise ValueError(f"{name} must have shape {(b, h, w)} or {(b, 1, h, w)}, got {tuple(mask.shape)}")
+        return (m > 0.5).float()
+
+    def _compute_gate_loss(
+        self,
+        edit_logits: torch.Tensor,
+        is_f_wrong: torch.Tensor,
+        is_f_right: torch.Tensor,
+        gap_err: torch.Tensor,
+        prot_right: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bce_map = F.binary_cross_entropy_with_logits(
+            edit_logits.float(), is_f_wrong, reduction="none"
+        )
+        gate_weights = self.false_edit_weight * is_f_right + self.miss_edit_weight * is_f_wrong
+        loss_gate = (bce_map * gate_weights).sum() / gate_weights.sum().clamp_min(1.0)
+        zero = torch.zeros((), device=edit_logits.device, dtype=torch.float32)
+        loss_gate_gap = zero
+        if self.gap_gate_weight > 0.0 and gap_err.sum().item() > 0.0:
+            loss_gate_gap = (bce_map * gap_err).sum() / gap_err.sum().clamp_min(1.0)
+            loss_gate = loss_gate + self.gap_gate_weight * loss_gate_gap
+        loss_gate_prot = zero
+        if self.opening_protect_weight > 0.0 and prot_right.sum().item() > 0.0:
+            loss_gate_prot = (bce_map * prot_right).sum() / prot_right.sum().clamp_min(1.0)
+            loss_gate = loss_gate + self.opening_protect_weight * loss_gate_prot
+        if self.false_gate_margin_weight > 0.0 and is_f_right.sum().item() > 0.0:
+            excess = (F.relu(torch.sigmoid(edit_logits.float()) - self.false_gate_margin) ** 2) * is_f_right
+            loss_gate = loss_gate + self.false_gate_margin_weight * (
+                excess.sum() / is_f_right.sum().clamp_min(1.0)
+            )
+        return loss_gate, loss_gate_gap, loss_gate_prot
+
+    def _compute_proposal_loss(
+        self,
+        proposed_rgb: torch.Tensor,
+        coarse_rgb: torch.Tensor | None,
+        target: torch.Tensor,
+        vis: torch.Tensor,
+        vis_denom: torch.Tensor,
+        is_f_wrong: torch.Tensor,
+        is_f_right: torch.Tensor,
+        gap_err: torch.Tensor,
+        other_err: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        prop_err = self._rgb_oklab_error_map(proposed_rgb, target)
+        if coarse_rgb is not None and self.coarse_proposal_weight > 0.0:
+            prop_err = prop_err + self.coarse_proposal_weight * self._rgb_oklab_error_map(
+                coarse_rgb, target
+            )
+        zero = torch.zeros((), device=proposed_rgb.device, dtype=torch.float32)
+        if self.gap_proposal_weight > 0.0:
+            other_cnt = other_err.sum()
+            loss_other = (prop_err * other_err).sum() / other_cnt.clamp_min(1.0) if other_cnt.item() > 0.0 else zero
+            gap_cnt = gap_err.sum()
+            loss_gap = (prop_err * gap_err).sum() / gap_cnt.clamp_min(1.0) if gap_cnt.item() > 0.0 else zero
+            right_cnt = is_f_right.sum()
+            loss_right = (prop_err * is_f_right).sum() / right_cnt.clamp_min(1.0) if right_cnt.item() > 0.0 else zero
+            return (
+                loss_other + self.gap_proposal_weight * loss_gap + self.right_proposal_weight * loss_right,
+                loss_gap,
+            )
+        err_cnt = is_f_wrong.sum()
+        loss_err = (prop_err * is_f_wrong).sum() / err_cnt.clamp_min(1.0) if err_cnt.item() > 0.0 else zero
+        return loss_err + self.right_proposal_weight * ((prop_err * vis).sum() / vis_denom), zero
+
     def forward(
         self,
         composed_rgb: torch.Tensor,
@@ -547,19 +707,19 @@ class SelectiveRefinerLoss(nn.Module):
         target: torch.Tensor,
         visible_mask: torch.Tensor | None = None,
         target_palette: torch.Tensor | None = None,
+        *,
+        coarse_rgb: torch.Tensor | None = None,
+        gap_mask: torch.Tensor | None = None,
+        opening_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         b, _, h, w = edit_logits.shape
         if visible_mask is None:
             vis = torch.ones_like(edit_logits, dtype=torch.float32)
         else:
-            vm = visible_mask.to(device=edit_logits.device)
-            if vm.ndim == 3:
-                vm = vm.unsqueeze(1)
-            if vm.ndim != 4 or vm.shape != (b, 1, h, w):
-                raise ValueError(
-                    f"visible_mask must have shape {(b, h, w)} or {(b, 1, h, w)}, got {tuple(visible_mask.shape)}"
-                )
-            vis = (vm > 0).float()
+            vis = self._validate_spatial_mask(visible_mask, (b, 1, h, w), edit_logits.device, "visible_mask")
+
+        gap_m = self._validate_spatial_mask(gap_mask, (b, 1, h, w), edit_logits.device, "gap_mask") * vis
+        open_m = self._validate_spatial_mask(opening_mask, (b, 1, h, w), edit_logits.device, "opening_mask") * vis
 
         vis_denom = vis.sum().clamp_min(1.0)
         with torch.no_grad():
@@ -571,23 +731,20 @@ class SelectiveRefinerLoss(nn.Module):
                 f_err_linf = (f_raw.float() - target.float()).abs().amax(dim=1, keepdim=True)
             is_f_wrong = (f_err_linf > self.residual_error_eps).float() * vis
             is_f_right = (1.0 - is_f_wrong) * vis
+            gap_err = is_f_wrong * gap_m
+            other_err = is_f_wrong * (1.0 - gap_m)
+            if gap_m.sum().item() > 0.0:
+                gap_ring = (F.max_pool2d(gap_m, kernel_size=3, stride=1, padding=1) > 0.5).float() * is_f_right
+            else:
+                gap_ring = torch.zeros_like(is_f_right)
+            prot_right = ((open_m + gap_ring) > 0.5).float() * is_f_right
 
-        # 1. Asymmetric BCE loss on decision head (in projected decision space).
-        bce_map = F.binary_cross_entropy_with_logits(
-            edit_logits.float(), is_f_wrong, reduction="none"
+        loss_gate, loss_gate_gap, loss_gate_prot = self._compute_gate_loss(
+            edit_logits, is_f_wrong, is_f_right, gap_err, prot_right
         )
-        gate_weights = self.false_edit_weight * is_f_right + self.miss_edit_weight * is_f_wrong
-        loss_gate = (bce_map * gate_weights).sum() / gate_weights.sum().clamp_min(1.0)
-
-        # 2. Color proposal loss focused on true F_raw error pixels (+ light stabilizer on all visible).
-        prop_err = self._rgb_oklab_error_map(proposed_rgb, target)
-        err_count = is_f_wrong.sum()
-        if err_count.item() > 0.0:
-            loss_prop_err = (prop_err * is_f_wrong).sum() / err_count.clamp_min(1.0)
-        else:
-            loss_prop_err = torch.zeros((), device=composed_rgb.device, dtype=torch.float32)
-        loss_prop_all = (prop_err * vis).sum() / vis_denom
-        loss_proposal = loss_prop_err + 0.1 * loss_prop_all
+        loss_proposal, loss_prop_gap = self._compute_proposal_loss(
+            proposed_rgb, coarse_rgb, target, vis, vis_denom, is_f_wrong, is_f_right, gap_err, other_err
+        )
 
         # 3. Composed output loss + explicit asymmetric penalty for damaging already-correct F_raw.
         comp_err = self._rgb_oklab_error_map(composed_rgb, target)
@@ -604,7 +761,9 @@ class SelectiveRefinerLoss(nn.Module):
             )
             dist2_target = ((composed_rgb.float() - target.float()) ** 2).sum(dim=1, keepdim=True)
             flip_violation = F.relu(dist2_target - nearest_wrong_d2 + 1e-4)
-            loss_harmful_flip = (flip_violation * is_f_right).sum() / is_f_right.sum().clamp_min(1.0)
+            loss_harmful_flip = (flip_violation * is_f_right).sum() / is_f_right.sum().clamp_min(
+                1.0
+            )
         else:
             loss_harmful_flip = torch.zeros((), device=composed_rgb.device, dtype=torch.float32)
 
@@ -617,8 +776,6 @@ class SelectiveRefinerLoss(nn.Module):
         )
 
         with torch.no_grad():
-            # The loss uses a soft mixture for gradients. Report edits only when the
-            # deployed 0.5 gate would commit them at Stage 9A's full polish strength.
             accepted = (torch.sigmoid(edit_logits.float()) >= 0.5) & (vis > 0)
             base = f_raw.float()
             proposal = (base + (proposed_rgb.float() - base)).clamp(0, 1)
@@ -627,8 +784,15 @@ class SelectiveRefinerLoss(nn.Module):
                 out_proj, _ = _project_to_palette_batch(
                     decision_rgb, target, target_palette=target_palette
                 )
+                prop_proj, _ = _project_to_palette_batch(
+                    proposal, target, target_palette=target_palette
+                )
                 out_wrong = (
                     (out_proj - target_q).abs().amax(dim=1, keepdim=True)
+                    > self.residual_error_eps
+                ).float() * vis
+                prop_wrong = (
+                    (prop_proj - target_q).abs().amax(dim=1, keepdim=True)
                     > self.residual_error_eps
                 ).float() * vis
             else:
@@ -636,8 +800,17 @@ class SelectiveRefinerLoss(nn.Module):
                     (decision_rgb - target.float()).abs().amax(dim=1, keepdim=True)
                     > self.residual_error_eps
                 ).float() * vis
+                prop_wrong = (
+                    (proposal - target.float()).abs().amax(dim=1, keepdim=True)
+                    > self.residual_error_eps
+                ).float() * vis
             helpful = (is_f_wrong * (1.0 - out_wrong)).sum()
             harmful = (is_f_right * out_wrong).sum()
+            gap_err_sum = float(gap_err.sum().item())
+            open_right_sum = float((is_f_right * open_m).sum().item())
+            gap_prop_hits = float((gap_err * (1.0 - prop_wrong)).sum().item())
+            gap_comm_hits = float((gap_err * (1.0 - out_wrong)).sum().item())
+            open_false = float((is_f_right * open_m * accepted.float()).sum().item())
             metrics = {
                 "loss_total": float(total.item()),
                 "loss_gate": float(loss_gate.item()),
@@ -645,9 +818,18 @@ class SelectiveRefinerLoss(nn.Module):
                 "loss_composed": float(loss_composed.item()),
                 "loss_false_edit": float(loss_false_edit.item()),
                 "loss_harmful_flip": float(loss_harmful_flip.item()),
+                "loss_prop_gap": float(loss_prop_gap.item()),
+                "loss_gate_gap": float(loss_gate_gap.item()),
+                "loss_gate_prot": float(loss_gate_prot.item()),
                 "f_error_rate": float((is_f_wrong.sum() / vis_denom).item()),
                 "pred_edit_rate": float((accepted.sum() / vis_denom).item()),
                 "helpful_edit_rate": float((helpful / vis_denom).item()),
                 "harmful_edit_rate": float((harmful / vis_denom).item()),
+                "gap_f_error_pixels": gap_err_sum,
+                "gap_proposed_hit_rate": gap_prop_hits / gap_err_sum if gap_err_sum > 0 else 0.0,
+                "gap_committed_hit_rate": gap_comm_hits / gap_err_sum if gap_err_sum > 0 else 0.0,
+                "opening_false_edit_rate": (
+                    open_false / open_right_sum if open_right_sum > 0 else 0.0
+                ),
             }
         return total, metrics

@@ -6,10 +6,10 @@ In-memory full-canvas Pass-1 teacher cache for Pass-2 distillation and Stage 9 s
   `GlobalCanvasPalette`.
 - Stage 9 (`selective_multiscale_refiner_cnn`): runs a frozen Pass-1 teacher (such as
   `stage87-v5-fonts05`, `UnifiedPaletteCNN 128x16` via `infer_full_canvas`) on degraded works
-  with optional event-normalized long-gap (3..5 px) stroke corruption, retaining paired
-  `(source_u8, pass1_u8, global_pal, visible_u8, target_palette_f32)`. Here `global_pal` is
-  extracted strictly from `pass1_u8` (`F_raw`), while `target_palette_f32` is loss-only and
-  never passed into the student model.
+  with optional event-normalized stroke-gap corruption and natural protected-opening mining,
+  retaining paired `(source_u8, pass1_u8, global_pal, visible_u8, target_palette_f32, gaps, openings)`.
+  Here `global_pal` is extracted strictly from `pass1_u8` (`F_raw`), while `target_palette_f32`,
+  `gaps`, and `openings` are loss/sampler-only and never passed into the student model.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from PIL import Image
 from ..config import DegradationConfig, ModelConfig
 from ..data.degradations import DegradationPipeline
 from ..data.indexed import _decode_work
-from ..data.strokes import Stroke, corrupt_strokes
+from ..data.strokes import Stroke, corrupt_strokes, protected_openings
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
 from ..models.palette_refiner import GlobalCanvasPalette, extract_global_canvas_palette
@@ -60,6 +60,7 @@ class SelectiveTeacherEntry:
     visible_u8: np.ndarray
     target_palette_f32: torch.Tensor
     gaps: tuple[Stroke, ...] = ()
+    openings: tuple[Stroke, ...] = ()
 
 
 def _extract_saved_model_dict(checkpoint: dict) -> tuple[dict | None, dict | None]:
@@ -236,6 +237,9 @@ class Pass1TeacherCache:
         include_source: bool = False,
         stroke_gap_prob: float = 0.0,
         stroke_long_prob: float = 0.5,
+        stroke_gap_limit: int = 3,
+        collect_protected_openings: bool = False,
+        max_protected_openings: int = 24,
         seed: int | None = None,
     ) -> None:
         self.teacher = teacher.cpu().eval()
@@ -247,6 +251,9 @@ class Pass1TeacherCache:
         self.include_source = bool(include_source)
         self.stroke_gap_prob = float(stroke_gap_prob)
         self.stroke_long_prob = float(stroke_long_prob)
+        self.stroke_gap_limit = int(stroke_gap_limit)
+        self.collect_protected_openings = bool(collect_protected_openings)
+        self.max_protected_openings = int(max_protected_openings)
         self._rng = np.random.default_rng(seed)
         self.degrader = DegradationPipeline(
             degradation_config
@@ -271,6 +278,12 @@ class Pass1TeacherCache:
         """Return cumulative event-normalized stroke-gap statistics across rendered works."""
         return {k: int(v) for k, v in sorted(self._stroke_stats.items())}
 
+    def _effective_gap_limit(self, visible_u8: np.ndarray) -> int:
+        if self.stroke_gap_limit <= 3:
+            return self.stroke_gap_limit
+        vis_pixels = int(visible_u8.sum())
+        return min(self.stroke_gap_limit, max(2, vis_pixels // 1536))
+
     def _maybe_inject_stroke_gaps(
         self, clean_u8: np.ndarray, visible_u8: np.ndarray, source_u8: np.ndarray
     ) -> tuple[np.ndarray, tuple[Stroke, ...]]:
@@ -287,7 +300,7 @@ class Pass1TeacherCache:
             rng=self._rng,
             source=source_u8,
             lengths=lengths,
-            limit=3,
+            limit=self._effective_gap_limit(visible_u8),
         )
         if not events:
             return source_u8, ()
@@ -299,6 +312,31 @@ class Pass1TeacherCache:
             self._stroke_stats[f"gap_{ev.length}px_events"] += 1
             self._stroke_stats["gap_pixels_total"] += int(ev.length)
         return np.ascontiguousarray(changed, dtype=np.uint8), tuple(events)
+
+    def _sample_protected_openings(
+        self, clean_u8: np.ndarray, visible_u8: np.ndarray, gaps: tuple[Stroke, ...]
+    ) -> tuple[Stroke, ...]:
+        if not self.collect_protected_openings or self.max_protected_openings <= 0:
+            return ()
+        pool = list(protected_openings(clean_u8, visible_u8.astype(bool)))
+        if not pool:
+            return ()
+        if gaps:
+            occupied = np.zeros(visible_u8.shape, dtype=bool)
+            for g in gaps:
+                for py, px in g.path():
+                    occupied[
+                        max(0, py - 1) : min(occupied.shape[0], py + 2),
+                        max(0, px - 1) : min(occupied.shape[1], px + 2),
+                    ] = True
+            pool = [op for op in pool if not any(occupied[p] for p in op.path())]
+            if not pool:
+                return ()
+        self._rng.shuffle(pool)
+        selected = tuple(pool[: self.max_protected_openings])
+        self._stroke_stats["works_with_openings"] += 1
+        self._stroke_stats["protected_openings_total"] += len(selected)
+        return selected
 
     def _render_one(
         self,
@@ -317,6 +355,7 @@ class Pass1TeacherCache:
             self._stroke_stats["degraded_works"] += 1
 
         source_u8, gaps = self._maybe_inject_stroke_gaps(clean_u8, visible_u8, source_u8)
+        openings = self._sample_protected_openings(clean_u8, visible_u8, gaps)
 
         pass1_u8 = infer_pass1_canvas_u8(
             self.teacher,
@@ -339,6 +378,7 @@ class Pass1TeacherCache:
             visible_u8=visible_u8,
             target_palette_f32=target_pal,
             gaps=gaps,
+            openings=openings,
         )
         return pair, entry
 

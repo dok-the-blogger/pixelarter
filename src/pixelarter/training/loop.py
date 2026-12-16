@@ -45,6 +45,11 @@ TEACHER_REFRESH_EVERY_N_EPOCHS = 4
 UNIFIED_STEM_AUX_WEIGHT = 0.15
 UNIFIED_CONTOUR_AUX_WEIGHT = 0.02
 SELECTIVE_STROKE_GAP_PROB = 0.35
+SELECTIVE_V2_STROKE_GAP_PROB = 0.65
+SELECTIVE_V2_STROKE_LONG_PROB = 0.65
+SELECTIVE_V2_STROKE_GAP_LIMIT = 12
+SELECTIVE_V2_GAP_ANCHOR_PROB = 0.40
+SELECTIVE_V2_OPENING_ANCHOR_PROB = 0.15
 
 
 def cosine_lr(training: TrainingConfig, epoch: int) -> float:
@@ -355,6 +360,8 @@ def _build_criterion(
         return structural, structural
     if config.training.loss == "selective_refiner_v1":
         return SelectiveRefinerLoss().to(device), None
+    if config.training.loss == "selective_refiner_v2":
+        return SelectiveRefinerLoss.v2().to(device), None
     return nn.L1Loss() if config.training.loss == "l1" else nn.MSELoss(), None
 
 
@@ -664,23 +671,35 @@ def _run_selective_refiner_step(
     targets = batch["target_rgb"].to(device, non_blocking=non_blocking)
     cand_pal = batch["candidate_palette"].to(device, non_blocking=non_blocking)
     target_pal = batch["target_palette"].to(device, non_blocking=non_blocking)
+    gap_mask = (
+        batch["gap_mask"].to(device, non_blocking=non_blocking)
+        if "gap_mask" in batch
+        else None
+    )
+    opening_mask = (
+        batch["opening_mask"].to(device, non_blocking=non_blocking)
+        if "opening_mask" in batch
+        else None
+    )
     th, tw = targets.shape[-2:]
     _, _, in_h, in_w = f_raw.shape
     in_hs, in_ws = (in_h - th) // 2, (in_w - tw) // 2
 
     optimizer.zero_grad(set_to_none=True)
     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-        composed_rgb, edit_logits, proposed_rgb = model.forward_train_aux(
+        composed_rgb, edit_logits, proposed_rgb, coarse_rgb = model.forward_train_aux(
             f_raw,
             source_rgb=source_rgb,
             visible_mask=visible_full,
             polish_strength=1.0,
             palette=cand_pal,
             hard_gate=False,
+            return_coarse=True,
         )
     composed_c = composed_rgb[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
     logits_c = edit_logits[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
     proposed_c = proposed_rgb[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
+    coarse_c = coarse_rgb[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
     f_raw_c = f_raw[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
     loss, batch_comps = criterion(
         composed_c,
@@ -690,6 +709,9 @@ def _run_selective_refiner_step(
         targets,
         visible_mask=visible_target,
         target_palette=target_pal,
+        coarse_rgb=coarse_c,
+        gap_mask=gap_mask,
+        opening_mask=opening_mask,
     )
     for k, v in batch_comps.items():
         comp_sums[k] = comp_sums.get(k, 0.0) + v
@@ -722,11 +744,14 @@ def _run_selective_refiner_epoch(
     progress_bar = tqdm(dataloader, total=len(dataloader), desc=epoch_desc)
     gap_counts = torch.zeros(5, dtype=torch.int64)
     patches_with_long = 0
+    patches_with_opening = 0
     for i, batch in enumerate(progress_bar):
         if "sampled_gaps" in batch:
             counts = batch["sampled_gaps"]
             gap_counts += counts.sum(0)
             patches_with_long += int((counts[:, 2:].sum(1) > 0).sum())
+        if "opening_mask" in batch:
+            patches_with_opening += int((batch["opening_mask"].flatten(1).sum(1) > 0).sum())
         batch_loss, norm, skipped = _run_selective_refiner_step(
             model,
             trainable_params,
@@ -752,6 +777,8 @@ def _run_selective_refiner_epoch(
     avg_comps = {k: float(v / steps) for k, v in comp_sums.items()} if comp_sums else None
     exposures = {f"gap_{n}px": int(v) for n, v in enumerate(gap_counts.tolist(), 1)}
     exposures["patches_with_long"] = patches_with_long
+    if getattr(criterion, "opening_protect_weight", 0.0) > 0.0:
+        exposures["patches_with_opening"] = patches_with_opening
     return avg_loss, avg_comps, gradients, exposures
 
 
@@ -1078,6 +1105,33 @@ def _finalize_run_config(
     return run_config
 
 
+def _build_selective_teacher_cache(
+    teacher: nn.Module,
+    t_win: int,
+    t_tgt: int,
+    config: Config,
+    is_selective: bool,
+) -> Pass1TeacherCache:
+    is_v2 = is_selective and config.training.loss == "selective_refiner_v2"
+    return Pass1TeacherCache(
+        teacher,
+        [],
+        window=t_win,
+        target=t_tgt,
+        degradation_config=config.degradation if is_selective else None,
+        include_source=is_selective,
+        stroke_gap_prob=(
+            SELECTIVE_V2_STROKE_GAP_PROB
+            if is_v2
+            else (SELECTIVE_STROKE_GAP_PROB if is_selective else 0.0)
+        ),
+        stroke_long_prob=SELECTIVE_V2_STROKE_LONG_PROB if is_v2 else 0.5,
+        stroke_gap_limit=SELECTIVE_V2_STROKE_GAP_LIMIT if is_v2 else 3,
+        collect_protected_openings=is_v2,
+        seed=config.training.seed,
+    )
+
+
 def _prepare_model_and_params(
     config: Config,
     device: torch.device,
@@ -1104,15 +1158,8 @@ def _prepare_model_and_params(
             is_selective = (
                 canonical_model_name(config.model.name) == "selective_multiscale_refiner_cnn"
             )
-            teacher_cache = Pass1TeacherCache(
-                teacher,
-                [],
-                window=t_win,
-                target=t_tgt,
-                degradation_config=config.degradation if is_selective else None,
-                include_source=is_selective,
-                stroke_gap_prob=SELECTIVE_STROKE_GAP_PROB if is_selective else 0.0,
-                seed=config.training.seed,
+            teacher_cache = _build_selective_teacher_cache(
+                teacher, t_win, t_tgt, config, is_selective
             )
         else:
             del peek_init
@@ -1146,24 +1193,20 @@ def _attach_teacher_cache_to_dataset(
     amp_dtype: torch.dtype | None,
 ) -> Pass1TeacherCache | None:
     is_selective = canonical_model_name(config.model.name) == "selective_multiscale_refiner_cnn"
+    is_v2 = is_selective and config.training.loss == "selective_refiner_v2"
     if teacher_cache is None and teacher_from is not None:
         teacher, t_win, t_tgt = load_pass1_teacher(
             teacher_from,
             default_input_size=config.dataset.input_size,
             default_target_size=config.dataset.target_size,
         )
-        teacher_cache = Pass1TeacherCache(
-            teacher,
-            [],
-            window=t_win,
-            target=t_tgt,
-            degradation_config=config.degradation if is_selective else None,
-            include_source=is_selective,
-            stroke_gap_prob=SELECTIVE_STROKE_GAP_PROB if is_selective else 0.0,
-            seed=config.training.seed,
-        )
+        teacher_cache = _build_selective_teacher_cache(teacher, t_win, t_tgt, config, is_selective)
     if is_selective:
-        dataset.enable_selective_refiner(palette_size=int(getattr(model, "palette_size", 64)))
+        dataset.enable_selective_refiner(
+            palette_size=int(getattr(model, "palette_size", 64)),
+            gap_anchor_prob=SELECTIVE_V2_GAP_ANCHOR_PROB if is_v2 else 0.0,
+            opening_anchor_prob=SELECTIVE_V2_OPENING_ANCHOR_PROB if is_v2 else 0.0,
+        )
     elif getattr(model, "uses_global_canvas_palette", False):
         dataset.enable_candidate_palette(palette_size=int(getattr(model, "palette_size", 64)))
     if teacher_cache is not None:

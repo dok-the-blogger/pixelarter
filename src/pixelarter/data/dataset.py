@@ -19,14 +19,21 @@ from .indexed import (
     GLOBAL_PALETTE_DROPOUT_PROB,
     SPARSE_REPLACEMENT_ANCHOR_PROB,
     IndexedPixelartDataset,
+    _build_selective_stroke_masks,
     _hwc_uint8_to_tensor,
+    _sampled_gaps,
     collate_indexed_patches,
     mcu_subwindow_bounds,
     pixelart_files,
 )
 from .single_pixel import choose_replacement_color, sample_replacement_count
 
-__all__ = ["IndexedPixelartDataset", "PixelartDataset", "collate_indexed_patches", "collate_selective_refiner_batch"]
+__all__ = [
+    "IndexedPixelartDataset",
+    "PixelartDataset",
+    "collate_indexed_patches",
+    "collate_selective_refiner_batch",
+]
 
 
 def _sample_raster_replacements(
@@ -55,7 +62,7 @@ def _raster_reflect_axis(
     input_size: int,
     target_size: int,
     anchor: int | None,
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray]:
     if length <= target_size:
         origin = 0
     elif anchor is not None:
@@ -65,7 +72,7 @@ def _raster_reflect_axis(
     else:
         origin = random.randint(0, length - target_size)
     raw = np.arange(input_size) + origin - (input_size - target_size) // 2
-    return reflect_coords(raw, length)
+    return reflect_coords(raw, length), (raw >= 0) & (raw < length)
 
 
 class PixelartDataset(Dataset):
@@ -80,6 +87,8 @@ class PixelartDataset(Dataset):
         self._return_candidate_palette = False
         self._selective_refiner_mode = False
         self._candidate_palette_size = 64
+        self._gap_anchor_prob = 0.0
+        self._opening_anchor_prob = 0.0
         self._teacher_cache: Any = None
         self._teacher_mix_prob = 0.38
 
@@ -125,12 +134,24 @@ class PixelartDataset(Dataset):
         if self.indexed_dataset is not None:
             self.indexed_dataset.enable_candidate_palette(palette_size=palette_size)
 
-    def enable_selective_refiner(self, palette_size: int = 64) -> None:
+    def enable_selective_refiner(
+        self,
+        palette_size: int = 64,
+        *,
+        gap_anchor_prob: float = 0.0,
+        opening_anchor_prob: float = 0.0,
+    ) -> None:
         self._return_candidate_palette = True
         self._selective_refiner_mode = True
         self._candidate_palette_size = int(palette_size)
+        self._gap_anchor_prob = float(gap_anchor_prob)
+        self._opening_anchor_prob = float(opening_anchor_prob)
         if self.indexed_dataset is not None:
-            self.indexed_dataset.enable_selective_refiner(palette_size=palette_size)
+            self.indexed_dataset.enable_selective_refiner(
+                palette_size=palette_size,
+                gap_anchor_prob=gap_anchor_prob,
+                opening_anchor_prob=opening_anchor_prob,
+            )
 
     def set_pass1_teacher_cache(self, cache: Any, *, real_mix_prob: float = 0.38) -> None:
         self._teacher_cache = cache
@@ -212,6 +233,8 @@ class PixelartDataset(Dataset):
         arr: np.ndarray,
         ys: np.ndarray,
         xs: np.ndarray,
+        y_valid: np.ndarray,
+        x_valid: np.ndarray,
         replacements,
         target_t: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
@@ -220,11 +243,17 @@ class PixelartDataset(Dataset):
             if (self._teacher_cache is not None and random.random() < self._teacher_mix_prob)
             else None
         )
+        gaps = ()
+        openings = ()
         if entry is not None:
             f_raw_u8 = entry.pass1_u8[np.ix_(ys, xs)].copy()
             source_u8 = entry.source_u8[np.ix_(ys, xs)].copy()
-            vis_full = torch.from_numpy(entry.visible_u8[np.ix_(ys, xs)].astype(np.float32)).unsqueeze(0)
-            use_global = None if random.random() < GLOBAL_PALETTE_DROPOUT_PROB else entry.global_palette
+            vis_full = torch.from_numpy(
+                entry.visible_u8[np.ix_(ys, xs)].astype(np.float32)
+            ).unsqueeze(0)
+            use_global = (
+                None if random.random() < GLOBAL_PALETTE_DROPOUT_PROB else entry.global_palette
+            )
             cand_np = build_single_tile_stage82_palette(
                 f_raw_u8,
                 palette_size=self._candidate_palette_size,
@@ -233,6 +262,8 @@ class PixelartDataset(Dataset):
             target_pal = entry.target_palette_f32.clone()
             f_raw_t = _hwc_uint8_to_tensor(f_raw_u8)
             source_t = _hwc_uint8_to_tensor(source_u8)
+            gaps = entry.gaps
+            openings = getattr(entry, "openings", ())
         else:
             if replacements:
                 deg_work = arr.copy()
@@ -270,6 +301,11 @@ class PixelartDataset(Dataset):
 
         start = (self.input_size - self.target_size) // 2
         center = slice(start, start + self.target_size)
+        t_ys, t_xs = ys[center], xs[center]
+        t_yv, t_xv = y_valid[center], x_valid[center]
+        gap_mask, opening_mask = _build_selective_stroke_masks(
+            gaps, openings, t_ys, t_xs, t_yv, t_xv
+        )
         return {
             "f_raw": f_raw_t,
             "source_rgb": source_t,
@@ -278,20 +314,43 @@ class PixelartDataset(Dataset):
             "target_rgb": target_t,
             "candidate_palette": torch.from_numpy(cand_np),
             "target_palette": target_pal,
+            "gap_mask": gap_mask,
+            "opening_mask": opening_mask,
+            "sampled_gaps": _sampled_gaps(gaps, t_ys[t_yv], t_xs[t_xv]),
         }
 
-    def _get_reflect_mcu_item(self, path: Path, img: Image.Image) -> tuple:
-        arr = np.asarray(img)
-        h, w, _ = arr.shape
+    def _select_raster_anchor(
+        self, path: Path, arr: np.ndarray
+    ) -> tuple[list[tuple[int, int, tuple[int, int, int]]] | None, int | None, int | None]:
+        if (
+            self._selective_refiner_mode
+            and self._teacher_cache is not None
+            and (self._gap_anchor_prob > 0.0 or self._opening_anchor_prob > 0.0)
+        ):
+            entry = self._teacher_cache.get_selective_entry(path)
+            if entry is not None:
+                draw = random.random()
+                if entry.gaps and draw < self._gap_anchor_prob:
+                    ay, ax = random.choice(entry.gaps).at(1)
+                    return None, ay, ax
+                if entry.openings and draw < self._gap_anchor_prob + self._opening_anchor_prob:
+                    ay, ax = random.choice(entry.openings).at(1)
+                    return None, ay, ax
         sparse_prob = self.pipeline.sparse_replacement_prob()
-        replacements = None
-        anchor_y = anchor_x = None
         if sparse_prob > 0.0 and random.random() < sparse_prob:
             replacements = _sample_raster_replacements(arr)
             if replacements and random.random() < SPARSE_REPLACEMENT_ANCHOR_PROB:
-                anchor_y, anchor_x, _ = random.choice(replacements)
-        ys = _raster_reflect_axis(h, self.input_size, self.target_size, anchor_y)
-        xs = _raster_reflect_axis(w, self.input_size, self.target_size, anchor_x)
+                ay, ax, _ = random.choice(replacements)
+                return replacements, ay, ax
+            return replacements, None, None
+        return None, None, None
+
+    def _get_reflect_mcu_item(self, path: Path, img: Image.Image) -> tuple | dict[str, torch.Tensor]:
+        arr = np.asarray(img)
+        h, w, _ = arr.shape
+        replacements, anchor_y, anchor_x = self._select_raster_anchor(path, arr)
+        ys, y_valid = _raster_reflect_axis(h, self.input_size, self.target_size, anchor_y)
+        xs, x_valid = _raster_reflect_axis(w, self.input_size, self.target_size, anchor_x)
         clean_rgb = arr[np.ix_(ys, xs)].copy()
         start = (self.input_size - self.target_size) // 2
         center = slice(start, start + self.target_size)
@@ -299,7 +358,7 @@ class PixelartDataset(Dataset):
 
         if self._selective_refiner_mode:
             return self._build_selective_refiner_raster_item(
-                path, img, arr, ys, xs, replacements, target_t
+                path, img, arr, ys, xs, y_valid, x_valid, replacements, target_t
             )
         if self._return_candidate_palette:
             return self._build_palette_conditioned_raster_item(
@@ -338,6 +397,8 @@ class PixelartDataset(Dataset):
                 "target_rgb": sample["target_rgb"],
                 "candidate_palette": sample["candidate_palette"],
                 "target_palette": sample["target_palette"],
+                "gap_mask": sample["gap_mask"],
+                "opening_mask": sample["opening_mask"],
                 "sampled_gaps": sample["sampled_gaps"],
             }
         if self.stroke_visibility:
@@ -389,12 +450,11 @@ class PixelartDataset(Dataset):
         return input_tensor, center_crop
 
 
-
-def collate_selective_refiner_batch(samples: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+def collate_selective_refiner_batch(
+    samples: list[dict[str, torch.Tensor]],
+) -> dict[str, torch.Tensor]:
     """Stack Stage 9 refiner patches and pad variable-length full-work target palettes with -1."""
     target_palettes = [s["target_palette"] for s in samples]
-    batch = default_collate(
-        [{k: v for k, v in s.items() if k != "target_palette"} for s in samples]
-    )
+    batch = default_collate([{k: v for k, v in s.items() if k != "target_palette"} for s in samples])
     batch["target_palette"] = pad_sequence(target_palettes, batch_first=True, padding_value=-1.0)
     return batch

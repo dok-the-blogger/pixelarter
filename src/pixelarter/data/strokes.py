@@ -132,6 +132,47 @@ def candidates(rgb, valid, *, bridge, lengths=None):
         yield from _direction_candidates(keys, interior, degree, dy, dx, bridge, lengths)
 
 
+def protected_openings(rgb, visible, *, lengths=(1, 2, 3, 4, 5)):
+    """Yield natural protected openings (dotted/dashed rhythms, parallel channels, boundary voids)."""
+    yield from candidates(rgb, visible, bridge=True, lengths=lengths)
+    multi_lengths = tuple(n for n in lengths if n >= 2)
+    if not multi_lengths:
+        return
+    keys = _pack_rgb(rgb)
+    valid = _interior(visible)
+    degree = np.zeros(keys.shape, dtype=np.uint8)
+    for dy, dx in _DIRECTIONS:
+        for sign in (-1, 1):
+            degree += keys == _shift(keys, sign * dy, sign * dx)
+
+    for dy, dx in _DIRECTIONS:
+
+        def ahead(arr, n, dy=dy, dx=dx):
+            return _shift(arr, n * dy, n * dx)
+
+        a = _shift(keys, -dx, dy)
+        b = _shift(keys, dx, -dy)
+        rail = valid & (keys == a) & (keys == b) & (degree == 2)
+        ends = valid & (degree == 1)
+        start = ends & ahead(valid, -1) & (ahead(keys, -1) == keys)
+        end = ends & ahead(valid, 1) & (ahead(keys, 1) == keys)
+        for length in multi_lengths:
+            stop = length + 1
+            same = ahead(keys, stop) == keys
+            boundary = start & same & ahead(end, stop)
+            parallel = rail & same & ahead(rail, stop) & (dy * dx == 0)
+            left, right = boundary.copy(), boundary.copy()
+            for i in range(1, stop):
+                centre = ahead(keys, i)
+                good = ahead(valid, i) & (centre != keys)
+                one, two = ahead(a, i), ahead(b, i)
+                left &= good & (centre == one) & (one != two) & (two != keys)
+                right &= good & (centre == two) & (one != two) & (one != keys)
+                parallel &= good & (one == two) & (one == centre) & (centre == ahead(keys, 1))
+            for mask, kind in ((left | right, "boundary"), (parallel, "parallel")):
+                yield from _events(mask, dy, dx, length, kind)
+
+
 def _fade(ink, background, fraction):
     blended = np.rint(ink * (1 - fraction) + background * fraction).astype(np.uint8)
     # Adjacent RGB codes can have no representable intermediate shade.
