@@ -344,6 +344,7 @@ class IndexedPixelartDataset(Dataset):
             source_desc = manifest_path or config.data_dir
             raise ValueError(f"No .pixelart works found in {source_desc}")
         self._return_candidate_palette = False
+        self._selective_refiner_mode = False
         self._candidate_palette_size = 64
         self._teacher_cache: Any = None
         self._teacher_mix_prob = 0.38
@@ -371,6 +372,11 @@ class IndexedPixelartDataset(Dataset):
 
     def enable_candidate_palette(self, palette_size: int = 64) -> None:
         self._return_candidate_palette = True
+        self._candidate_palette_size = int(palette_size)
+
+    def enable_selective_refiner(self, palette_size: int = 64) -> None:
+        self._return_candidate_palette = True
+        self._selective_refiner_mode = True
         self._candidate_palette_size = int(palette_size)
 
     def set_pass1_teacher_cache(self, cache: Any, *, real_mix_prob: float = 0.38) -> None:
@@ -484,6 +490,71 @@ class IndexedPixelartDataset(Dataset):
         )
         return _hwc_uint8_to_tensor(patch_u8), torch.from_numpy(cand_np)
 
+    def _render_selective_refiner_patch(
+        self,
+        path: Path,
+        work: _DecodedWork,
+        ys: np.ndarray,
+        xs: np.ndarray,
+        replacements: list[_PatchReplacement] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, np.ndarray, torch.Tensor, torch.Tensor]:
+        """Return `(f_raw, source_rgb, vis_full_u8, cand_palette, target_palette_f32)`."""
+        entry = (
+            self._teacher_cache.get_selective_entry(path)
+            if (self._teacher_cache is not None and random() < self._teacher_mix_prob)
+            else None
+        )
+        if entry is not None:
+            f_raw_u8 = entry.pass1_u8[np.ix_(ys, xs)].copy()
+            source_u8 = entry.source_u8[np.ix_(ys, xs)].copy()
+            vis_full_u8 = entry.visible_u8[np.ix_(ys, xs)].copy()
+            use_global = None if random() < GLOBAL_PALETTE_DROPOUT_PROB else entry.global_palette
+            cand_np = build_single_tile_stage82_palette(
+                f_raw_u8,
+                palette_size=self._candidate_palette_size,
+                global_palette=use_global,
+            )
+            return (
+                _hwc_uint8_to_tensor(f_raw_u8),
+                _hwc_uint8_to_tensor(source_u8),
+                vis_full_u8,
+                torch.from_numpy(cand_np),
+                entry.target_palette_f32.clone(),
+            )
+
+        full_rgb = work.rgb(work.indices)
+        if replacements is not None:
+            full_deg = full_rgb.copy()
+            for ry, rx, new_rgb in replacements:
+                full_deg[ry, rx] = new_rgb
+        elif not self.pipeline.cfg.enabled:
+            full_deg = full_rgb
+        else:
+            full_deg = np.asarray(
+                self.pipeline.apply(Image.fromarray(full_rgb, mode="RGB")), dtype=np.uint8
+            )
+        patch_u8 = full_deg[np.ix_(ys, xs)].copy()
+        if work.transparent_index is None:
+            vis_full_u8 = np.ones((len(ys), len(xs)), dtype=np.uint8)
+            vis_pal = work.palette
+        else:
+            vis_full_u8 = (work.indices[np.ix_(ys, xs)] != work.transparent_index).astype(np.uint8)
+            keep = np.arange(len(work.palette)) != work.transparent_index
+            vis_pal = work.palette[keep] if keep.any() else work.palette[:1]
+        use_global = (
+            None
+            if random() < GLOBAL_PALETTE_DROPOUT_PROB
+            else extract_global_canvas_palette(full_deg)
+        )
+        cand_np = build_single_tile_stage82_palette(
+            patch_u8,
+            palette_size=self._candidate_palette_size,
+            global_palette=use_global,
+        )
+        target_pal = torch.from_numpy(np.ascontiguousarray(vis_pal)).to(torch.float32).div_(255.0)
+        patch_t = _hwc_uint8_to_tensor(patch_u8)
+        return patch_t, patch_t.clone(), vis_full_u8, torch.from_numpy(cand_np), target_pal
+
     def _render_input_tensor(
         self,
         work: _DecodedWork,
@@ -550,7 +621,14 @@ class IndexedPixelartDataset(Dataset):
         rgb = work.rgb(indices)
 
         cand_palette: torch.Tensor | None = None
-        if self._return_candidate_palette:
+        source_rgb: torch.Tensor | None = None
+        vis_full_u8: np.ndarray | None = None
+        target_palette: torch.Tensor | None = None
+        if self._selective_refiner_mode:
+            input_rgb, source_rgb, vis_full_u8, cand_palette, target_palette = (
+                self._render_selective_refiner_patch(chosen_path, work, ys, xs, replacements)
+            )
+        elif self._return_candidate_palette:
             input_rgb, cand_palette = self._render_global_conditioned_patch(
                 chosen_path, work, ys, xs, replacements
             )
@@ -578,6 +656,16 @@ class IndexedPixelartDataset(Dataset):
             )
         if cand_palette is not None:
             result["candidate_palette"] = cand_palette
+        if self._selective_refiner_mode:
+            assert source_rgb is not None and vis_full_u8 is not None and target_palette is not None
+            vis_target = (valid[center, center] & (vis_full_u8[center, center] > 0)).astype(
+                np.float32
+            )
+            result["f_raw"] = input_rgb
+            result["source_rgb"] = source_rgb
+            result["visible_full"] = torch.from_numpy(vis_full_u8.astype(np.float32)).unsqueeze(0)
+            result["visible_target"] = torch.from_numpy(vis_target).unsqueeze(0)
+            result["target_palette"] = target_palette
         return result
 
 

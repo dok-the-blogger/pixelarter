@@ -1,18 +1,22 @@
 """
-In-memory full-canvas Pass-1 teacher cache for Stage 8.2 Pass-2 distillation.
+In-memory full-canvas Pass-1 teacher cache for Pass-2 distillation and Stage 9 selective refinement.
 
-When `train_loop` trains `PaletteRefinerCNN` (`palette_refiner_cnn`) and `--init-weights` points
-to a Pass-1 restoration checkpoint (e.g. `stage7-attractor-gated128x16`, `PolishedGatedCNN 128x16`),
-`Pass1TeacherCache` runs tiled Pass-1 inference on full training works (85% `pseudo_pixelart_v2`
-degraded + 15% clean 1x) and precomputes each restored canvas's `GlobalCanvasPalette`. Periodic
-shard refreshes across epochs expose the Pass-2 student to diverse real Stage-7 residuals without
-keeping the teacher resident in GPU VRAM during backward steps.
+- Stage 8.2 (`palette_refiner_cnn`): runs tiled Pass-1 inference on full training works
+  (`pseudo_pixelart_v2` degraded + clean 1x) and precomputes each restored canvas's
+  `GlobalCanvasPalette`.
+- Stage 9 (`selective_multiscale_refiner_cnn`): runs a frozen Pass-1 teacher (such as
+  `stage87-v5-fonts05`, `UnifiedPaletteCNN 128x16` via `infer_full_canvas`) on degraded works
+  with optional event-normalized long-gap (3..5 px) stroke corruption, retaining paired
+  `(source_u8, pass1_u8, global_pal, visible_u8, target_palette_f32)`. Here `global_pal` is
+  extracted strictly from `pass1_u8` (`F_raw`), while `target_palette_f32` is loss-only and
+  never passed into the student model.
 """
 
 from __future__ import annotations
 
 import random
-from dataclasses import asdict, is_dataclass
+from collections import Counter
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +27,7 @@ from PIL import Image
 from ..config import DegradationConfig, ModelConfig
 from ..data.degradations import DegradationPipeline
 from ..data.indexed import _decode_work
+from ..data.strokes import corrupt_strokes
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
 from ..models.palette_refiner import GlobalCanvasPalette, extract_global_canvas_palette
@@ -33,8 +38,27 @@ PASS1_TEACHER_ARCHS = frozenset(
         "context_residual_cnn",
         "gated_residual_cnn",
         "polished_gated_cnn",
+        "unified_palette_cnn",
     }
 )
+
+PASS2_STUDENT_ARCHS = frozenset(
+    {
+        "palette_refiner_cnn",
+        "selective_multiscale_refiner_cnn",
+    }
+)
+
+
+@dataclass(slots=True)
+class SelectiveTeacherEntry:
+    """Paired full-canvas Stage 9 Pass-1 teacher snapshot for one training work."""
+
+    source_u8: np.ndarray
+    pass1_u8: np.ndarray
+    global_palette: GlobalCanvasPalette
+    visible_u8: np.ndarray
+    target_palette_f32: torch.Tensor
 
 
 def _extract_saved_model_dict(checkpoint: dict) -> tuple[dict | None, dict | None]:
@@ -52,8 +76,12 @@ def _extract_saved_model_dict(checkpoint: dict) -> tuple[dict | None, dict | Non
 
 
 def is_pass1_teacher_checkpoint(checkpoint: dict, student_model_name: str) -> bool:
-    """Return True when `checkpoint` is a Pass-1 teacher for a `palette_refiner_cnn` student."""
-    if canonical_model_name(student_model_name) != "palette_refiner_cnn":
+    """Return True when `checkpoint` is a Pass-1 teacher for a supported Pass-2 student."""
+    try:
+        student_arch = canonical_model_name(student_model_name)
+    except ValueError:
+        return False
+    if student_arch not in PASS2_STUDENT_ARCHS:
         return False
     model_dict, _ = _extract_saved_model_dict(checkpoint)
     if not model_dict or "name" not in model_dict:
@@ -86,8 +114,16 @@ def load_pass1_teacher(
     for p in teacher.parameters():
         p.requires_grad_(False)
 
-    in_size = int(dataset_dict.get("input_size", default_input_size)) if dataset_dict else default_input_size
-    tgt_size = int(dataset_dict.get("target_size", default_target_size)) if dataset_dict else default_target_size
+    in_size = (
+        int(dataset_dict.get("input_size", default_input_size))
+        if dataset_dict
+        else default_input_size
+    )
+    tgt_size = (
+        int(dataset_dict.get("target_size", default_target_size))
+        if dataset_dict
+        else default_target_size
+    )
     return teacher, in_size, tgt_size
 
 
@@ -103,6 +139,19 @@ def infer_pass1_canvas_u8(
     amp_dtype: torch.dtype | None = None,
 ) -> np.ndarray:
     """Run tiled Pass-1 inference matching LabRunner/Space reflect padding and 8-bit output."""
+    use_amp = amp_dtype is not None and device.type == "cuda"
+    if bool(getattr(teacher, "uses_global_canvas_palette", False)) and callable(
+        getattr(teacher, "infer_full_canvas", None)
+    ):
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            return teacher.infer_full_canvas(
+                image_u8,
+                window=window,
+                target=target,
+                device=device,
+                batch_size=batch_size,
+            )
+
     height, width = image_u8.shape[:2]
     before = (window - target) // 2
     after = window - target - before
@@ -114,7 +163,6 @@ def infer_pass1_canvas_u8(
     tensor = torch.from_numpy(padded).permute(2, 0, 1).contiguous().float().div_(255.0)
     coords = [(y, x) for y in range(0, height, target) for x in range(0, width, target)]
     canvas = torch.empty((3, height, width), dtype=torch.float32)
-    use_amp = amp_dtype is not None and device.type == "cuda"
     uses_polish = bool(getattr(teacher, "supports_polish_strength", False))
 
     for start in range(0, len(coords), batch_size):
@@ -137,12 +185,35 @@ def infer_pass1_canvas_u8(
     return np.clip(np.rint(scaled), 0, 255).astype(np.uint8)
 
 
-def _load_clean_work_rgb(path: Path) -> np.ndarray:
+def _load_clean_work_full(path: Path) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
+    """Return `(clean_u8, visible_u8, target_palette_f32)` preserving canonical palette order."""
     if path.suffix.lower() == ".pixelart":
         work = _decode_work(path)
-        return work.rgb(work.indices)
+        clean_u8 = work.rgb(work.indices)
+        if work.transparent_index is None:
+            visible_u8 = np.ones(work.indices.shape, dtype=np.uint8)
+            vis_pal = work.palette
+        else:
+            visible_u8 = (work.indices != work.transparent_index).astype(np.uint8)
+            keep = np.arange(len(work.palette)) != work.transparent_index
+            vis_pal = work.palette[keep] if keep.any() else work.palette[:1]
+        target_pal = torch.from_numpy(np.ascontiguousarray(vis_pal)).to(torch.float32).div_(255.0)
+        return clean_u8, visible_u8, target_pal
     with Image.open(path) as img:
-        return np.ascontiguousarray(img.convert("RGB"), dtype=np.uint8)
+        clean_u8 = np.ascontiguousarray(img.convert("RGB"), dtype=np.uint8)
+    visible_u8 = np.ones(clean_u8.shape[:2], dtype=np.uint8)
+    flat = clean_u8.reshape(-1, 3)
+    packed = (
+        (flat[:, 0].astype(np.int32) << 16)
+        | (flat[:, 1].astype(np.int32) << 8)
+        | flat[:, 2].astype(np.int32)
+    )
+    _, first_idx = np.unique(packed, return_index=True)
+    first_idx.sort()
+    target_pal = torch.from_numpy(np.ascontiguousarray(flat[first_idx])).to(torch.float32).div_(
+        255.0
+    )
+    return clean_u8, visible_u8, target_pal
 
 
 class Pass1TeacherCache:
@@ -157,6 +228,11 @@ class Pass1TeacherCache:
         target: int = 16,
         clean_teacher_prob: float = 0.16,
         tile_batch_size: int = 64,
+        degradation_config: DegradationConfig | None = None,
+        include_source: bool = False,
+        stroke_gap_prob: float = 0.0,
+        stroke_long_prob: float = 0.5,
+        seed: int | None = None,
     ) -> None:
         self.teacher = teacher.cpu().eval()
         self.image_paths = list(image_paths)
@@ -164,8 +240,18 @@ class Pass1TeacherCache:
         self.target = int(target)
         self.clean_teacher_prob = float(clean_teacher_prob)
         self.tile_batch_size = int(tile_batch_size)
-        self.degrader = DegradationPipeline(DegradationConfig(profile="pseudo_pixelart_v2"))
+        self.include_source = bool(include_source)
+        self.stroke_gap_prob = float(stroke_gap_prob)
+        self.stroke_long_prob = float(stroke_long_prob)
+        self._rng = np.random.default_rng(seed)
+        self.degrader = DegradationPipeline(
+            degradation_config
+            if degradation_config is not None
+            else DegradationConfig(profile="pseudo_pixelart_v2")
+        )
         self._entries: dict[Path, tuple[np.ndarray, GlobalCanvasPalette]] = {}
+        self._selective_entries: dict[Path, SelectiveTeacherEntry] = {}
+        self._stroke_stats: Counter[str] = Counter()
         self._shard_cursor = 0
 
     def __len__(self) -> int:
@@ -174,18 +260,61 @@ class Pass1TeacherCache:
     def get(self, path: Path) -> tuple[np.ndarray, GlobalCanvasPalette] | None:
         return self._entries.get(path)
 
+    def get_selective_entry(self, path: Path) -> SelectiveTeacherEntry | None:
+        return self._selective_entries.get(path)
+
+    def stroke_report(self) -> dict[str, int]:
+        """Return cumulative event-normalized stroke-gap statistics across rendered works."""
+        return {k: int(v) for k, v in sorted(self._stroke_stats.items())}
+
+    def _maybe_inject_stroke_gaps(
+        self, clean_u8: np.ndarray, visible_u8: np.ndarray, source_u8: np.ndarray
+    ) -> np.ndarray:
+        if self.stroke_gap_prob <= 0.0 or self._rng.random() >= self.stroke_gap_prob:
+            return source_u8
+        is_long = bool(self._rng.random() < self.stroke_long_prob)
+        lengths = (3, 4, 5) if is_long else (1, 2)
+        self._stroke_stats["gap_attempts"] += 1
+        self._stroke_stats["long_gap_attempts" if is_long else "short_gap_attempts"] += 1
+        changed, events = corrupt_strokes(
+            clean_u8,
+            visible_u8.astype(bool),
+            bridge=False,
+            rng=self._rng,
+            source=source_u8,
+            lengths=lengths,
+            limit=3,
+        )
+        if not events:
+            return source_u8
+        self._stroke_stats["works_with_gaps"] += 1
+        self._stroke_stats["gap_events_total"] += len(events)
+        for ev in events:
+            self._stroke_stats["long_gap_events" if ev.length >= 3 else "short_gap_events"] += 1
+            self._stroke_stats[f"gap_{ev.kind}_events"] += 1
+            self._stroke_stats[f"gap_{ev.length}px_events"] += 1
+            self._stroke_stats["gap_pixels_total"] += int(ev.length)
+        return np.ascontiguousarray(changed, dtype=np.uint8)
+
     def _render_one(
         self,
         path: Path,
         device: torch.device,
         amp_dtype: torch.dtype | None,
-    ) -> tuple[np.ndarray, GlobalCanvasPalette]:
-        clean_u8 = _load_clean_work_rgb(path)
+    ) -> tuple[tuple[np.ndarray, GlobalCanvasPalette], SelectiveTeacherEntry | None]:
+        clean_u8, visible_u8, target_pal = _load_clean_work_full(path)
+        self._stroke_stats["works_rendered"] += 1
         if random.random() < self.clean_teacher_prob:
-            source_u8 = clean_u8
+            source_u8 = clean_u8.copy()
+            self._stroke_stats["clean_works"] += 1
         else:
             degraded_img = self.degrader.apply(Image.fromarray(clean_u8, mode="RGB"))
             source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
+            self._stroke_stats["degraded_works"] += 1
+
+        if self.stroke_gap_prob > 0.0:
+            source_u8 = self._maybe_inject_stroke_gaps(clean_u8, visible_u8, source_u8)
+
         pass1_u8 = infer_pass1_canvas_u8(
             self.teacher,
             source_u8,
@@ -195,8 +324,19 @@ class Pass1TeacherCache:
             batch_size=self.tile_batch_size,
             amp_dtype=amp_dtype,
         )
+        # Candidate global palette is extracted strictly from F_raw (`pass1_u8`), never target.
         global_pal = extract_global_canvas_palette(pass1_u8)
-        return pass1_u8, global_pal
+        pair = (pass1_u8, global_pal)
+        if not self.include_source:
+            return pair, None
+        entry = SelectiveTeacherEntry(
+            source_u8=source_u8,
+            pass1_u8=pass1_u8,
+            global_palette=global_pal,
+            visible_u8=visible_u8,
+            target_palette_f32=target_pal,
+        )
+        return pair, entry
 
     def populate_all(
         self,
@@ -210,7 +350,10 @@ class Pass1TeacherCache:
         self.teacher.to(device).eval()
         try:
             for path in self.image_paths:
-                self._entries[path] = self._render_one(path, device, amp_dtype)
+                pair, entry = self._render_one(path, device, amp_dtype)
+                self._entries[path] = pair
+                if entry is not None:
+                    self._selective_entries[path] = entry
         finally:
             self.teacher.to("cpu")
             if device.type == "cuda":
@@ -235,7 +378,10 @@ class Pass1TeacherCache:
         try:
             for idx in indices:
                 path = self.image_paths[idx]
-                self._entries[path] = self._render_one(path, device, amp_dtype)
+                pair, entry = self._render_one(path, device, amp_dtype)
+                self._entries[path] = pair
+                if entry is not None:
+                    self._selective_entries[path] = entry
         finally:
             self.teacher.to("cpu")
             if device.type == "cuda":

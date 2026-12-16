@@ -13,9 +13,10 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from ..config import Config, DataLoaderConfig, TrainingConfig
-from ..data.dataset import PixelartDataset
+from ..data.dataset import PixelartDataset, collate_selective_refiner_batch
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
+from ..models.selective_refiner import SelectiveRefinerLoss
 from .strokes import StrokeTrial
 from .structural_loss import (
     CraftFlatCoherentLoss,
@@ -43,6 +44,7 @@ EXACT_SETTLED_PRESERVATION_WEIGHT = 0.25
 TEACHER_REFRESH_EVERY_N_EPOCHS = 4
 UNIFIED_STEM_AUX_WEIGHT = 0.15
 UNIFIED_CONTOUR_AUX_WEIGHT = 0.02
+SELECTIVE_STROKE_GAP_PROB = 0.35
 
 
 def cosine_lr(training: TrainingConfig, epoch: int) -> float:
@@ -114,6 +116,11 @@ def _build_dataloader(
         and not has_refreshing_teacher
     )
     prefetch = getattr(dataloader_cfg, "prefetch_factor", 4) if use_workers else None
+    collate_fn = (
+        collate_selective_refiner_batch
+        if getattr(dataset, "_selective_refiner_mode", False)
+        else None
+    )
     loader = DataLoader(
         dataset,
         batch_size=dataloader_cfg.batch_size,
@@ -122,6 +129,7 @@ def _build_dataloader(
         pin_memory=pin_memory,
         persistent_workers=persistent,
         prefetch_factor=prefetch,
+        collate_fn=collate_fn,
     )
     return loader, pin_memory
 
@@ -325,35 +333,29 @@ def _restore_training_state(
     return epoch + 1
 
 
+_STRUCTURAL_LOSS_CLASSES: dict[str, type[StructuralPixelartLoss]] = {
+    "structural_v1": StructuralPixelartLoss,
+    "structural_v2": HybridStructuralPixelartLoss,
+    "structural_v3": CraftStructuralPixelartLoss,
+    "structural_v4": CraftFlatCoherentLoss,
+    "structural_v5": PaletteRefinerLoss,
+    "structural_v6": UnifiedContourArtLoss,
+    "structural_v7": UnifiedArtDitherLoss,
+}
+
+
 def _build_criterion(
     config: Config, device: torch.device
 ) -> tuple[nn.Module, StructuralPixelartLoss | None]:
     if config.model.head_type != "rgb":
         return nn.CrossEntropyLoss(), None
-    if config.training.loss == "structural_v1":
-        structural = StructuralPixelartLoss().to(device)
+    structural_cls = _STRUCTURAL_LOSS_CLASSES.get(config.training.loss)
+    if structural_cls is not None:
+        structural = structural_cls().to(device)
         return structural, structural
-    if config.training.loss == "structural_v2":
-        structural = HybridStructuralPixelartLoss().to(device)
-        return structural, structural
-    if config.training.loss == "structural_v3":
-        structural = CraftStructuralPixelartLoss().to(device)
-        return structural, structural
-    if config.training.loss == "structural_v4":
-        structural = CraftFlatCoherentLoss().to(device)
-        return structural, structural
-    if config.training.loss == "structural_v5":
-        structural = PaletteRefinerLoss().to(device)
-        return structural, structural
-    if config.training.loss == "structural_v6":
-        structural = UnifiedContourArtLoss().to(device)
-        return structural, structural
-    if config.training.loss == "structural_v7":
-        structural = UnifiedArtDitherLoss().to(device)
-        return structural, structural
-    if config.training.loss == "l1":
-        return nn.L1Loss(), None
-    return nn.MSELoss(), None
+    if config.training.loss == "selective_refiner_v1":
+        return SelectiveRefinerLoss().to(device), None
+    return nn.L1Loss() if config.training.loss == "l1" else nn.MSELoss(), None
 
 
 @dataclass
@@ -638,6 +640,111 @@ def _unpack_training_batch(batch, trial, device, non_blocking):
         return inputs, targets, palettes.to(device, non_blocking=non_blocking)
     inputs, targets = batch
     return inputs, targets, None
+
+
+def _run_selective_refiner_step(
+    model: nn.Module,
+    trainable_params: list[nn.Parameter],
+    batch: dict[str, torch.Tensor],
+    optimizer: torch.optim.Optimizer,
+    criterion: SelectiveRefinerLoss,
+    device: torch.device,
+    *,
+    amp_dtype: torch.dtype | None,
+    use_amp: bool,
+    scaler: torch.amp.GradScaler | None,
+    non_blocking: bool,
+    max_grad_norm: float | None,
+    comp_sums: dict[str, float],
+) -> tuple[float, float, bool]:
+    f_raw = batch["f_raw"].to(device, non_blocking=non_blocking)
+    source_rgb = batch["source_rgb"].to(device, non_blocking=non_blocking)
+    visible_full = batch["visible_full"].to(device, non_blocking=non_blocking)
+    visible_target = batch["visible_target"].to(device, non_blocking=non_blocking)
+    targets = batch["target_rgb"].to(device, non_blocking=non_blocking)
+    cand_pal = batch["candidate_palette"].to(device, non_blocking=non_blocking)
+    target_pal = batch["target_palette"].to(device, non_blocking=non_blocking)
+    th, tw = targets.shape[-2:]
+    _, _, in_h, in_w = f_raw.shape
+    in_hs, in_ws = (in_h - th) // 2, (in_w - tw) // 2
+
+    optimizer.zero_grad(set_to_none=True)
+    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        composed_rgb, edit_logits, proposed_rgb = model.forward_train_aux(
+            f_raw,
+            source_rgb=source_rgb,
+            visible_mask=visible_full,
+            polish_strength=1.0,
+            palette=cand_pal,
+            hard_gate=False,
+        )
+    composed_c = composed_rgb[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
+    logits_c = edit_logits[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
+    proposed_c = proposed_rgb[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
+    f_raw_c = f_raw[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
+    loss, batch_comps = criterion(
+        composed_c,
+        logits_c,
+        proposed_c,
+        f_raw_c,
+        targets,
+        visible_mask=visible_target,
+        target_palette=target_pal,
+    )
+    for k, v in batch_comps.items():
+        comp_sums[k] = comp_sums.get(k, 0.0) + v
+    norm, skipped = _backward_and_step(
+        loss, trainable_params, optimizer, scaler, max_grad_norm=max_grad_norm
+    )
+    return float(loss.item()), norm, skipped
+
+
+def _run_selective_refiner_epoch(
+    model: nn.Module,
+    trainable_params: list[nn.Parameter],
+    dataloader: DataLoader,
+    optimizer: torch.optim.Optimizer,
+    criterion: SelectiveRefinerLoss,
+    device: torch.device,
+    epoch_desc: str,
+    log_every_n_steps: int,
+    *,
+    amp_dtype: torch.dtype | None = None,
+    scaler: torch.amp.GradScaler | None = None,
+    non_blocking: bool = False,
+    max_grad_norm: float | None = 1.0,
+) -> tuple[float, dict[str, float] | None, _EpochGradients]:
+    model.train()
+    gradients = _EpochGradients()
+    total_loss = 0.0
+    comp_sums: dict[str, float] = {}
+    use_amp = amp_dtype is not None
+    progress_bar = tqdm(dataloader, total=len(dataloader), desc=epoch_desc)
+    for i, batch in enumerate(progress_bar):
+        batch_loss, norm, skipped = _run_selective_refiner_step(
+            model,
+            trainable_params,
+            batch,
+            optimizer,
+            criterion,
+            device,
+            amp_dtype=amp_dtype,
+            use_amp=use_amp,
+            scaler=scaler,
+            non_blocking=non_blocking,
+            max_grad_norm=max_grad_norm,
+            comp_sums=comp_sums,
+        )
+        gradients.record(norm, skipped)
+        total_loss += batch_loss
+        if (i + 1) % log_every_n_steps == 0:
+            progress_bar.set_postfix(
+                loss=batch_loss, grad_norm=norm, skipped=len(gradients.skipped_steps)
+            )
+    steps = len(dataloader)
+    avg_loss = float(total_loss / steps)
+    avg_comps = {k: float(v / steps) for k, v in comp_sums.items()} if comp_sums else None
+    return avg_loss, avg_comps, gradients
 
 
 def _run_epoch(
@@ -984,11 +1091,18 @@ def _prepare_model_and_params(
                 default_input_size=config.dataset.input_size,
                 default_target_size=config.dataset.target_size,
             )
+            is_selective = (
+                canonical_model_name(config.model.name) == "selective_multiscale_refiner_cnn"
+            )
             teacher_cache = Pass1TeacherCache(
                 teacher,
                 [],
                 window=t_win,
                 target=t_tgt,
+                degradation_config=config.degradation if is_selective else None,
+                include_source=is_selective,
+                stroke_gap_prob=SELECTIVE_STROKE_GAP_PROB if is_selective else 0.0,
+                seed=config.training.seed,
             )
         else:
             del peek_init
@@ -1021,21 +1135,34 @@ def _attach_teacher_cache_to_dataset(
     device: torch.device,
     amp_dtype: torch.dtype | None,
 ) -> Pass1TeacherCache | None:
+    is_selective = canonical_model_name(config.model.name) == "selective_multiscale_refiner_cnn"
     if teacher_cache is None and teacher_from is not None:
         teacher, t_win, t_tgt = load_pass1_teacher(
             teacher_from,
             default_input_size=config.dataset.input_size,
             default_target_size=config.dataset.target_size,
         )
-        teacher_cache = Pass1TeacherCache(teacher, [], window=t_win, target=t_tgt)
-    if getattr(model, "uses_global_canvas_palette", False):
+        teacher_cache = Pass1TeacherCache(
+            teacher,
+            [],
+            window=t_win,
+            target=t_tgt,
+            degradation_config=config.degradation if is_selective else None,
+            include_source=is_selective,
+            stroke_gap_prob=SELECTIVE_STROKE_GAP_PROB if is_selective else 0.0,
+            seed=config.training.seed,
+        )
+    if is_selective:
+        dataset.enable_selective_refiner(palette_size=int(getattr(model, "palette_size", 64)))
+    elif getattr(model, "uses_global_canvas_palette", False):
         dataset.enable_candidate_palette(palette_size=int(getattr(model, "palette_size", 64)))
     if teacher_cache is not None:
         teacher_cache.image_paths = list(dataset.image_paths)
         print(f"Populating Pass-1 teacher cache across {len(teacher_cache.image_paths)} work(s)...")
         t_cache0 = time.perf_counter()
         teacher_cache.populate_all(device, amp_dtype=amp_dtype)
-        dataset.set_pass1_teacher_cache(teacher_cache, real_mix_prob=0.38)
+        mix_prob = 1.0 if is_selective else 0.38
+        dataset.set_pass1_teacher_cache(teacher_cache, real_mix_prob=mix_prob)
         print(
             f"Pass-1 teacher cache ready ({len(teacher_cache)} work(s) in "
             f"{time.perf_counter() - t_cache0:.2f}s)."
@@ -1149,26 +1276,42 @@ def train_loop(
             if stroke_arm
             else None
         )
-        avg_loss, avg_comps, gradients = _run_epoch(
-            model,
-            trainable_params,
-            dataloader,
-            optimizer,
-            criterion,
-            structural_criterion,
-            device,
-            f"Epoch {epoch + 1}/{config.training.epochs}",
-            config.training.log_every_n_steps,
-            amp_dtype=amp_dtype,
-            scaler=scaler,
-            non_blocking=non_blocking,
-            max_grad_norm=max_grad_norm,
-            preservation_weight=config.training.preservation_weight,
-            preservation_ring_mult=config.training.preservation_ring_mult,
-            stroke_trial=trial,
-            stroke_loss_weight=config.training.stroke_loss_weight,
-            stroke_protect_weight=config.training.stroke_protect_weight,
-        )
+        if isinstance(criterion, SelectiveRefinerLoss):
+            avg_loss, avg_comps, gradients = _run_selective_refiner_epoch(
+                model,
+                trainable_params,
+                dataloader,
+                optimizer,
+                criterion,
+                device,
+                f"Epoch {epoch + 1}/{config.training.epochs}",
+                config.training.log_every_n_steps,
+                amp_dtype=amp_dtype,
+                scaler=scaler,
+                non_blocking=non_blocking,
+                max_grad_norm=max_grad_norm,
+            )
+        else:
+            avg_loss, avg_comps, gradients = _run_epoch(
+                model,
+                trainable_params,
+                dataloader,
+                optimizer,
+                criterion,
+                structural_criterion,
+                device,
+                f"Epoch {epoch + 1}/{config.training.epochs}",
+                config.training.log_every_n_steps,
+                amp_dtype=amp_dtype,
+                scaler=scaler,
+                non_blocking=non_blocking,
+                max_grad_norm=max_grad_norm,
+                preservation_weight=config.training.preservation_weight,
+                preservation_ring_mult=config.training.preservation_ring_mult,
+                stroke_trial=trial,
+                stroke_loss_weight=config.training.stroke_loss_weight,
+                stroke_protect_weight=config.training.stroke_protect_weight,
+            )
         _synchronize_if_cuda(device)
         epoch_sec = max(0.0, time.perf_counter() - epoch_t0)
         session_seconds += epoch_sec
@@ -1194,6 +1337,10 @@ def train_loop(
         )
         if trial is not None:
             timing["epoch_history"][-1]["strokes"] = trial.report()
+        if teacher_cache is not None and teacher_cache.include_source:
+            stroke_stats = teacher_cache.stroke_report()
+            timing["teacher_strokes"] = stroke_stats
+            timing["epoch_history"][-1]["teacher_strokes"] = stroke_stats
         print(f"Epoch [{epoch + 1}/{config.training.epochs}] Average Loss: {avg_loss:.4f}")
         stats = timing["last_gradients"]
         print(

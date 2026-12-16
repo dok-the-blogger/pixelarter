@@ -427,3 +427,175 @@ def test_palette_projection_exact_rgb8_tie_breaking_matches_lab() -> None:
     proj_rev, _ = _project_to_palette_batch(rgb, target, target_palette=pal_rev)
     proj_rev_u8 = (proj_rev[0, :, 0, 0] * 255.0).round().to(torch.int32).tolist()
     assert proj_rev_u8 == [82, 39, 30]
+
+
+def test_stage9a_train_config_loads_cleanly() -> None:
+    from pixelarter.config import load_config
+
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "selective_refiner_stage9a_train.yaml"
+    cfg = load_config(str(cfg_path))
+    assert cfg.model.name == "selective_multiscale_refiner_cnn"
+    assert cfg.model.base_channels == 96
+    assert cfg.model.num_blocks == 8
+    assert cfg.dataset.input_size == 128
+    assert cfg.dataset.target_size == 64
+    assert cfg.dataset.art_v4_pool_prob == 0.50
+    assert cfg.dataset.fonts_ui_pool_prob == 0.05
+    assert cfg.training.loss == "selective_refiner_v1"
+    assert cfg.training.epochs == 24
+    assert cfg.training.amp == "bf16"
+    assert cfg.degradation.enabled is True
+    assert cfg.degradation.profile == "unified_art_v2"
+
+
+def test_stage9_pass2_train_loop_and_resume_end_to_end(tmp_path: Path) -> None:
+    import json
+
+    from pixelarter.config import (
+        Config,
+        DataLoaderConfig,
+        DatasetConfig,
+        DegradationConfig,
+        TrainingConfig,
+    )
+    from pixelarter.formats.pixelart import PixelArtImage, save_pixelart
+    from pixelarter.training.loop import LATEST_CHECKPOINT, TRAINING_METRICS_FILE, train_loop
+    from pixelarter.training.teacher_cache import is_pass1_teacher_checkpoint
+
+    # 1. Create two tiny synthetic .pixelart works (one with 1px horizontal/vertical strokes,
+    #    one with transparency) so indexed dataset + stroke corruption + palette padding are tested.
+    data_dir = tmp_path / "works"
+    data_dir.mkdir()
+
+    grid1 = np.zeros((48, 48), dtype=np.uint8)
+    grid1[10, 6:42] = 1  # 1px horizontal stroke
+    grid1[6:42, 24] = 2  # 1px vertical stroke
+    grid1[30:40, 30:40] = 3
+    work1 = PixelArtImage(
+        width=48,
+        height=48,
+        palette_mode="embedded",
+        palette_id=None,
+        palette=["#141820", "#e6d2aa", "#d05040", "#3c78b4"],
+        indices=grid1,
+        transparent_index=None,
+    )
+    save_pixelart(work1, str(data_dir / "strokes.pixelart"))
+
+    grid2 = np.zeros((48, 48), dtype=np.uint8)
+    grid2[8:40, 8:40] = 1
+    grid2[16, 12:36] = 2
+    work2 = PixelArtImage(
+        width=48,
+        height=48,
+        palette_mode="embedded",
+        palette_id=None,
+        palette=["#000000", "#304050", "#f0e0c0"],
+        indices=grid2,
+        transparent_index=0,
+    )
+    save_pixelart(work2, str(data_dir / "sprite.pixelart"))
+
+    # 2. Save a tiny frozen Pass-1 UnifiedPaletteCNN teacher checkpoint.
+    torch.manual_seed(91)
+    teacher_model_cfg = ModelConfig(
+        name="unified_palette_cnn", base_channels=16, num_blocks=2, head_type="rgb"
+    )
+    teacher = build_model(teacher_model_cfg).eval()
+    teacher_ckpt_path = tmp_path / "pass1_teacher.pth"
+    teacher_payload = {
+        "epoch": 0,
+        "model_state_dict": teacher.state_dict(),
+        "config": {
+            "model": {
+                "name": "unified_palette_cnn",
+                "in_channels": 3,
+                "out_channels": 3,
+                "head_type": "rgb",
+                "base_channels": 16,
+                "num_blocks": 2,
+            },
+            "dataset": {"input_size": 32, "target_size": 16},
+        },
+    }
+    assert is_pass1_teacher_checkpoint(teacher_payload, "selective_multiscale_refiner_cnn")
+    torch.save(teacher_payload, teacher_ckpt_path)
+
+    # 3. Train Pass-2 SelectiveMultiScaleRefinerCNN for 2 epochs with frozen Pass-1 via init_from.
+    save_dir = tmp_path / "run_stage9"
+    cfg = Config(
+        dataset=DatasetConfig(
+            data_dir=str(data_dir),
+            input_size=48,
+            target_size=32,
+            epoch_length=4,
+            source_format="pixelart",
+        ),
+        dataloader=DataLoaderConfig(batch_size=2, num_workers=0, pin_memory=False),
+        model=ModelConfig(
+            name="selective_multiscale_refiner_cnn",
+            base_channels=16,
+            num_blocks=2,
+            head_type="rgb",
+        ),
+        training=TrainingConfig(
+            epochs=2,
+            lr=1e-3,
+            device="cpu",
+            save_dir=str(save_dir),
+            log_every_n_steps=1,
+            loss="selective_refiner_v1",
+            seed=8901,
+            lr_schedule="cosine",
+            min_lr=1e-4,
+            lr_decay_start_epoch=1,
+            lr_decay_end_epoch=3,
+            warmup_epochs=0,
+            amp="off",
+        ),
+        degradation=DegradationConfig(enabled=True, profile="unified_art_v2"),
+    )
+
+    train_loop(cfg, init_from=teacher_ckpt_path)
+
+    ckpt_path = save_dir / LATEST_CHECKPOINT
+    metrics_path = save_dir / TRAINING_METRICS_FILE
+    assert ckpt_path.exists()
+    assert metrics_path.exists()
+
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    metrics_json = json.loads(metrics_path.read_text(encoding="utf-8"))
+    assert ckpt["epoch"] == 1
+    assert ckpt["timing"] == metrics_json
+    assert len(metrics_json["epoch_history"]) == 2
+
+    # Pass-1 teacher weights must NEVER be saved inside Pass-2 checkpoint.
+    expected_keys = set(build_model(cfg.model).state_dict().keys())
+    assert set(ckpt["model_state_dict"].keys()) == expected_keys
+
+    last_epoch = metrics_json["epoch_history"][-1]
+    assert "gradients" in last_epoch
+    assert "loss_components" in last_epoch
+    for key in (
+        "loss_gate",
+        "loss_proposal",
+        "loss_composed",
+        "loss_false_edit",
+        "loss_harmful_flip",
+        "f_error_rate",
+        "pred_edit_rate",
+        "helpful_edit_rate",
+        "harmful_edit_rate",
+    ):
+        assert key in last_epoch["loss_components"], f"Missing metric {key}"
+    assert "teacher_strokes" in last_epoch
+    assert last_epoch["teacher_strokes"]["works_rendered"] >= 2
+
+    # 4. Resume for epoch 3 with --teacher-weights (teacher_from).
+    cfg.training.epochs = 3
+    train_loop(cfg, resume_from=ckpt_path, teacher_from=teacher_ckpt_path)
+    ckpt2 = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    metrics_json2 = json.loads(metrics_path.read_text(encoding="utf-8"))
+    assert ckpt2["epoch"] == 2
+    assert ckpt2["timing"] == metrics_json2
+    assert len(metrics_json2["epoch_history"]) == 3
