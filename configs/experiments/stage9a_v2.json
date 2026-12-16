@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "pixelarter_ref": "61c8cfc8c1f2aad523c1b67252914aa421f6203a",
+  "config": "configs/selective_refiner_stage9a_v2_train.yaml",
+  "config_sha256": "ce3a5fdaf4f8a15064c8635ab425e8fa679e25f02ea509ea5d664bada28c1cbe",
+  "parent_sha256": "401f4699f001acc379ac7d33532247c08680bd4c3251b82c5a8470cda8ca52bc",
+  "parent_bytes": 103396685,
+  "epochs": 24,
+  "arms": [
+    {
+      "name": "pass2",
+      "args": [],
+      "output": "run/latest_model.pth"
+    }
+  ],
+  "match": []
+}
