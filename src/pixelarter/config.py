@@ -72,6 +72,7 @@ class ModelConfig:
             "polished_gated_cnn",
             "palette_refiner_cnn",
             "unified_palette_cnn",
+            "selective_multiscale_refiner_cnn",
         ):
             raise ValueError(f"Unknown model name: {self.name!r}")
         if self.base_channels < 1:
@@ -156,6 +157,7 @@ class TrainingConfig:
         "structural_v5",
         "structural_v6",
         "structural_v7",
+        "selective_refiner_v1",
     ] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
@@ -194,6 +196,7 @@ class TrainingConfig:
             "structural_v5",
             "structural_v6",
             "structural_v7",
+            "selective_refiner_v1",
         ):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
