@@ -897,12 +897,9 @@ class LabRunner:
     ) -> BuildStats:
         """Atomically publish `index.html`, `lab-data.js`, and `ai_digest.json`."""
         self.lab_dir.mkdir(parents=True, exist_ok=True)
-        if self.lab_dir.name.startswith("lab-cloud-plan-") and (
-            self.lab_dir / "cloud-preflight.json"
-        ).is_file():
-            from pixelarter.cloud_lab.preflight import publish
-
-            return publish(self, registry)
+        special_stats = self._publish_special_mode(registry)
+        if special_stats is not None:
+            return special_stats
 
         strokes_digest = None
         if paired_ui is None and paired_digest is None and auto_paired:
@@ -967,21 +964,7 @@ class LabRunner:
             "training_curves": curves,
             "cache_stats": stats.__dict__,
         }
-        digest_models: list[dict[str, Any]] = []
-        for m in registry.models:
-            item: dict[str, Any] = {
-                "alias": m.alias,
-                "job_id": m.job_id,
-                "role": m.role,
-                "architecture": m.architecture,
-                "base_channels": m.base_channels,
-                "num_blocks": m.num_blocks,
-                "loss_function": m.loss_function,
-                "epochs": m.epochs,
-            }
-            if m.base_model_alias:
-                item["base_model_alias"] = m.base_model_alias
-            digest_models.append(item)
+        digest_models = self._digest_models(registry)
 
         digest_payload = {
             "schema_version": LAB_DIGEST_SCHEMA_VERSION,
@@ -1032,3 +1015,69 @@ class LabRunner:
 
         digest_payload["curator"] = build(self.lab_dir)
         return template_html if has_bench else template()
+
+    def _publish_special_mode(self, registry: ModelRegistry) -> BuildStats | None:
+        if self.lab_dir.name.startswith("lab-cloud-plan-") and (
+            self.lab_dir / "cloud-preflight.json"
+        ).is_file():
+            from pixelarter.cloud_lab.preflight import publish
+
+            return publish(self, registry)
+        probe_spec = self.lab_dir / "selector_probe.json"
+        if not probe_spec.is_file():
+            return None
+        probe_cfg = json.loads(probe_spec.read_text(encoding="utf-8"))
+        if not probe_cfg.get("probe_only"):
+            return None
+        from pixelarter.lab.selector_probe import selector_probe_report
+
+        probe_result = selector_probe_report(self, registry, probe_spec)
+        now = datetime.now(UTC).isoformat()
+        stats = BuildStats(
+            model_forward_calls=self.model_forward_calls,
+            raw_hits=self.cache.raw_hits,
+            raw_misses=self.cache.raw_misses,
+            proj_hits=self.cache.proj_hits,
+            proj_misses=self.cache.proj_misses,
+        )
+        digest_payload = {
+            "schema_version": LAB_DIGEST_SCHEMA_VERSION,
+            "generated_at": now,
+            "models": [m.to_dict() for m in registry.models],
+            "selector_probe": probe_result,
+            "cache_stats": stats.__dict__,
+        }
+        data_js = (
+            "window.__PIXELARTER_LAB_DATA__ = "
+            + json.dumps(digest_payload, ensure_ascii=False, separators=(",", ":")).replace(
+                "<", "\u003c"
+            )
+            + ";\n"
+        )
+        atomic_write_text(self.lab_dir / "lab-data.js", data_js)
+        atomic_write_json(self.lab_dir / "ai_digest.json", digest_payload)
+        atomic_write_text(
+            self.lab_dir / "index.html",
+            "<!doctype html><meta charset=utf-8><title>Stage 9A Selector Probe</title>"
+            "<pre>See ai_digest.json and selector_probe_result.json</pre>\n",
+        )
+        return stats
+
+    @staticmethod
+    def _digest_models(registry: ModelRegistry) -> list[dict[str, Any]]:
+        digest_models: list[dict[str, Any]] = []
+        for m in registry.models:
+            item: dict[str, Any] = {
+                "alias": m.alias,
+                "job_id": m.job_id,
+                "role": m.role,
+                "architecture": m.architecture,
+                "base_channels": m.base_channels,
+                "num_blocks": m.num_blocks,
+                "loss_function": m.loss_function,
+                "epochs": m.epochs,
+            }
+            if m.base_model_alias:
+                item["base_model_alias"] = m.base_model_alias
+            digest_models.append(item)
+        return digest_models
