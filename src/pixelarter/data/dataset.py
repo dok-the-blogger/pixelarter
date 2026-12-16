@@ -338,6 +338,7 @@ class PixelartDataset(Dataset):
                 "target_rgb": sample["target_rgb"],
                 "candidate_palette": sample["candidate_palette"],
                 "target_palette": sample["target_palette"],
+                "sampled_gaps": sample["sampled_gaps"],
             }
         if self.stroke_visibility:
             visible = sample["valid_mask"] & ~sample["transparent_mask"]

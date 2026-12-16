@@ -26,6 +26,7 @@ from pixelarter.palette.registry import get_builtin_palette
 from .corpus import resolve_pixelart_sources_with_pools
 from .degradations import DegradationPipeline, bilinear_round_trip, reflect_coords
 from .single_pixel import choose_replacement_color, sample_replacement_count
+from .strokes import Stroke
 
 SPARSE_REPLACEMENT_PROB = 0.15
 SPARSE_REPLACEMENT_ANCHOR_PROB = 0.75
@@ -103,6 +104,17 @@ def _unique_visible_palette_tuples(
         return ()
     unique = np.unique(vis_pal, axis=0)
     return tuple((int(c[0]), int(c[1]), int(c[2])) for c in unique)
+
+
+def _sampled_gaps(events: tuple[Stroke, ...], ys: np.ndarray, xs: np.ndarray) -> torch.Tensor:
+    """Count full spans including both anchors inside the valid target region only."""
+    counts = [0] * 5
+    if events and ys.size and xs.size:
+        y0, y1, x0, x1 = ys[0], ys[-1], xs[0], xs[-1]
+        for event in events:
+            if all(y0 <= y <= y1 and x0 <= x <= x1 for y, x in event.path()):
+                counts[event.length - 1] += 1
+    return torch.tensor(counts, dtype=torch.int64)
 
 
 def _context_axis(
@@ -497,8 +509,8 @@ class IndexedPixelartDataset(Dataset):
         ys: np.ndarray,
         xs: np.ndarray,
         replacements: list[_PatchReplacement] | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, np.ndarray, torch.Tensor, torch.Tensor]:
-        """Return `(f_raw, source_rgb, vis_full_u8, cand_palette, target_palette_f32)`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, np.ndarray, torch.Tensor, torch.Tensor, tuple[Stroke, ...]]:
+        """Return the paired crop, masks, palettes and diagnostic event coordinates."""
         entry = (
             self._teacher_cache.get_selective_entry(path)
             if (self._teacher_cache is not None and random() < self._teacher_mix_prob)
@@ -520,6 +532,7 @@ class IndexedPixelartDataset(Dataset):
                 vis_full_u8,
                 torch.from_numpy(cand_np),
                 entry.target_palette_f32.clone(),
+                entry.gaps,
             )
 
         full_rgb = work.rgb(work.indices)
@@ -553,7 +566,7 @@ class IndexedPixelartDataset(Dataset):
         )
         target_pal = torch.from_numpy(np.ascontiguousarray(vis_pal)).to(torch.float32).div_(255.0)
         patch_t = _hwc_uint8_to_tensor(patch_u8)
-        return patch_t, patch_t.clone(), vis_full_u8, torch.from_numpy(cand_np), target_pal
+        return patch_t, patch_t.clone(), vis_full_u8, torch.from_numpy(cand_np), target_pal, ()
 
     def _render_input_tensor(
         self,
@@ -625,7 +638,7 @@ class IndexedPixelartDataset(Dataset):
         vis_full_u8: np.ndarray | None = None
         target_palette: torch.Tensor | None = None
         if self._selective_refiner_mode:
-            input_rgb, source_rgb, vis_full_u8, cand_palette, target_palette = (
+            input_rgb, source_rgb, vis_full_u8, cand_palette, target_palette, gaps = (
                 self._render_selective_refiner_patch(chosen_path, work, ys, xs, replacements)
             )
         elif self._return_candidate_palette:
@@ -666,6 +679,9 @@ class IndexedPixelartDataset(Dataset):
             result["visible_full"] = torch.from_numpy(vis_full_u8.astype(np.float32)).unsqueeze(0)
             result["visible_target"] = torch.from_numpy(vis_target).unsqueeze(0)
             result["target_palette"] = target_palette
+            result["sampled_gaps"] = _sampled_gaps(
+                gaps, ys[center][y_valid[center]], xs[center][x_valid[center]]
+            )
         return result
 
 

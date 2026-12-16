@@ -27,7 +27,7 @@ from PIL import Image
 from ..config import DegradationConfig, ModelConfig
 from ..data.degradations import DegradationPipeline
 from ..data.indexed import _decode_work
-from ..data.strokes import corrupt_strokes
+from ..data.strokes import Stroke, corrupt_strokes
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
 from ..models.palette_refiner import GlobalCanvasPalette, extract_global_canvas_palette
@@ -59,6 +59,7 @@ class SelectiveTeacherEntry:
     global_palette: GlobalCanvasPalette
     visible_u8: np.ndarray
     target_palette_f32: torch.Tensor
+    gaps: tuple[Stroke, ...] = ()
 
 
 def _extract_saved_model_dict(checkpoint: dict) -> tuple[dict | None, dict | None]:
@@ -192,11 +193,14 @@ def _load_clean_work_full(path: Path) -> tuple[np.ndarray, np.ndarray, torch.Ten
         clean_u8 = work.rgb(work.indices)
         if work.transparent_index is None:
             visible_u8 = np.ones(work.indices.shape, dtype=np.uint8)
-            vis_pal = work.palette
         else:
             visible_u8 = (work.indices != work.transparent_index).astype(np.uint8)
-            keep = np.arange(len(work.palette)) != work.transparent_index
-            vis_pal = work.palette[keep] if keep.any() else work.palette[:1]
+        # Match Lab: only visible slots actually used, in slot order; duplicates
+        # are equivalent and their first occurrence determines tie-breaking.
+        used = np.unique(work.indices[visible_u8 != 0])
+        vis_pal = work.palette[used] if len(used) else work.palette[:1]
+        _, first = np.unique(vis_pal, axis=0, return_index=True)
+        vis_pal = vis_pal[np.sort(first)]
         target_pal = torch.from_numpy(np.ascontiguousarray(vis_pal)).to(torch.float32).div_(255.0)
         return clean_u8, visible_u8, target_pal
     with Image.open(path) as img:
@@ -269,9 +273,9 @@ class Pass1TeacherCache:
 
     def _maybe_inject_stroke_gaps(
         self, clean_u8: np.ndarray, visible_u8: np.ndarray, source_u8: np.ndarray
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, tuple[Stroke, ...]]:
         if self.stroke_gap_prob <= 0.0 or self._rng.random() >= self.stroke_gap_prob:
-            return source_u8
+            return source_u8, ()
         is_long = bool(self._rng.random() < self.stroke_long_prob)
         lengths = (3, 4, 5) if is_long else (1, 2)
         self._stroke_stats["gap_attempts"] += 1
@@ -286,7 +290,7 @@ class Pass1TeacherCache:
             limit=3,
         )
         if not events:
-            return source_u8
+            return source_u8, ()
         self._stroke_stats["works_with_gaps"] += 1
         self._stroke_stats["gap_events_total"] += len(events)
         for ev in events:
@@ -294,7 +298,7 @@ class Pass1TeacherCache:
             self._stroke_stats[f"gap_{ev.kind}_events"] += 1
             self._stroke_stats[f"gap_{ev.length}px_events"] += 1
             self._stroke_stats["gap_pixels_total"] += int(ev.length)
-        return np.ascontiguousarray(changed, dtype=np.uint8)
+        return np.ascontiguousarray(changed, dtype=np.uint8), tuple(events)
 
     def _render_one(
         self,
@@ -312,8 +316,7 @@ class Pass1TeacherCache:
             source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
             self._stroke_stats["degraded_works"] += 1
 
-        if self.stroke_gap_prob > 0.0:
-            source_u8 = self._maybe_inject_stroke_gaps(clean_u8, visible_u8, source_u8)
+        source_u8, gaps = self._maybe_inject_stroke_gaps(clean_u8, visible_u8, source_u8)
 
         pass1_u8 = infer_pass1_canvas_u8(
             self.teacher,
@@ -335,6 +338,7 @@ class Pass1TeacherCache:
             global_palette=global_pal,
             visible_u8=visible_u8,
             target_palette_f32=target_pal,
+            gaps=gaps,
         )
         return pair, entry
 

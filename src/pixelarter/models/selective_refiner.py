@@ -418,58 +418,44 @@ def _project_to_palette_batch(
     different from `target`.
     """
     b, _, h, w = rgb.shape
-    rgb_f = rgb.float()
-    targ_f = target.float()
-    proj_out = torch.empty_like(rgb_f)
-    wrong_dist_out = torch.empty((b, 1, h, w), device=rgb.device, dtype=torch.float32)
+    if target_palette is None:
+        # The trainer supplies full, ordered work palettes. This fallback is for callers
+        # that only have a target tensor and preserves packed-RGB ordering.
+        palettes = []
+        for sample in target.float():
+            t = (sample.clamp(0, 1) * 255).round().int()
+            keys = torch.unique(((t[0] << 16) | (t[1] << 8) | t[2]).flatten())
+            palettes.append(torch.stack((keys >> 16, (keys >> 8) & 255, keys & 255), -1).float() / 255)
+        target_palette = nn.utils.rnn.pad_sequence(palettes, batch_first=True, padding_value=-1)
+    pal = target_palette.to(device=rgb.device, dtype=torch.float32)
+    if pal.ndim == 2:
+        pal = pal.unsqueeze(0).expand(b, -1, -1)
+    if pal.ndim != 3 or pal.shape[0] != b or pal.shape[1] == 0 or pal.shape[2] != 3:
+        raise ValueError("Expected a nonempty RGB palette per sample")
+    # Keep padded slots in place, without boolean indexing or per-sample CUDA sync.
+    valid = (pal >= 0).all(-1).unsqueeze(1)
+    pal8 = (pal.clamp(0, 1) * 255).round().int()
+    pixels = rgb.float().flatten(2).transpose(1, 2)
+    pix8 = (pixels.clamp(0, 1) * 255).round().int()
+    targ8 = (target.float().clamp(0, 1) * 255).round().int().flatten(2).transpose(1, 2)
+    proj = torch.empty_like(pixels)
+    wrong = torch.empty((b, h * w), device=rgb.device, dtype=torch.float32)
+    # Bound the total number of comparisons across the batch, including padded slots.
+    chunk = max(1, 1_048_576 // (b * pal.shape[1]))
+    for start in range(0, h * w, chunk):
+        sl = slice(start, start + chunk)
+        delta = pix8[:, sl, None, :] - pal8[:, None, :, :]
+        d2 = (delta * delta).sum(-1, dtype=torch.int32)
+        # Max valid squared RGB8 distance is 195075. First index wins all ties.
+        nearest = d2.masked_fill(~valid, 195076).argmin(-1)
+        proj[:, sl] = pal8.gather(1, nearest[..., None].expand(-1, -1, 3)).float() / 255
+        # The margin, unlike the edit decision, uses unrounded distances.
+        diff = pixels[:, sl, None, :] - pal[:, None, :, :]
+        equal = (targ8[:, sl, None, :] == pal8[:, None, :, :]).all(-1)
+        mw = (diff * diff).sum(-1).masked_fill(equal | ~valid, float("inf")).amin(-1)
+        wrong[:, sl] = torch.where(torch.isfinite(mw), mw, torch.ones_like(mw))
+    return proj.transpose(1, 2).reshape(b, 3, h, w), wrong.view(b, 1, h, w)
 
-    for i in range(b):
-        if target_palette is not None:
-            pal = (
-                target_palette.to(device=rgb.device, dtype=torch.float32)
-                if target_palette.ndim == 2
-                else target_palette[i].to(device=rgb.device, dtype=torch.float32)
-            )
-            # Filter out padded negative entries if caller padded variable-length palettes.
-            valid = (pal >= 0.0).all(dim=-1)
-            pal = pal[valid] if valid.any() else pal[:1]
-        else:
-            # Quantize target to 8-bit levels so unique() yields exact pixel-art palette entries.
-            t_u8 = (targ_f[i].clamp(0.0, 1.0) * 255.0).round().to(torch.int32)
-            packed = (t_u8[0] << 16) | (t_u8[1] << 8) | t_u8[2]
-            uniq = torch.unique(packed.reshape(-1))
-            pal = torch.stack(
-                ((uniq >> 16) & 255, (uniq >> 8) & 255, uniq & 255), dim=-1
-            ).float() / 255.0
-
-        # Exact int32 RGB8 nearest-palette projection matching Lab's tie-breaking order
-        # (first palette index wins on exact d² ties; no float cdist/matmul rounding drift).
-        pal_i32 = (pal.clamp(0.0, 1.0) * 255.0).round().to(torch.int32)  # (P, 3)
-        pix_i32 = (rgb_f[i].clamp(0.0, 1.0) * 255.0).round().to(torch.int32).permute(1, 2, 0).reshape(-1, 3)
-        t_pix_i32 = (targ_f[i].clamp(0.0, 1.0) * 255.0).round().to(torch.int32).permute(1, 2, 0).reshape(-1, 3)
-        pix_f = rgb_f[i].permute(1, 2, 0).reshape(-1, 3)
-        n_pix = pix_i32.shape[0]
-        nearest_idx = torch.empty(n_pix, device=rgb.device, dtype=torch.long)
-        min_wrong = torch.empty(n_pix, device=rgb.device, dtype=torch.float32)
-        chunk_size = 512
-        for start in range(0, n_pix, chunk_size):
-            end = min(start + chunk_size, n_pix)
-            diff_i32 = pix_i32[start:end].unsqueeze(1) - pal_i32.unsqueeze(0)  # (C, P, 3)
-            dist2_i32 = (diff_i32 * diff_i32).sum(dim=-1)  # (C, P) exact int32
-            nearest_idx[start:end] = dist2_i32.argmin(dim=-1)
-
-            # Continuous squared distance to nearest palette color != target (for margin penalty).
-            diff_f = pix_f[start:end].unsqueeze(1) - pal.unsqueeze(0)
-            dist2_f = (diff_f * diff_f).sum(dim=-1)
-            is_target_color = (t_pix_i32[start:end].unsqueeze(1) == pal_i32.unsqueeze(0)).all(dim=-1)
-            dist2_wrong = dist2_f.masked_fill(is_target_color, float("inf"))
-            mw = dist2_wrong.amin(dim=-1)
-            min_wrong[start:end] = torch.where(torch.isfinite(mw), mw, torch.full_like(mw, 1.0))
-
-        proj_out[i] = (pal_i32[nearest_idx].float() / 255.0).reshape(h, w, 3).permute(2, 0, 1)
-        wrong_dist_out[i, 0] = min_wrong.reshape(h, w)
-
-    return proj_out, wrong_dist_out
 
 
 class SelectiveRefinerLoss(nn.Module):
@@ -597,10 +583,15 @@ class SelectiveRefinerLoss(nn.Module):
         )
 
         with torch.no_grad():
-            edit_prob = torch.sigmoid(edit_logits.float())
+            # The loss uses a soft mixture for gradients. Report edits only when the
+            # deployed 0.5 gate would commit them at Stage 9A's full polish strength.
+            accepted = (torch.sigmoid(edit_logits.float()) >= 0.5) & (vis > 0)
+            base = f_raw.float()
+            proposal = (base + (proposed_rgb.float() - base)).clamp(0, 1)
+            decision_rgb = torch.where(accepted, proposal, base)
             if self.use_palette_projection:
                 out_proj, _ = _project_to_palette_batch(
-                    composed_rgb, target, target_palette=target_palette
+                    decision_rgb, target, target_palette=target_palette
                 )
                 out_wrong = (
                     (out_proj - target_q).abs().amax(dim=1, keepdim=True)
@@ -608,7 +599,7 @@ class SelectiveRefinerLoss(nn.Module):
                 ).float() * vis
             else:
                 out_wrong = (
-                    (composed_rgb.float() - target.float()).abs().amax(dim=1, keepdim=True)
+                    (decision_rgb - target.float()).abs().amax(dim=1, keepdim=True)
                     > self.residual_error_eps
                 ).float() * vis
             helpful = (is_f_wrong * (1.0 - out_wrong)).sum()
@@ -621,7 +612,7 @@ class SelectiveRefinerLoss(nn.Module):
                 "loss_false_edit": float(loss_false_edit.item()),
                 "loss_harmful_flip": float(loss_harmful_flip.item()),
                 "f_error_rate": float((is_f_wrong.sum() / vis_denom).item()),
-                "pred_edit_rate": float((((edit_prob >= 0.5).float() * vis).sum() / vis_denom).item()),
+                "pred_edit_rate": float((accepted.sum() / vis_denom).item()),
                 "helpful_edit_rate": float((helpful / vis_denom).item()),
                 "harmful_edit_rate": float((harmful / vis_denom).item()),
             }
