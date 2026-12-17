@@ -160,6 +160,7 @@ class TrainingConfig:
         "selective_refiner_v1",
         "selective_refiner_v2",
         "selective_refiner_v3",
+        "selective_refiner_v4",
     ] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
@@ -201,6 +202,7 @@ class TrainingConfig:
             "selective_refiner_v1",
             "selective_refiner_v2",
             "selective_refiner_v3",
+            "selective_refiner_v4",
         ):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
@@ -288,6 +290,7 @@ class DegradationConfig:
         "pass2_palette_v3",
         "unified_art_v1",
         "unified_art_v2",
+        "unified_art_v3",
     ] = "baseline"
 
     def __post_init__(self):
@@ -308,6 +311,7 @@ class DegradationConfig:
             "pass2_palette_v3",
             "unified_art_v1",
             "unified_art_v2",
+            "unified_art_v3",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 

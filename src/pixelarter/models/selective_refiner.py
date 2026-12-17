@@ -735,6 +735,8 @@ class SelectiveRefinerLoss(nn.Module):
         gap_focal_boost: float = 0.0,
         auth1px_proposal_weight: float = 0.0,
         auth1px_gate_weight: float = 0.0,
+        chord_protect_weight: float = 0.0,
+        tip_protect_weight: float = 0.0,
     ):
         super().__init__()
         self.residual_error_eps = float(residual_error_eps)
@@ -757,6 +759,8 @@ class SelectiveRefinerLoss(nn.Module):
         self.gap_focal_boost = float(gap_focal_boost)
         self.auth1px_proposal_weight = float(auth1px_proposal_weight)
         self.auth1px_gate_weight = float(auth1px_gate_weight)
+        self.chord_protect_weight = float(chord_protect_weight)
+        self.tip_protect_weight = float(tip_protect_weight)
 
     @classmethod
     def v2(cls) -> SelectiveRefinerLoss:
@@ -792,6 +796,26 @@ class SelectiveRefinerLoss(nn.Module):
             auth1px_gate_weight=1.0,
         )
 
+    @classmethod
+    def v4(cls) -> SelectiveRefinerLoss:
+        """Construct Stage 9D loss adding explicit arc-chord and free-line-tip gate protection."""
+        return cls(
+            false_edit_weight=5.0,
+            miss_edit_weight=2.5,
+            gap_proposal_weight=1.75,
+            coarse_proposal_weight=0.85,
+            right_proposal_weight=0.35,
+            gap_gate_weight=1.25,
+            gap_focal_boost=3.0,
+            opening_protect_weight=1.35,
+            false_gate_margin=0.12,
+            false_gate_margin_weight=50.0,
+            auth1px_proposal_weight=1.25,
+            auth1px_gate_weight=1.0,
+            chord_protect_weight=1.75,
+            tip_protect_weight=1.35,
+        )
+
     def _rgb_oklab_error_map(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         l1 = (pred.float() - target.float()).abs().mean(dim=1, keepdim=True)
         if self.oklab_weight <= 0.0:
@@ -823,7 +847,9 @@ class SelectiveRefinerLoss(nn.Module):
         gap_err: torch.Tensor,
         prot_right: torch.Tensor,
         auth1px_err: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        chord_right: torch.Tensor | None = None,
+        tip_right: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         logits_f = edit_logits.float()
         bce_map = F.binary_cross_entropy_with_logits(logits_f, is_f_wrong, reduction="none")
         gate_weights = self.false_edit_weight * is_f_right + self.miss_edit_weight * is_f_wrong
@@ -849,12 +875,39 @@ class SelectiveRefinerLoss(nn.Module):
         if self.opening_protect_weight > 0.0 and prot_right.sum().item() > 0.0:
             loss_gate_prot = (bce_map * prot_right).sum() / prot_right.sum().clamp_min(1.0)
             loss_gate = loss_gate + self.opening_protect_weight * loss_gate_prot
+        loss_gate_chord = zero
+        loss_gate_tip = zero
+        probs_f = torch.sigmoid(logits_f)
+        if (
+            self.chord_protect_weight > 0.0
+            and chord_right is not None
+            and chord_right.sum().item() > 0.0
+        ):
+            chord_denom = chord_right.sum().clamp_min(1.0)
+            chord_bce = (bce_map * chord_right).sum() / chord_denom
+            chord_excess = (
+                (F.relu(probs_f - self.false_gate_margin) ** 2) * chord_right
+            ).sum() / chord_denom
+            loss_gate_chord = chord_bce + 10.0 * chord_excess
+            loss_gate = loss_gate + self.chord_protect_weight * loss_gate_chord
+        if (
+            self.tip_protect_weight > 0.0
+            and tip_right is not None
+            and tip_right.sum().item() > 0.0
+        ):
+            tip_denom = tip_right.sum().clamp_min(1.0)
+            tip_bce = (bce_map * tip_right).sum() / tip_denom
+            tip_excess = (
+                (F.relu(probs_f - self.false_gate_margin) ** 2) * tip_right
+            ).sum() / tip_denom
+            loss_gate_tip = tip_bce + 10.0 * tip_excess
+            loss_gate = loss_gate + self.tip_protect_weight * loss_gate_tip
         if self.false_gate_margin_weight > 0.0 and is_f_right.sum().item() > 0.0:
-            excess = (F.relu(torch.sigmoid(logits_f) - self.false_gate_margin) ** 2) * is_f_right
+            excess = (F.relu(probs_f - self.false_gate_margin) ** 2) * is_f_right
             loss_gate = loss_gate + self.false_gate_margin_weight * (
                 excess.sum() / is_f_right.sum().clamp_min(1.0)
             )
-        return loss_gate, loss_gate_gap, loss_gate_prot
+        return loss_gate, loss_gate_gap, loss_gate_prot, loss_gate_chord, loss_gate_tip
 
     def _compute_proposal_loss(
         self,
@@ -910,6 +963,8 @@ class SelectiveRefinerLoss(nn.Module):
         coarse_rgb: torch.Tensor | None = None,
         gap_mask: torch.Tensor | None = None,
         opening_mask: torch.Tensor | None = None,
+        chord_mask: torch.Tensor | None = None,
+        tip_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         b, _, h, w = edit_logits.shape
         if visible_mask is None:
@@ -919,6 +974,18 @@ class SelectiveRefinerLoss(nn.Module):
 
         gap_m = self._validate_spatial_mask(gap_mask, (b, 1, h, w), edit_logits.device, "gap_mask") * vis
         open_m = self._validate_spatial_mask(opening_mask, (b, 1, h, w), edit_logits.device, "opening_mask") * vis
+        chord_m = (
+            self._validate_spatial_mask(chord_mask, (b, 1, h, w), edit_logits.device, "chord_mask")
+            * vis
+            if chord_mask is not None
+            else None
+        )
+        tip_m = (
+            self._validate_spatial_mask(tip_mask, (b, 1, h, w), edit_logits.device, "tip_mask")
+            * vis
+            if tip_mask is not None
+            else None
+        )
 
         vis_denom = vis.sum().clamp_min(1.0)
         with torch.no_grad():
@@ -943,8 +1010,23 @@ class SelectiveRefinerLoss(nn.Module):
             else:
                 auth1px_err = None
 
-        loss_gate, loss_gate_gap, loss_gate_prot = self._compute_gate_loss(
-            edit_logits, is_f_wrong, is_f_right, gap_err, prot_right, auth1px_err=auth1px_err
+        chord_right = chord_m * is_f_right if chord_m is not None else None
+        tip_right = tip_m * is_f_right if tip_m is not None else None
+        (
+            loss_gate,
+            loss_gate_gap,
+            loss_gate_prot,
+            loss_gate_chord,
+            loss_gate_tip,
+        ) = self._compute_gate_loss(
+            edit_logits,
+            is_f_wrong,
+            is_f_right,
+            gap_err,
+            prot_right,
+            auth1px_err=auth1px_err,
+            chord_right=chord_right,
+            tip_right=tip_right,
         )
         loss_proposal, loss_prop_gap = self._compute_proposal_loss(
             proposed_rgb,
@@ -1055,6 +1137,32 @@ class SelectiveRefinerLoss(nn.Module):
                         ),
                     }
                     if auth1px_err is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "loss_gate_chord": float(loss_gate_chord.item()),
+                        "chord_false_edit_rate": (
+                            float((chord_right * accepted.float()).sum().item())
+                            / float(chord_right.sum().item())
+                            if chord_right is not None and chord_right.sum().item() > 0
+                            else 0.0
+                        ),
+                    }
+                    if self.chord_protect_weight > 0.0
+                    else {}
+                ),
+                **(
+                    {
+                        "loss_gate_tip": float(loss_gate_tip.item()),
+                        "tip_false_edit_rate": (
+                            float((tip_right * accepted.float()).sum().item())
+                            / float(tip_right.sum().item())
+                            if tip_right is not None and tip_right.sum().item() > 0
+                            else 0.0
+                        ),
+                    }
+                    if self.tip_protect_weight > 0.0
                     else {}
                 ),
             }

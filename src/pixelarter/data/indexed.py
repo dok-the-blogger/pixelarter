@@ -26,7 +26,7 @@ from pixelarter.palette.registry import get_builtin_palette
 from .corpus import resolve_pixelart_sources_with_pools
 from .degradations import DegradationPipeline, bilinear_round_trip, reflect_coords
 from .single_pixel import choose_replacement_color, sample_replacement_count
-from .strokes import Stroke
+from .strokes import ArcStroke, Stroke
 
 SPARSE_REPLACEMENT_PROB = 0.15
 SPARSE_REPLACEMENT_ANCHOR_PROB = 0.75
@@ -135,13 +135,26 @@ def _build_selective_stroke_masks(
     t_xs: np.ndarray,
     t_y_valid: np.ndarray,
     t_x_valid: np.ndarray,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build loss-only `(gap_mask, opening_mask)` of shape `(1, th, tw)` on the valid target grid."""
+    *,
+    arc_gaps: tuple[ArcStroke, ...] = (),
+    clean_arcs: tuple[ArcStroke, ...] = (),
+    line_tips: tuple[Stroke, ...] = (),
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build loss-only `(gap_mask, opening_mask, chord_mask, tip_mask)` on the valid target grid."""
     th, tw = len(t_ys), len(t_xs)
     gap_np = np.zeros((1, th, tw), dtype=np.float32)
     open_np = np.zeros((1, th, tw), dtype=np.float32)
-    if not (gaps or openings) or not (t_y_valid.any() and t_x_valid.any()):
-        return torch.from_numpy(gap_np), torch.from_numpy(open_np)
+    chord_np = np.zeros((1, th, tw), dtype=np.float32)
+    tip_np = np.zeros((1, th, tw), dtype=np.float32)
+    if not (gaps or openings or arc_gaps or clean_arcs or line_tips) or not (
+        t_y_valid.any() and t_x_valid.any()
+    ):
+        return (
+            torch.from_numpy(gap_np),
+            torch.from_numpy(open_np),
+            torch.from_numpy(chord_np),
+            torch.from_numpy(tip_np),
+        )
     vy_idx = np.flatnonzero(t_y_valid)
     vx_idx = np.flatnonzero(t_x_valid)
     y0, y1 = int(t_ys[vy_idx[0]]), int(t_ys[vy_idx[-1]])
@@ -156,11 +169,30 @@ def _build_selective_stroke_masks(
             ring_pts.extend(ev.sides(k))
         _mark_window_coords(open_np, ring_pts, bounds)
 
+    for ag in arc_gaps:
+        _mark_window_coords(gap_np, ag.arc_path, bounds)
+        _mark_window_coords(open_np, (ag.anchor_a, ag.anchor_b, *ag.outer_path), bounds)
+        _mark_window_coords(chord_np, ag.chord_path, bounds)
+
     for op in openings:
         _mark_window_coords(open_np, op.path()[1:-1], bounds)
 
-    open_np[gap_np > 0.5] = 0.0
-    return torch.from_numpy(gap_np), torch.from_numpy(open_np)
+    for ca in clean_arcs:
+        _mark_window_coords(chord_np, ca.chord_path, bounds)
+
+    for tip in line_tips:
+        _mark_window_coords(tip_np, tip.path()[1:-1], bounds)
+
+    gap_active = gap_np > 0.5
+    open_np[gap_active] = 0.0
+    chord_np[gap_active] = 0.0
+    tip_np[gap_active] = 0.0
+    return (
+        torch.from_numpy(gap_np),
+        torch.from_numpy(open_np),
+        torch.from_numpy(chord_np),
+        torch.from_numpy(tip_np),
+    )
 
 
 def _context_axis(
@@ -454,6 +486,30 @@ class IndexedPixelartDataset(Dataset):
     def __len__(self) -> int:
         return self.epoch_length
 
+    def _select_selective_anchor(self, entry: Any) -> tuple[int, int] | None:
+        draw = random()
+        arc_gaps = getattr(entry, "arc_gaps", ())
+        if (entry.gaps or arc_gaps) and draw < self._gap_anchor_prob:
+            if arc_gaps and (not entry.gaps or random() < 0.35):
+                ag = choice(arc_gaps)
+                return ag.arc_path[len(ag.arc_path) // 2]
+            ev = choice(entry.gaps)
+            return ev.at((ev.length + 1) // 2)
+        if draw >= self._gap_anchor_prob + self._opening_anchor_prob:
+            return None
+        prot_centers: list[tuple[int, int]] = []
+        if entry.openings:
+            op = choice(entry.openings)
+            prot_centers.append(op.at((op.length + 1) // 2))
+        line_tips = getattr(entry, "line_tips", ())
+        if line_tips:
+            prot_centers.append(choice(line_tips).at(1))
+        clean_arcs = getattr(entry, "clean_arcs", ())
+        if clean_arcs:
+            ca = choice(clean_arcs)
+            prot_centers.append(ca.chord_path[len(ca.chord_path) // 2])
+        return choice(prot_centers) if prot_centers else None
+
     def _select_patch_anchor(
         self, work: _DecodedWork, path: Path | None = None
     ) -> tuple[list[_PatchReplacement] | None, int | None, int | None]:
@@ -464,16 +520,9 @@ class IndexedPixelartDataset(Dataset):
             and (self._gap_anchor_prob > 0.0 or self._opening_anchor_prob > 0.0)
         ):
             entry = self._teacher_cache.get_selective_entry(path)
-            if entry is not None:
-                draw = random()
-                if entry.gaps and draw < self._gap_anchor_prob:
-                    ev = choice(entry.gaps)
-                    ay, ax = ev.at((ev.length + 1) // 2)
-                    return None, ay, ax
-                if entry.openings and draw < self._gap_anchor_prob + self._opening_anchor_prob:
-                    op = choice(entry.openings)
-                    ay, ax = op.at((op.length + 1) // 2)
-                    return None, ay, ax
+            anchor = self._select_selective_anchor(entry) if entry is not None else None
+            if anchor is not None:
+                return None, anchor[0], anchor[1]
 
         sparse_prob = self.pipeline.sparse_replacement_prob()
         if sparse_prob > 0.0 and random() < sparse_prob:
@@ -591,6 +640,9 @@ class IndexedPixelartDataset(Dataset):
         torch.Tensor,
         tuple[Stroke, ...],
         tuple[Stroke, ...],
+        tuple[ArcStroke, ...],
+        tuple[ArcStroke, ...],
+        tuple[Stroke, ...],
     ]:
         """Return the paired crop, masks, palettes and diagnostic event coordinates."""
         entry = (
@@ -616,6 +668,9 @@ class IndexedPixelartDataset(Dataset):
                 entry.target_palette_f32.clone(),
                 entry.gaps,
                 getattr(entry, "openings", ()),
+                getattr(entry, "arc_gaps", ()),
+                getattr(entry, "clean_arcs", ()),
+                getattr(entry, "line_tips", ()),
             )
 
         full_rgb = work.rgb(work.indices)
@@ -649,7 +704,7 @@ class IndexedPixelartDataset(Dataset):
         )
         target_pal = torch.from_numpy(np.ascontiguousarray(vis_pal)).to(torch.float32).div_(255.0)
         patch_t = _hwc_uint8_to_tensor(patch_u8)
-        return patch_t, patch_t.clone(), vis_full_u8, torch.from_numpy(cand_np), target_pal, (), ()
+        return patch_t, patch_t.clone(), vis_full_u8, torch.from_numpy(cand_np), target_pal, (), (), (), (), ()
 
     def _render_input_tensor(
         self,
@@ -722,10 +777,22 @@ class IndexedPixelartDataset(Dataset):
         target_palette: torch.Tensor | None = None
         gaps: tuple[Stroke, ...] = ()
         openings: tuple[Stroke, ...] = ()
+        arc_gaps: tuple[ArcStroke, ...] = ()
+        clean_arcs: tuple[ArcStroke, ...] = ()
+        line_tips: tuple[Stroke, ...] = ()
         if self._selective_refiner_mode:
-            input_rgb, source_rgb, vis_full_u8, cand_palette, target_palette, gaps, openings = (
-                self._render_selective_refiner_patch(chosen_path, work, ys, xs, replacements)
-            )
+            (
+                input_rgb,
+                source_rgb,
+                vis_full_u8,
+                cand_palette,
+                target_palette,
+                gaps,
+                openings,
+                arc_gaps,
+                clean_arcs,
+                line_tips,
+            ) = self._render_selective_refiner_patch(chosen_path, work, ys, xs, replacements)
         elif self._return_candidate_palette:
             input_rgb, cand_palette = self._render_global_conditioned_patch(
                 chosen_path, work, ys, xs, replacements
@@ -763,8 +830,16 @@ class IndexedPixelartDataset(Dataset):
             t_xs = xs[center]
             t_yv = y_valid[center]
             t_xv = x_valid[center]
-            gap_mask, opening_mask = _build_selective_stroke_masks(
-                gaps, openings, t_ys, t_xs, t_yv, t_xv
+            gap_mask, opening_mask, chord_mask, tip_mask = _build_selective_stroke_masks(
+                gaps,
+                openings,
+                t_ys,
+                t_xs,
+                t_yv,
+                t_xv,
+                arc_gaps=arc_gaps,
+                clean_arcs=clean_arcs,
+                line_tips=line_tips,
             )
             result["f_raw"] = input_rgb
             result["source_rgb"] = source_rgb
@@ -773,6 +848,8 @@ class IndexedPixelartDataset(Dataset):
             result["target_palette"] = target_palette
             result["gap_mask"] = gap_mask
             result["opening_mask"] = opening_mask
+            result["chord_mask"] = chord_mask
+            result["tip_mask"] = tip_mask
             result["sampled_gaps"] = _sampled_gaps(gaps, t_ys[t_yv], t_xs[t_xv])
         return result
 
