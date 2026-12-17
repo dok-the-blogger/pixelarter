@@ -192,3 +192,174 @@ def test_build_selective_stroke_masks_and_selector_probe_scorers():
     assert c_clean_arc["flattened"] == 1 and c_clean_arc["intact"] == 0
     c_tip = _score_line_tips(truth, pred_shortcut, [tip])
     assert c_tip["tip_extended_events"] == 1 and c_tip["changed_pixels"] == 1
+
+
+def test_stroke_grid_shared_parity_and_tiny_pseudo_readonly_guard():
+    from pixelarter.data.strokes import (
+        StrokeGrid,
+        candidates,
+        protected_openings,
+    )
+
+    rng = np.random.default_rng(2026)
+    pal = np.array([[0, 0, 0], [230, 80, 120], [250, 245, 240], [50, 130, 210]], dtype=np.uint8)
+    idx = np.zeros((48, 56), dtype=np.uint8)
+    for _ in range(35):
+        y0, x0 = int(rng.integers(0, 48)), int(rng.integers(0, 56))
+        dy, dx = int(rng.choice([-1, 0, 1])), int(rng.choice([-1, 0, 1]))
+        if dy == 0 and dx == 0:
+            dx = 1
+        col = int(rng.integers(1, len(pal)))
+        for k in range(int(rng.integers(3, 18))):
+            yy, xx = y0 + dy * k, x0 + dx * k
+            if 0 <= yy < 48 and 0 <= xx < 56 and rng.random() > 0.15:
+                idx[yy, xx] = col
+    rgb = pal[idx]
+    vis = rng.random((48, 56)) > 0.05
+
+    grid = StrokeGrid(rgb, vis)
+    assert list(candidates(rgb, vis, bridge=False, lengths=(1, 2, 3, 4, 5))) == list(
+        candidates(rgb, vis, bridge=False, lengths=(1, 2, 3, 4, 5), grid=grid)
+    )
+    assert list(protected_openings(rgb, vis, lengths=(1, 2, 3, 4, 5, 7))) == list(
+        protected_openings(rgb, vis, lengths=(1, 2, 3, 4, 5, 7), grid=grid)
+    )
+    assert list(protected_line_tips(rgb, vis, length=3)) == list(
+        protected_line_tips(rgb, vis, length=3, grid=grid)
+    )
+    arcs_a = list(arc_candidates(rgb, vis, lengths=(1, 2, 3)))
+    arcs_b = list(arc_candidates(rgb, vis, lengths=(1, 2, 3), grid=grid))
+    assert arcs_a == arcs_b
+
+    # Tiny <4x4 canvases must never fail with read-only buffer assignment in unified_art_v3.
+    pipe = DegradationPipeline(DegradationConfig(enabled=True, profile="unified_art_v3"))
+    for w, h in ((1, 1), (2, 2), (2, 3), (3, 3)):
+        tiny = Image.fromarray(np.zeros((h, w, 3), dtype=np.uint8), mode="RGB")
+        for _ in range(15):
+            assert pipe.apply(tiny).size == (w, h)
+
+
+def test_teacher_cache_render_one_stroke_grid_exact_parity_and_progress(tmp_path, monkeypatch):
+    import random
+
+    import torch.nn as nn
+
+    from pixelarter.training import teacher_cache as tc_mod
+    from pixelarter.training.teacher_cache import Pass1TeacherCache
+
+    # Build a synthetic canvas containing straight strokes, openings, curved arches, and line tips.
+    canvas = np.full((64, 64, 3), 240, dtype=np.uint8)
+    ink = (15, 20, 30)
+    # Straight strokes & openings
+    canvas[8, 6:26] = ink
+    canvas[12, 6:14] = ink
+    canvas[12, 16:26] = ink
+    canvas[20:42, 10] = ink
+    # Free line tip
+    canvas[30, 22:32] = ink
+    # Curved arches (top & bottom)
+    for y_base, dy_apex in ((48, -1), (56, 1)):
+        canvas[y_base, 14] = ink
+        canvas[y_base + dy_apex, 15] = ink
+        canvas[y_base + dy_apex, 16] = ink
+        canvas[y_base, 17] = ink
+    img_path = tmp_path / "work.png"
+    Image.fromarray(canvas, mode="RGB").save(img_path)
+
+    class _IdentityTeacher(nn.Module):
+        def forward(self, x):
+            return x[:, :3]
+
+    def _make_cache() -> Pass1TeacherCache:
+        return Pass1TeacherCache(
+            _IdentityTeacher(),
+            [img_path],
+            window=32,
+            target=16,
+            clean_teacher_prob=1.0,
+            include_source=True,
+            stroke_gap_prob=1.0,
+            stroke_long_prob=0.5,
+            stroke_gap_limit=4,
+            collect_protected_openings=True,
+            max_protected_openings=16,
+            arc_gap_prob=1.0,
+            arc_gap_limit=4,
+            collect_clean_arcs=True,
+            max_clean_arcs=16,
+            collect_line_tips=True,
+            max_line_tips=16,
+            seed=8904,
+        )
+
+    # 1. Fast path using shared StrokeGrid + reused arc_pool.
+    progress_events: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(
+        tc_mod,
+        "report_progress",
+        lambda phase, done, total: progress_events.append((phase, done, total)),
+    )
+    random.seed(123)
+    fast_cache = _make_cache()
+    fast_cache.populate_all(torch.device("cpu"))
+    fast_entry = fast_cache.get_selective_entry(img_path)
+    assert fast_entry is not None
+    assert progress_events == [("cache", 1, 1)]
+    fast_next_rng = fast_cache._rng.random()
+
+    # 2. Stateless reference path (bypassing shared grid and arc_pool in _render_one).
+    orig_stroke_grid = tc_mod.StrokeGrid
+    orig_corrupt_strokes = tc_mod.corrupt_strokes
+    orig_corrupt_arcs = tc_mod.corrupt_arcs
+    orig_openings = tc_mod.protected_openings
+    orig_arcs = tc_mod.arc_candidates
+    orig_tips = tc_mod.protected_line_tips
+
+    monkeypatch.setattr(tc_mod, "StrokeGrid", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        tc_mod,
+        "corrupt_strokes",
+        lambda *a, **kw: orig_corrupt_strokes(*a, **{**kw, "grid": None}),
+    )
+    monkeypatch.setattr(
+        tc_mod,
+        "corrupt_arcs",
+        lambda *a, **kw: orig_corrupt_arcs(*a, **{**kw, "grid": None, "candidates_pool": None}),
+    )
+    monkeypatch.setattr(
+        tc_mod,
+        "protected_openings",
+        lambda *a, **kw: orig_openings(*a, **{**kw, "grid": None}),
+    )
+    monkeypatch.setattr(
+        tc_mod,
+        "arc_candidates",
+        lambda *a, **kw: orig_arcs(*a, **{**kw, "grid": None}),
+    )
+    monkeypatch.setattr(
+        tc_mod,
+        "protected_line_tips",
+        lambda *a, **kw: orig_tips(*a, **{**kw, "grid": None}),
+    )
+
+    random.seed(123)
+    ref_cache = _make_cache()
+    ref_cache.populate_all(torch.device("cpu"))
+    ref_entry = ref_cache.get_selective_entry(img_path)
+    assert ref_entry is not None
+    ref_next_rng = ref_cache._rng.random()
+
+    # Restore StrokeGrid reference (monkeypatch cleans up automatically too).
+    assert orig_stroke_grid is not None
+    assert np.array_equal(fast_entry.source_u8, ref_entry.source_u8)
+    assert np.array_equal(fast_entry.pass1_u8, ref_entry.pass1_u8)
+    assert fast_entry.gaps == ref_entry.gaps
+    assert fast_entry.openings == ref_entry.openings
+    assert fast_entry.arc_gaps == ref_entry.arc_gaps
+    assert fast_entry.clean_arcs == ref_entry.clean_arcs
+    assert fast_entry.line_tips == ref_entry.line_tips
+    assert fast_cache.stroke_report() == ref_cache.stroke_report()
+    assert fast_next_rng == ref_next_rng
+    assert len(fast_entry.gaps) > 0
+    assert len(fast_entry.arc_gaps) > 0
+    assert len(fast_entry.line_tips) > 0
