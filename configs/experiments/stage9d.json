@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "pixelarter_ref": "4443ed81aeaf94b8dc5365fa82339c9b3bf51f51",
+  "pixelarter_ref": "5072c7ed04c9076acde554fe6e9f478e3a9bd4aa",
   "config": "configs/selective_refiner_stage9d_train.yaml",
   "config_sha256": "834979022a104589b633c342a8f9625ada13ff4afd784dff1277de8f59e3a070",
   "parent_sha256": "401f4699f001acc379ac7d33532247c08680bd4c3251b82c5a8470cda8ca52bc",
