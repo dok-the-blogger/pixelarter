@@ -116,6 +116,14 @@ def _load_torch_model(entry: ModelEntry, device: str) -> torch.nn.Module:
     network.load_state_dict(state, strict=True)
     if entry.polish_strength is not None and hasattr(network, "default_polish_strength"):
         network.default_polish_strength = float(entry.polish_strength)
+    if entry.gate_threshold is not None and hasattr(network, "default_gate_threshold"):
+        network.default_gate_threshold = float(entry.gate_threshold)
+    if entry.gate_high_threshold is not None and hasattr(network, "default_gate_high_threshold"):
+        network.default_gate_high_threshold = float(entry.gate_high_threshold)
+    if entry.gate_max_component_pixels is not None and hasattr(
+        network, "default_gate_max_component_pixels"
+    ):
+        network.default_gate_max_component_pixels = int(entry.gate_max_component_pixels)
     return network.eval().to(device)
 
 
@@ -242,12 +250,21 @@ class LabRunner:
 
     def _model_cache_key(self, entry: ModelEntry) -> tuple[Any, ...]:
         strength = None if entry.polish_strength is None else round(float(entry.polish_strength), 6)
+        gate_th = None if entry.gate_threshold is None else round(float(entry.gate_threshold), 6)
+        gate_hi = (
+            None
+            if entry.gate_high_threshold is None
+            else round(float(entry.gate_high_threshold), 6)
+        )
         return (
             self._weights_sha(entry),
             entry.architecture,
             entry.base_channels,
             entry.num_blocks,
             strength,
+            gate_th,
+            gate_hi,
+            entry.gate_max_component_pixels,
         )
 
     def _get_model(self, entry: ModelEntry) -> torch.nn.Module:
@@ -323,6 +340,9 @@ class LabRunner:
             target=entry.target_size,
             polish_strength=entry.polish_strength,
             batch_size=self.batch_size,
+            gate_threshold=entry.gate_threshold,
+            gate_high_threshold=entry.gate_high_threshold,
+            gate_max_component_pixels=entry.gate_max_component_pixels,
         )
 
         def _compute() -> np.ndarray:
