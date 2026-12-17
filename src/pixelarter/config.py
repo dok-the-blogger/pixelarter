@@ -159,6 +159,7 @@ class TrainingConfig:
         "structural_v7",
         "selective_refiner_v1",
         "selective_refiner_v2",
+        "selective_refiner_v3",
     ] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
@@ -199,6 +200,7 @@ class TrainingConfig:
             "structural_v7",
             "selective_refiner_v1",
             "selective_refiner_v2",
+            "selective_refiner_v3",
         ):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):

@@ -362,6 +362,8 @@ def _build_criterion(
         return SelectiveRefinerLoss().to(device), None
     if config.training.loss == "selective_refiner_v2":
         return SelectiveRefinerLoss.v2().to(device), None
+    if config.training.loss == "selective_refiner_v3":
+        return SelectiveRefinerLoss.v3().to(device), None
     return nn.L1Loss() if config.training.loss == "l1" else nn.MSELoss(), None
 
 
@@ -1112,7 +1114,7 @@ def _build_selective_teacher_cache(
     config: Config,
     is_selective: bool,
 ) -> Pass1TeacherCache:
-    is_v2 = is_selective and config.training.loss == "selective_refiner_v2"
+    is_v2 = is_selective and config.training.loss in ("selective_refiner_v2", "selective_refiner_v3")
     return Pass1TeacherCache(
         teacher,
         [],
@@ -1193,7 +1195,7 @@ def _attach_teacher_cache_to_dataset(
     amp_dtype: torch.dtype | None,
 ) -> Pass1TeacherCache | None:
     is_selective = canonical_model_name(config.model.name) == "selective_multiscale_refiner_cnn"
-    is_v2 = is_selective and config.training.loss == "selective_refiner_v2"
+    is_v2 = is_selective and config.training.loss in ("selective_refiner_v2", "selective_refiner_v3")
     if teacher_cache is None and teacher_from is not None:
         teacher, t_win, t_tgt = load_pass1_teacher(
             teacher_from,
