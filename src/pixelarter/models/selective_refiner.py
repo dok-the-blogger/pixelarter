@@ -20,6 +20,8 @@ and optional `visible_mask` — never ground truth or target palette — and app
 
 from __future__ import annotations
 
+from collections import deque
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -33,6 +35,104 @@ from .palette_refiner import (
     extract_stage82_candidate_palette,
     rgb_to_oklab,
 )
+
+_OFFSETS_4 = ((-1, 0), (1, 0), (0, -1), (0, 1))
+_OFFSETS_8 = (
+    (-1, -1), (-1, 0), (-1, 1),
+    (0, -1),           (0, 1),
+    (1, -1),  (1, 0),  (1, 1),
+)
+
+
+def _extract_low_component(
+    start_y: int,
+    start_x: int,
+    low_mask: np.ndarray,
+    visited: np.ndarray,
+    offsets: tuple[tuple[int, int], ...],
+) -> list[tuple[int, int]]:
+    h, w = low_mask.shape
+    visited[start_y, start_x] = True
+    queue: deque[tuple[int, int]] = deque([(start_y, start_x)])
+    comp: list[tuple[int, int]] = []
+    while queue:
+        cy, cx = queue.popleft()
+        comp.append((cy, cx))
+        for dy, dx in offsets:
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and low_mask[ny, nx]:
+                visited[ny, nx] = True
+                queue.append((ny, nx))
+    return comp
+
+
+def _validate_hysteresis_inputs(
+    edit_prob: np.ndarray,
+    visible_mask: np.ndarray | None,
+    connectivity: int,
+    max_component_pixels: int | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    prob = np.asarray(edit_prob)
+    if prob.ndim != 2:
+        raise ValueError(f"Expected 2D edit_prob, got shape {prob.shape}")
+    if connectivity not in (4, 8):
+        raise ValueError(f"connectivity must be 4 or 8, got {connectivity!r}")
+    if max_component_pixels is not None and int(max_component_pixels) < 1:
+        raise ValueError(
+            f"max_component_pixels must be >= 1 when set, got {max_component_pixels!r}"
+        )
+    if visible_mask is None:
+        return prob, np.ones(prob.shape, dtype=bool)
+    vis = np.asarray(visible_mask) > 0
+    if vis.shape != prob.shape:
+        raise ValueError(f"visible_mask shape {vis.shape} does not match {prob.shape}")
+    return prob, vis
+
+
+def hysteresis_gate_mask(
+    edit_prob: np.ndarray,
+    visible_mask: np.ndarray | None,
+    low_threshold: float,
+    high_threshold: float | None = None,
+    *,
+    connectivity: int = 8,
+    max_component_pixels: int | None = None,
+) -> np.ndarray:
+    """Two-threshold connected-component hysteresis gate on a 2D `edit_prob` map.
+
+    Seeds pixels with `edit_prob >= high_threshold` and grows connected components
+    (8-connected by default so 1px diagonal pixel-art strokes stay bridged) through
+    `edit_prob >= low_threshold`. When `max_component_pixels` is set and a seeded
+    component exceeds that size, it falls back to only its seed pixels so monotonicity
+    `seed_mask <= out <= low_mask` always holds.
+    """
+    prob, vis = _validate_hysteresis_inputs(
+        edit_prob, visible_mask, connectivity, max_component_pixels
+    )
+    low = float(low_threshold)
+    low_mask = (prob >= low) & vis
+    if high_threshold is None or float(high_threshold) <= low:
+        return low_mask
+
+    seed_mask = (prob >= float(high_threshold)) & vis
+    if not np.any(seed_mask):
+        return seed_mask
+
+    offsets = _OFFSETS_8 if connectivity == 8 else _OFFSETS_4
+    max_cap = None if max_component_pixels is None else int(max_component_pixels)
+    out = np.zeros(prob.shape, dtype=bool)
+    visited = np.zeros(prob.shape, dtype=bool)
+    seed_ys, seed_xs = np.nonzero(seed_mask)
+
+    for sy, sx in zip(seed_ys.tolist(), seed_xs.tolist(), strict=True):
+        if visited[sy, sx]:
+            continue
+        comp = _extract_low_component(sy, sx, low_mask, visited, offsets)
+        fallback_to_seeds = max_cap is not None and len(comp) > max_cap
+        for cy, cx in comp:
+            if not fallback_to_seeds or seed_mask[cy, cx]:
+                out[cy, cx] = True
+    return out
 
 
 class AxialStrokeContextBlock(nn.Module):
@@ -80,6 +180,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         residual_cap: float = 0.08,
         default_polish_strength: float = 1.0,
         default_gate_threshold: float = 0.5,
+        default_gate_high_threshold: float | None = None,
+        default_gate_max_component_pixels: int | None = None,
         init_gate_bias: float = -3.5,
     ):
         super().__init__()
@@ -102,6 +204,14 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         self.palette_size = palette_size
         self.default_polish_strength = float(default_polish_strength)
         self.default_gate_threshold = float(default_gate_threshold)
+        self.default_gate_high_threshold = (
+            None if default_gate_high_threshold is None else float(default_gate_high_threshold)
+        )
+        self.default_gate_max_component_pixels = (
+            None
+            if default_gate_max_component_pixels is None
+            else int(default_gate_max_component_pixels)
+        )
 
         # Input channels: [x_corrupt (3), f_raw (3), x_corrupt - f_raw (3), visible (1)] = 10.
         self.stem = nn.Sequential(
@@ -363,6 +473,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         batch_size: int = 8,
         polish_strength: float | None = None,
         gate_threshold: float | None = None,
+        gate_high_threshold: float | None = None,
+        gate_max_component_pixels: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Full-canvas tiled Pass-2 inference returning `(out_canvas_u8, edit_prob_f32, proposed_u8)`."""
         if batch_size < 1 or not 0 < target <= window:
@@ -391,6 +503,16 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         )
         thresh = (
             self.default_gate_threshold if gate_threshold is None else float(gate_threshold)
+        )
+        high_thresh = (
+            self.default_gate_high_threshold
+            if gate_high_threshold is None
+            else float(gate_high_threshold)
+        )
+        max_comp = (
+            self.default_gate_max_component_pixels
+            if gate_max_component_pixels is None
+            else int(gate_max_component_pixels)
         )
         global_pal = extract_global_canvas_palette(f_raw_u8)
 
@@ -434,13 +556,11 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 hard_gate=False,
             )
             edit_prob = torch.sigmoid(edit_logits)
-            active = (edit_prob >= thresh) & (v_tiles > 0.5)
             blended = (
                 f_tiles.float() + strength * (proposed_rgb.float() - f_tiles.float())
             ).clamp_(0.0, 1.0)
 
             prob_center = edit_prob[:, 0, before : before + target, before : before + target].cpu().numpy()
-            active_center = active[:, 0, before : before + target, before : before + target].cpu().numpy()
             blended_u8 = (
                 (
                     blended[:, :, before : before + target, before : before + target]
@@ -457,10 +577,16 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 w_cur = min(target, width - x)
                 edit_prob_canvas[y : y + h_cur, x : x + w_cur] = prob_center[idx, :h_cur, :w_cur]
                 proposed_canvas[y : y + h_cur, x : x + w_cur] = blended_u8[idx, :h_cur, :w_cur]
-                mask_cur = active_center[idx, :h_cur, :w_cur]
-                if np.any(mask_cur):
-                    tile_dst = out_canvas[y : y + h_cur, x : x + w_cur]
-                    tile_dst[mask_cur] = blended_u8[idx, :h_cur, :w_cur][mask_cur]
+
+        active_full = hysteresis_gate_mask(
+            edit_prob_canvas,
+            vis_u8 > 0,
+            thresh,
+            high_thresh,
+            max_component_pixels=max_comp,
+        )
+        if np.any(active_full):
+            out_canvas[active_full] = proposed_canvas[active_full]
 
         return out_canvas, edit_prob_canvas, proposed_canvas
 
@@ -477,6 +603,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         batch_size: int = 8,
         polish_strength: float | None = None,
         gate_threshold: float | None = None,
+        gate_high_threshold: float | None = None,
+        gate_max_component_pixels: int | None = None,
     ) -> np.ndarray:
         """Full-canvas tiled Pass-2 inference with exact bitwise pass-through on rejected pixels."""
         out_canvas, _, _ = self.infer_full_canvas_aux(
@@ -489,6 +617,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             batch_size=batch_size,
             polish_strength=polish_strength,
             gate_threshold=gate_threshold,
+            gate_high_threshold=gate_high_threshold,
+            gate_max_component_pixels=gate_max_component_pixels,
         )
         return out_canvas
 

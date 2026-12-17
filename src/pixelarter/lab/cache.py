@@ -57,6 +57,9 @@ class RawPredKey:
     infer_version: str = RAW_INFER_VERSION
     polish_strength: float | None = None
     batch_size: int = 16
+    gate_threshold: float | None = None
+    gate_high_threshold: float | None = None
+    gate_max_component_pixels: int | None = None
 
     @property
     def digest(self) -> str:
@@ -75,6 +78,12 @@ class RawPredKey:
             payload["batch_size"] = self.batch_size
         if self.polish_strength is not None:
             payload["polish_strength"] = round(float(self.polish_strength), 6)
+        if self.gate_threshold is not None:
+            payload["gate_threshold"] = round(float(self.gate_threshold), 6)
+        if self.gate_high_threshold is not None:
+            payload["gate_high_threshold"] = round(float(self.gate_high_threshold), 6)
+        if self.gate_max_component_pixels is not None:
+            payload["gate_max_component_pixels"] = int(self.gate_max_component_pixels)
         return _key_digest(payload)
 
 

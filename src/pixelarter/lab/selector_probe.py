@@ -26,6 +26,7 @@ from pixelarter.lab.stage9_diagnostics import LENGTHS as LONG_GAP_LENGTHS
 from pixelarter.lab.stage9_diagnostics import openings, score_gaps, score_openings
 from pixelarter.lab.strokes import VERSION as STROKES_VERSION
 from pixelarter.lab.strokes import fingerprinted_inputs
+from pixelarter.models.selective_refiner import hysteresis_gate_mask
 
 DEFAULT_THRESHOLDS = (0.0, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5)
 _PROB_BUCKETS = (
@@ -40,20 +41,79 @@ _PROB_BUCKETS = (
 _SCOPES = ("long_gaps", "short_gaps", "openings", "clean", "jpeg")
 
 
+@dataclass(frozen=True)
+class _HysteresisSpec:
+    name: str
+    high: float
+    low: float
+    connectivity: int = 8
+    max_component_pixels: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "name": self.name,
+            "high": self.high,
+            "low": self.low,
+            "connectivity": self.connectivity,
+        }
+        if self.max_component_pixels is not None:
+            payload["max_component_pixels"] = self.max_component_pixels
+        return payload
+
+
+def _parse_hysteresis_grid(raw_grid: list[dict[str, Any]] | None) -> list[_HysteresisSpec]:
+    if not raw_grid:
+        return []
+    specs: list[_HysteresisSpec] = []
+    seen: set[str] = set()
+    for item in raw_grid:
+        high = float(item["high"])
+        low = float(item["low"])
+        if high < low:
+            raise ValueError(f"Hysteresis high ({high}) must be >= low ({low})")
+        conn = int(item.get("connectivity", 8))
+        if conn not in (4, 8):
+            raise ValueError(f"Hysteresis connectivity must be 4 or 8, got {conn!r}")
+        raw_cap = item.get("max_component_pixels")
+        cap = None if raw_cap is None else int(raw_cap)
+        if cap is not None and cap < 1:
+            raise ValueError(f"Hysteresis max_component_pixels must be >= 1, got {cap!r}")
+        default_name = f"h{high:g}_l{low:g}_c{cap}" if cap is not None else f"h{high:g}_l{low:g}"
+        name = str(item.get("name") or default_name)
+        if name in seen:
+            raise ValueError(f"Duplicate hysteresis_grid entry name: {name!r}")
+        seen.add(name)
+        specs.append(
+            _HysteresisSpec(
+                name=name,
+                high=high,
+                low=low,
+                connectivity=conn,
+                max_component_pixels=cap,
+            )
+        )
+    return specs
+
+
 @dataclass
 class _SuiteAccum:
     thresholds: list[float]
+    hysteresis_specs: list[_HysteresisSpec] = field(default_factory=list)
     prob_buckets: dict[str, list[np.ndarray]] = field(init=False)
     proposal_long: Counter = field(default_factory=Counter)
     proposal_short: Counter = field(default_factory=Counter)
     f_raw_cache_hits: int = 0
     f_raw_cache_misses: int = 0
     sweep: dict[str, dict[str, Counter]] = field(init=False)
+    hysteresis_sweep: dict[str, dict[str, Counter]] = field(init=False)
     f_baseline: dict[str, Counter] = field(init=False)
 
     def __post_init__(self) -> None:
         self.prob_buckets = {k: [] for k in _PROB_BUCKETS}
         self.sweep = {f"{t:g}": {s: Counter() for s in _SCOPES} for t in self.thresholds}
+        self.hysteresis_sweep = {
+            spec.name: {s: Counter() for s in _SCOPES} for spec in self.hysteresis_specs
+        }
         self.f_baseline = {s: Counter() for s in _SCOPES}
 
 
@@ -220,13 +280,11 @@ def _probe_clean_case(
         acc.prob_buckets["protected_openings"].append(prob[open_mask])
 
     prop_proj = project_to_palette(prop, palette, vis)
-    for t in acc.thresholds:
-        key = f"{t:g}"
-        active = (prob >= t) & vis
+    def _record_clean(bucket: dict[str, Counter], active: np.ndarray) -> None:
         proj_t = np.where(active[..., None], prop_proj, f_proj)
         ok_t = np.all(proj_t == truth_rgb, axis=-1) & vis
         spur_t, auth_t = _spurious_and_authorial_1px(truth_rgb, proj_t, vis, truth_iso)
-        acc.sweep[key]["clean"].update(
+        bucket["clean"].update(
             edited_pixels=int(active.sum()),
             repaired=int((~f_ok & ok_t & vis).sum()),
             damaged=int((f_ok & ~ok_t & vis).sum()),
@@ -234,7 +292,20 @@ def _probe_clean_case(
             authorial_1px_delta=auth_t - f_auth,
         )
         for counts in score_openings(truth_rgb, proj_t, opening_spans).values():
-            acc.sweep[key]["openings"].update(counts)
+            bucket["openings"].update(counts)
+
+    for t in acc.thresholds:
+        _record_clean(acc.sweep[f"{t:g}"], (prob >= t) & vis)
+    for spec in acc.hysteresis_specs:
+        active = hysteresis_gate_mask(
+            prob,
+            vis,
+            spec.low,
+            spec.high,
+            connectivity=spec.connectivity,
+            max_component_pixels=spec.max_component_pixels,
+        )
+        _record_clean(acc.hysteresis_sweep[spec.name], active)
 
 
 def _probe_gap_case(
@@ -289,14 +360,49 @@ def _probe_gap_case(
             proposed_matches_f_proj=int(np.all(prop_proj[short_missing] == f_proj[short_missing], axis=-1).sum()),
         )
 
-    for t in acc.thresholds:
-        key = f"{t:g}"
-        active = (prob >= t) & vis
+    def _record_gap(bucket: dict[str, Counter], active: np.ndarray) -> None:
         raw_t = np.where(active[..., None], prop, f_raw)
         proj_t = np.where(active[..., None], prop_proj, f_proj)
         for counts in score_gaps(truth_rgb, gap_rgb, raw_t, proj_t, gap_events, palette).values():
-            acc.sweep[key]["long_gaps"].update(counts)
-        acc.sweep[key]["short_gaps"].update(_score_short_gaps(truth_rgb, proj_t, gap_events))
+            bucket["long_gaps"].update(counts)
+        bucket["short_gaps"].update(_score_short_gaps(truth_rgb, proj_t, gap_events))
+
+    for t in acc.thresholds:
+        _record_gap(acc.sweep[f"{t:g}"], (prob >= t) & vis)
+    for spec in acc.hysteresis_specs:
+        active = hysteresis_gate_mask(
+            prob,
+            vis,
+            spec.low,
+            spec.high,
+            connectivity=spec.connectivity,
+            max_component_pixels=spec.max_component_pixels,
+        )
+        _record_gap(acc.hysteresis_sweep[spec.name], active)
+
+
+def _record_jpeg_mask(
+    bucket: dict[str, Counter],
+    active: np.ndarray,
+    prop_proj: np.ndarray,
+    f_proj: np.ndarray,
+    truth_rgb: np.ndarray,
+    vis: np.ndarray,
+    truth_iso: np.ndarray,
+    f_ok: np.ndarray,
+    f_spur: int,
+    f_auth: int,
+) -> None:
+    proj_t = np.where(active[..., None], prop_proj, f_proj)
+    ok_t = np.all(proj_t == truth_rgb, axis=-1) & vis
+    spur_t, auth_t = _spurious_and_authorial_1px(truth_rgb, proj_t, vis, truth_iso)
+    bucket["jpeg"].update(
+        edited_pixels=int(active.sum()),
+        repaired=int((~f_ok & ok_t & vis).sum()),
+        damaged=int((f_ok & ~ok_t & vis).sum()),
+        spurious_1px_delta=spur_t - f_spur,
+        authorial_1px_delta=auth_t - f_auth,
+    )
 
 
 def _probe_jpeg_cases(
@@ -335,17 +441,38 @@ def _probe_jpeg_cases(
         prop_proj = project_to_palette(prop, palette, vis)
 
         for t in acc.thresholds:
-            key = f"{t:g}"
-            active = (prob >= t) & vis
-            proj_t = np.where(active[..., None], prop_proj, f_proj)
-            ok_t = np.all(proj_t == truth_rgb, axis=-1) & vis
-            spur_t, auth_t = _spurious_and_authorial_1px(truth_rgb, proj_t, vis, truth_iso)
-            acc.sweep[key]["jpeg"].update(
-                edited_pixels=int(active.sum()),
-                repaired=int((~f_ok & ok_t & vis).sum()),
-                damaged=int((f_ok & ~ok_t & vis).sum()),
-                spurious_1px_delta=spur_t - f_spur,
-                authorial_1px_delta=auth_t - f_auth,
+            _record_jpeg_mask(
+                acc.sweep[f"{t:g}"],
+                (prob >= t) & vis,
+                prop_proj,
+                f_proj,
+                truth_rgb,
+                vis,
+                truth_iso,
+                f_ok,
+                f_spur,
+                f_auth,
+            )
+        for spec in acc.hysteresis_specs:
+            active = hysteresis_gate_mask(
+                prob,
+                vis,
+                spec.low,
+                spec.high,
+                connectivity=spec.connectivity,
+                max_component_pixels=spec.max_component_pixels,
+            )
+            _record_jpeg_mask(
+                acc.hysteresis_sweep[spec.name],
+                active,
+                prop_proj,
+                f_proj,
+                truth_rgb,
+                vis,
+                truth_iso,
+                f_ok,
+                f_spur,
+                f_auth,
             )
 
 
@@ -358,6 +485,7 @@ def _probe_suite(
     suite_cfg: dict[str, Any],
     thresholds: list[float],
     *,
+    hysteresis_specs: list[_HysteresisSpec],
     include_jpeg_cases: bool,
 ) -> dict[str, Any]:
     suite_path = _resolve_relative_path(runner.lab_dir, str(suite_cfg["paired_suite"]))
@@ -368,7 +496,7 @@ def _probe_suite(
     )
     benchmark_name, source_sha256, works = load_paired_suite(suite_path)
     fingerprint = hashlib.sha256((STROKES_VERSION + source_sha256).encode())
-    acc = _SuiteAccum(thresholds=thresholds)
+    acc = _SuiteAccum(thresholds=thresholds, hysteresis_specs=hysteresis_specs)
 
     for work in works:
         cases = fingerprinted_inputs(work, fingerprint)
@@ -410,6 +538,16 @@ def _probe_suite(
             t_key: {scope: dict(cnt) for scope, cnt in scopes.items()}
             for t_key, scopes in acc.sweep.items()
         },
+        **(
+            {
+                "hysteresis_sweep": {
+                    h_key: {scope: dict(cnt) for scope, cnt in scopes.items()}
+                    for h_key, scopes in acc.hysteresis_sweep.items()
+                }
+            }
+            if hysteresis_specs
+            else {}
+        ),
     }
 
 
@@ -429,6 +567,7 @@ def selector_probe_report(runner: Any, registry: ModelRegistry, spec_path: Path)
     base_entry = registry.get(base_alias)
 
     thresholds = [float(t) for t in spec.get("thresholds", DEFAULT_THRESHOLDS)]
+    hysteresis_specs = _parse_hysteresis_grid(spec.get("hysteresis_grid"))
     include_jpeg_cases = bool(spec.get("include_jpeg_cases", True))
     pass2_model = runner._get_model(pass2_entry)
 
@@ -441,6 +580,7 @@ def selector_probe_report(runner: Any, registry: ModelRegistry, spec_path: Path)
             pass2_model,
             suite_cfg,
             thresholds,
+            hysteresis_specs=hysteresis_specs,
             include_jpeg_cases=include_jpeg_cases,
         )
         for suite_cfg in spec.get("suites", [])
@@ -455,6 +595,7 @@ def selector_probe_report(runner: Any, registry: ModelRegistry, spec_path: Path)
         "base_model_alias": base_entry.alias,
         "base_weights_sha256": runner._weights_sha(base_entry),
         "thresholds": thresholds,
+        **({"hysteresis_grid": [s.to_dict() for s in hysteresis_specs]} if hysteresis_specs else {}),
         "suites": suites_out,
     }
     atomic_write_json(runner.lab_dir / "selector_probe_result.json", result)

@@ -69,13 +69,21 @@ class ModelEntry:
     added_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     polish_strength: float | None = None
     base_model_alias: str | None = None
+    gate_threshold: float | None = None
+    gate_high_threshold: float | None = None
+    gate_max_component_pixels: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
-        if payload.get("polish_strength") is None:
-            payload.pop("polish_strength", None)
-        if payload.get("base_model_alias") is None:
-            payload.pop("base_model_alias", None)
+        for opt_key in (
+            "polish_strength",
+            "base_model_alias",
+            "gate_threshold",
+            "gate_high_threshold",
+            "gate_max_component_pixels",
+        ):
+            if payload.get(opt_key) is None:
+                payload.pop(opt_key, None)
         return payload
 
     @classmethod
@@ -87,6 +95,12 @@ class ModelEntry:
         polish_val = None if raw_polish is None else float(raw_polish)
         raw_base = data.get("base_model_alias")
         base_alias = (str(raw_base).strip() or None) if raw_base is not None else None
+        raw_gate_th = data.get("gate_threshold")
+        gate_th = None if raw_gate_th is None else float(raw_gate_th)
+        raw_gate_hi = data.get("gate_high_threshold")
+        gate_hi = None if raw_gate_hi is None else float(raw_gate_hi)
+        raw_gate_cap = data.get("gate_max_component_pixels")
+        gate_cap = None if raw_gate_cap is None else int(raw_gate_cap)
         return cls(
             alias=str(data["alias"]),
             job_id=str(data["job_id"]),
@@ -109,6 +123,9 @@ class ModelEntry:
             added_at=str(data.get("added_at", datetime.now(UTC).isoformat())),
             polish_strength=polish_val,
             base_model_alias=base_alias,
+            gate_threshold=gate_th,
+            gate_high_threshold=gate_hi,
+            gate_max_component_pixels=gate_cap,
         )
 
 
