@@ -17,6 +17,7 @@ from ..data.dataset import PixelartDataset, collate_selective_refiner_batch
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
 from ..models.selective_refiner import SelectiveRefinerLoss
+from .progress import report_progress
 from .strokes import StrokeTrial
 from .structural_loss import (
     CraftFlatCoherentLoss,
@@ -783,6 +784,7 @@ def _run_selective_refiner_epoch(
             comp_sums=comp_sums,
         )
         gradients.record(norm, skipped)
+        report_progress("steps", i + 1, len(dataloader))
         total_loss += batch_loss
         if (i + 1) % log_every_n_steps == 0:
             progress_bar.set_postfix(
