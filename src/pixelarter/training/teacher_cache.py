@@ -39,6 +39,7 @@ from ..data.strokes import (
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
 from ..models.palette_refiner import GlobalCanvasPalette, extract_global_canvas_palette
+from .progress import report_progress
 
 PASS1_TEACHER_ARCHS = frozenset(
     {
@@ -506,11 +507,12 @@ class Pass1TeacherCache:
             return
         self.teacher.to(device).eval()
         try:
-            for path in self.image_paths:
+            for done, path in enumerate(self.image_paths, 1):
                 pair, entry = self._render_one(path, device, amp_dtype)
                 self._entries[path] = pair
                 if entry is not None:
                     self._selective_entries[path] = entry
+                report_progress("cache", done, len(self.image_paths))
         finally:
             self.teacher.to("cpu")
             if device.type == "cuda":
@@ -533,12 +535,13 @@ class Pass1TeacherCache:
 
         self.teacher.to(device).eval()
         try:
-            for idx in indices:
+            for done, idx in enumerate(indices, 1):
                 path = self.image_paths[idx]
                 pair, entry = self._render_one(path, device, amp_dtype)
                 self._entries[path] = pair
                 if entry is not None:
                     self._selective_entries[path] = entry
+                report_progress("refresh", done, count)
         finally:
             self.teacher.to("cpu")
             if device.type == "cuda":
