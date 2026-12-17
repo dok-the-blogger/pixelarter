@@ -340,7 +340,11 @@ def _slump_attractor_contour(
         mul = 2 if (d2_val < 0.28 and random.random() < 0.45) else 1
         sy = min(h - 1, max(0, cy + step_y * mul))
         sx = min(w - 1, max(0, cx + step_x * mul))
-        if locked_1px[sy, sx] or orig_same8[sy, sx] < 2 or orig_packed[sy, sx] == orig_packed[cy, cx]:
+        if (
+            locked_1px[sy, sx]
+            or orig_same8[sy, sx] < 2
+            or orig_packed[sy, sx] == orig_packed[cy, cx]
+        ):
             continue
         if random.random() < 0.86 * (1.0 - 0.62 * d2_val):
             out[cy, cx] = arr[sy, sx]
@@ -546,7 +550,9 @@ def _pick_from_table(
     return idx, fn
 
 
-def _pick_operator(exclude_idx: int | None = None) -> tuple[int, Callable[[np.ndarray], np.ndarray]]:
+def _pick_operator(
+    exclude_idx: int | None = None,
+) -> tuple[int, Callable[[np.ndarray], np.ndarray]]:
     return _pick_from_table(_OPERATORS, exclude_idx=exclude_idx)
 
 
@@ -570,6 +576,8 @@ def apply_pseudo_pixelart_v2_defects(img: Image.Image) -> Image.Image:
     if random.random() < 0.48:
         _, fn2 = _pick_from_table(_OPERATORS_V2, exclude_idx=idx1)
         corrupted = fn2(corrupted)
+    if not corrupted.flags.writeable:
+        corrupted = corrupted.copy()
     corrupted[locked_1px] = arr[locked_1px]
     return Image.fromarray(corrupted, mode="RGB")
 
@@ -621,13 +629,7 @@ def detect_dither_zones(packed: np.ndarray) -> np.ndarray:
 
     # 1-step 4-neighbor dilation restricted to alternating 2x2 cells captures patch corners/edges
     c_pad = np.pad(core, 1, mode="constant", constant_values=False)
-    dilated = (
-        core
-        | c_pad[:-2, 1:-1]
-        | c_pad[2:, 1:-1]
-        | c_pad[1:-1, :-2]
-        | c_pad[1:-1, 2:]
-    )
+    dilated = core | c_pad[:-2, 1:-1] | c_pad[2:, 1:-1] | c_pad[1:-1, :-2] | c_pad[1:-1, 2:]
     return in_alt & dilated
 
 
@@ -679,11 +681,7 @@ def apply_dither_to_gradient_mush(
     if r_val < 0.45:
         pad2 = np.pad(smooth, ((1, 1), (1, 1), (0, 0)), mode="edge")
         smooth = (
-            2.0 * smooth
-            + pad2[:-2, 1:-1]
-            + pad2[2:, 1:-1]
-            + pad2[1:-1, :-2]
-            + pad2[1:-1, 2:]
+            2.0 * smooth + pad2[:-2, 1:-1] + pad2[2:, 1:-1] + pad2[1:-1, :-2] + pad2[1:-1, 2:]
         ) / 6.0
 
     r_quant = float(rng.random()) if rng is not None else random.random()
@@ -730,7 +728,7 @@ def apply_systemic_contour_defects(
 
     # 1. Systemic 2px L-corner doubles along diagonal contours (excluding dither & 1px dots)
     l_prob = float(rng.uniform(0.28, 0.52))
-    for (pa, pb, col_a) in ((pu, pl, up), (pu, pr, up), (pd, pl, dn), (pd, pr, dn)):
+    for pa, pb, col_a in ((pu, pl, up), (pu, pr, up), (pd, pl, dn), (pd, pr, dn)):
         cand = (pa == pb) & (orig_packed != pa) & (~locked_1px) & (~dither_mask)
         if np.any(cand):
             r_grid = rng.random((h, w))
@@ -784,5 +782,7 @@ def apply_pseudo_pixelart_v3_defects(img: Image.Image) -> Image.Image:
     if random.random() < 0.58:
         _, fn2 = _pick_from_table(_OPERATORS_V3, exclude_idx=idx1)
         corrupted = fn2(corrupted)
+    if not corrupted.flags.writeable:
+        corrupted = corrupted.copy()
     corrupted[locked_1px] = arr[locked_1px]
     return Image.fromarray(corrupted, mode="RGB")

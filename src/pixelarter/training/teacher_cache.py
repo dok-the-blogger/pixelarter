@@ -30,6 +30,7 @@ from ..data.indexed import _decode_work
 from ..data.strokes import (
     ArcStroke,
     Stroke,
+    StrokeGrid,
     arc_candidates,
     corrupt_arcs,
     corrupt_strokes,
@@ -227,8 +228,8 @@ def _load_clean_work_full(path: Path) -> tuple[np.ndarray, np.ndarray, torch.Ten
     )
     _, first_idx = np.unique(packed, return_index=True)
     first_idx.sort()
-    target_pal = torch.from_numpy(np.ascontiguousarray(flat[first_idx])).to(torch.float32).div_(
-        255.0
+    target_pal = (
+        torch.from_numpy(np.ascontiguousarray(flat[first_idx])).to(torch.float32).div_(255.0)
     )
     return clean_u8, visible_u8, target_pal
 
@@ -309,7 +310,13 @@ class Pass1TeacherCache:
         return min(self.stroke_gap_limit, max(2, vis_pixels // 1536))
 
     def _maybe_inject_stroke_gaps(
-        self, clean_u8: np.ndarray, visible_u8: np.ndarray, source_u8: np.ndarray
+        self,
+        clean_u8: np.ndarray,
+        visible_u8: np.ndarray,
+        source_u8: np.ndarray,
+        *,
+        visible_bool: np.ndarray | None = None,
+        grid: StrokeGrid | None = None,
     ) -> tuple[np.ndarray, tuple[Stroke, ...]]:
         if self.stroke_gap_prob <= 0.0 or self._rng.random() >= self.stroke_gap_prob:
             return source_u8, ()
@@ -317,14 +324,16 @@ class Pass1TeacherCache:
         lengths = (3, 4, 5) if is_long else (1, 2)
         self._stroke_stats["gap_attempts"] += 1
         self._stroke_stats["long_gap_attempts" if is_long else "short_gap_attempts"] += 1
+        vis = visible_bool if visible_bool is not None else visible_u8.astype(bool)
         changed, events = corrupt_strokes(
             clean_u8,
-            visible_u8.astype(bool),
+            vis,
             bridge=False,
             rng=self._rng,
             source=source_u8,
             lengths=lengths,
             limit=self._effective_gap_limit(visible_u8),
+            grid=grid,
         )
         if not events:
             return source_u8, ()
@@ -359,17 +368,31 @@ class Pass1TeacherCache:
         return occupied
 
     def _maybe_inject_arc_gaps(
-        self, clean_u8: np.ndarray, visible_u8: np.ndarray, source_u8: np.ndarray
+        self,
+        clean_u8: np.ndarray,
+        visible_u8: np.ndarray,
+        source_u8: np.ndarray,
+        *,
+        visible_bool: np.ndarray | None = None,
+        grid: StrokeGrid | None = None,
+        arc_pool: list[ArcStroke] | tuple[ArcStroke, ...] | None = None,
     ) -> tuple[np.ndarray, tuple[ArcStroke, ...]]:
-        if self.arc_gap_prob <= 0.0 or self.arc_gap_limit <= 0 or self._rng.random() >= self.arc_gap_prob:
+        if (
+            self.arc_gap_prob <= 0.0
+            or self.arc_gap_limit <= 0
+            or self._rng.random() >= self.arc_gap_prob
+        ):
             return source_u8, ()
         self._stroke_stats["arc_gap_attempts"] += 1
+        vis = visible_bool if visible_bool is not None else visible_u8.astype(bool)
         changed, events = corrupt_arcs(
             clean_u8,
-            visible_u8.astype(bool),
+            vis,
             rng=self._rng,
             source=source_u8,
             limit=self.arc_gap_limit,
+            grid=grid,
+            candidates_pool=arc_pool,
         )
         if not events:
             return source_u8, ()
@@ -383,10 +406,14 @@ class Pass1TeacherCache:
         clean_u8: np.ndarray,
         visible_u8: np.ndarray,
         occupied: np.ndarray | None,
+        *,
+        visible_bool: np.ndarray | None = None,
+        grid: StrokeGrid | None = None,
     ) -> tuple[Stroke, ...]:
         if not self.collect_protected_openings or self.max_protected_openings <= 0:
             return ()
-        pool = list(protected_openings(clean_u8, visible_u8.astype(bool)))
+        vis = visible_bool if visible_bool is not None else visible_u8.astype(bool)
+        pool = list(protected_openings(clean_u8, vis, grid=grid))
         if not pool:
             return ()
         if occupied is not None:
@@ -404,10 +431,18 @@ class Pass1TeacherCache:
         clean_u8: np.ndarray,
         visible_u8: np.ndarray,
         occupied: np.ndarray | None,
+        *,
+        visible_bool: np.ndarray | None = None,
+        grid: StrokeGrid | None = None,
+        arc_pool: list[ArcStroke] | tuple[ArcStroke, ...] | None = None,
     ) -> tuple[ArcStroke, ...]:
         if not self.collect_clean_arcs or self.max_clean_arcs <= 0:
             return ()
-        pool = list(arc_candidates(clean_u8, visible_u8.astype(bool)))
+        if arc_pool is not None:
+            pool = list(arc_pool)
+        else:
+            vis = visible_bool if visible_bool is not None else visible_u8.astype(bool)
+            pool = list(arc_candidates(clean_u8, vis, grid=grid))
         if not pool:
             return ()
         if occupied is not None:
@@ -429,10 +464,14 @@ class Pass1TeacherCache:
         clean_u8: np.ndarray,
         visible_u8: np.ndarray,
         occupied: np.ndarray | None,
+        *,
+        visible_bool: np.ndarray | None = None,
+        grid: StrokeGrid | None = None,
     ) -> tuple[Stroke, ...]:
         if not self.collect_line_tips or self.max_line_tips <= 0:
             return ()
-        pool = list(protected_line_tips(clean_u8, visible_u8.astype(bool)))
+        vis = visible_bool if visible_bool is not None else visible_u8.astype(bool)
+        pool = list(protected_line_tips(clean_u8, vis, grid=grid))
         if not pool:
             return ()
         if occupied is not None:
@@ -461,12 +500,53 @@ class Pass1TeacherCache:
             source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
             self._stroke_stats["degraded_works"] += 1
 
-        source_u8, gaps = self._maybe_inject_stroke_gaps(clean_u8, visible_u8, source_u8)
-        source_u8, arc_gaps = self._maybe_inject_arc_gaps(clean_u8, visible_u8, source_u8)
+        need_grid = (
+            self.stroke_gap_prob > 0.0
+            or (self.arc_gap_prob > 0.0 and self.arc_gap_limit > 0)
+            or (self.collect_protected_openings and self.max_protected_openings > 0)
+            or (self.collect_clean_arcs and self.max_clean_arcs > 0)
+            or (self.collect_line_tips and self.max_line_tips > 0)
+        )
+        visible_bool = visible_u8.astype(bool) if need_grid else None
+        grid = StrokeGrid(clean_u8, visible_bool) if visible_bool is not None else None
+        arc_pool = (
+            tuple(arc_candidates(clean_u8, visible_bool, grid=grid))
+            if (
+                visible_bool is not None
+                and self.collect_clean_arcs
+                and self.max_clean_arcs > 0
+                and self.arc_gap_prob > 0.0
+                and self.arc_gap_limit > 0
+            )
+            else None
+        )
+
+        source_u8, gaps = self._maybe_inject_stroke_gaps(
+            clean_u8, visible_u8, source_u8, visible_bool=visible_bool, grid=grid
+        )
+        source_u8, arc_gaps = self._maybe_inject_arc_gaps(
+            clean_u8,
+            visible_u8,
+            source_u8,
+            visible_bool=visible_bool,
+            grid=grid,
+            arc_pool=arc_pool,
+        )
         occupied = self._occupied_gap_mask(visible_u8.shape, gaps, arc_gaps)
-        openings = self._sample_protected_openings(clean_u8, visible_u8, occupied)
-        clean_arcs = self._sample_clean_arcs(clean_u8, visible_u8, occupied)
-        line_tips = self._sample_line_tips(clean_u8, visible_u8, occupied)
+        openings = self._sample_protected_openings(
+            clean_u8, visible_u8, occupied, visible_bool=visible_bool, grid=grid
+        )
+        clean_arcs = self._sample_clean_arcs(
+            clean_u8,
+            visible_u8,
+            occupied,
+            visible_bool=visible_bool,
+            grid=grid,
+            arc_pool=arc_pool,
+        )
+        line_tips = self._sample_line_tips(
+            clean_u8, visible_u8, occupied, visible_bool=visible_bool, grid=grid
+        )
 
         pass1_u8 = infer_pass1_canvas_u8(
             self.teacher,

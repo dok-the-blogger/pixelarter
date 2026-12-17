@@ -1,4 +1,4 @@
-"""Selective corruption of 1px runs and intentional gaps on the logical pixel grid."""
+"""Selective corruption of 1px runs, curved arches, and intentional openings on the pixel grid."""
 
 from dataclasses import dataclass
 
@@ -35,6 +35,25 @@ class Stroke:
         return (y - self.dx, x + self.dy), (y + self.dx, x - self.dy)
 
 
+@dataclass(frozen=True)
+class ArcStroke:
+    """A thin 1px curved arch with two intact anchors, an offset apex, and a clear chord."""
+
+    anchor_a: tuple[int, int]
+    anchor_b: tuple[int, int]
+    arc_path: tuple[tuple[int, int], ...]
+    chord_path: tuple[tuple[int, int], ...]
+    outer_path: tuple[tuple[int, int], ...]
+    kind: str = "arc_arch"
+
+    @property
+    def length(self) -> int:
+        return len(self.arc_path)
+
+    def all_points(self) -> tuple[tuple[int, int], ...]:
+        return (self.anchor_a, *self.arc_path, self.anchor_b)
+
+
 def _interior(valid: np.ndarray) -> np.ndarray:
     padded = np.pad(valid.astype(bool), 1)
     return np.lib.stride_tricks.sliding_window_view(padded, (3, 3)).all(axis=(2, 3))
@@ -51,66 +70,12 @@ def _shift(a: np.ndarray, dy: int, dx: int) -> np.ndarray:
     return out
 
 
-def _parallel(keys, interior, degree, dy, dx, ahead):
-    # Two parallel 1px strands sharing an intact one-cell channel.
-    strand = interior & (degree == 2)
-    for sign in (-1, 1):
-        strand &= _shift(keys, sign * dx, -sign * dy) == keys
-    channel = ahead(keys, 1)
-    parallel = strand & ahead(strand, 2) & (ahead(keys, 2) == keys) & (channel != keys)
-    for sign in (-1, 1):
-        parallel &= _shift(channel, sign * dx, -sign * dy) == channel
-    for y, x in zip(*np.nonzero(parallel), strict=True):
-        yield Stroke(int(y), int(x), dy, dx, 1, "parallel")
-
-
-def _direction_candidates(keys, interior, degree, dy, dx, bridge, lengths):
-    """Use existing RGB runs only. A diagonal already connects corner-touching cells."""
-
-    def ahead(arr, step):
-        return _shift(arr, dy * step, dx * step)
-
-    a = _shift(keys, -dx, dy)
-    b = _shift(keys, dx, -dy)
-    same_sides = a == b
-    on_background = a == keys
-    prev = ahead(keys, -1) == keys
-    nxt = ahead(keys, 1) == keys
-    # No same-color support off the axis (thick lines, crossings, checkerboards).
-    thin = interior & (degree == prev.astype(np.uint8) + nxt)
-    dashed = thin & prev & ahead(interior, -1)
-    ends = thin & nxt & ahead(interior, 1)
-    if bridge and (dy == 0 or dx == 0) and 1 in lengths:
-        yield from _parallel(keys, interior, degree, dy, dx, ahead)
-    for length in lengths:
-        step = length + 1
-        same = ahead(keys, step) == keys
-        if bridge:
-            # Require two collinear segments or a genuine rhythm of at least three dots.
-            pair = dashed & ahead(ends, step)
-            dot = thin & (degree == 0)
-            repeated = (ahead(dot, -step) & (ahead(keys, -step) == keys)) | (
-                ahead(dot, 2 * step) & (ahead(keys, 2 * step) == keys)
-            )
-            dotted = dot & ahead(dot, step) & repeated
-            viable = (pair | dotted) & same
-            for k in range(1, step):
-                # Only close gaps in a homogeneous background, never across an edge.
-                viable &= ahead(interior, k) & (ahead(keys, k) != keys)
-                viable &= ahead(same_sides & on_background, k)
-                viable &= ahead(keys, k) == ahead(keys, 1)
-        else:
-            viable = dashed & ahead(ends, step) & same
-            inside = ahead(same_sides, 1)
-            for k in range(1, step):
-                viable &= ahead(thin, k) & (ahead(keys, k) == keys)
-                viable &= ahead(same_sides, k) == inside
-        if bridge:
-            yield from _events(viable & dotted, dy, dx, length, "dotted")
-            yield from _events(viable & pair, dy, dx, length, "dashed")
-        else:
-            yield from _events(viable & inside, dy, dx, length, "interior")
-            yield from _events(viable & ~inside, dy, dx, length, "boundary")
+def _degree_8(keys: np.ndarray) -> np.ndarray:
+    degree = np.zeros(keys.shape, dtype=np.uint8)
+    for dy, dx in _DIRECTIONS:
+        degree += _shift(keys, dy, dx) == keys
+        degree += _shift(keys, -dy, -dx) == keys
+    return degree
 
 
 def _events(mask, dy, dx, length, kind):
@@ -118,59 +83,386 @@ def _events(mask, dy, dx, length, kind):
         yield Stroke(int(y), int(x), dy, dx, length, kind)
 
 
-def candidates(rgb, valid, *, bridge, lengths=None):
+class StrokeGrid:
+    """Precomputed zero-copy padded color/visibility/degree grid with sparse low-degree indices."""
+
+    __slots__ = (
+        "h",
+        "w",
+        "pad",
+        "keys",
+        "interior",
+        "degree",
+        "keys_pad",
+        "interior_pad",
+        "degree_pad",
+        "deg1_y",
+        "deg1_x",
+        "deg2_y",
+        "deg2_x",
+        "lowdeg_y",
+        "lowdeg_x",
+    )
+
+    def __init__(self, rgb: np.ndarray, valid: np.ndarray, *, pad: int = 14) -> None:
+        p = max(2, int(pad))
+        self.h, self.w = rgb.shape[:2]
+        self.pad = p
+        keys = _pack_rgb(rgb)
+        interior = _interior(valid)
+        self.keys = keys
+        self.interior = interior
+        kp = np.pad(keys, p, mode="constant", constant_values=0)
+        self.keys_pad = kp
+        self.interior_pad = np.pad(interior, p, mode="constant", constant_values=False)
+
+        h, w = self.h, self.w
+        deg = (
+            (kp[p : p + h, p + 1 : p + 1 + w] == keys).astype(np.uint8)
+            + (kp[p : p + h, p - 1 : p - 1 + w] == keys)
+            + (kp[p + 1 : p + 1 + h, p : p + w] == keys)
+            + (kp[p - 1 : p - 1 + h, p : p + w] == keys)
+            + (kp[p + 1 : p + 1 + h, p + 1 : p + 1 + w] == keys)
+            + (kp[p - 1 : p - 1 + h, p - 1 : p - 1 + w] == keys)
+            + (kp[p + 1 : p + 1 + h, p - 1 : p - 1 + w] == keys)
+            + (kp[p - 1 : p - 1 + h, p + 1 : p + 1 + w] == keys)
+        )
+        self.degree = deg
+        self.degree_pad = np.pad(deg, p, mode="constant", constant_values=0)
+
+        self.deg1_y, self.deg1_x = np.nonzero(interior & (deg == 1))
+        self.deg2_y, self.deg2_x = np.nonzero(interior & (deg == 2))
+        self.lowdeg_y, self.lowdeg_x = np.nonzero(interior & (deg <= 2))
+
+    def ensure_pad(self, required_pad: int) -> "StrokeGrid":
+        if required_pad <= self.pad:
+            return self
+        p = int(required_pad)
+        extra = p - self.pad
+        clone = object.__new__(StrokeGrid)
+        clone.h, clone.w, clone.pad = self.h, self.w, p
+        clone.keys, clone.interior, clone.degree = self.keys, self.interior, self.degree
+        clone.keys_pad = np.pad(self.keys_pad, extra, mode="constant", constant_values=0)
+        clone.interior_pad = np.pad(
+            self.interior_pad, extra, mode="constant", constant_values=False
+        )
+        clone.degree_pad = np.pad(self.degree_pad, extra, mode="constant", constant_values=0)
+        clone.deg1_y, clone.deg1_x = self.deg1_y, self.deg1_x
+        clone.deg2_y, clone.deg2_x = self.deg2_y, self.deg2_x
+        clone.lowdeg_y, clone.lowdeg_x = self.lowdeg_y, self.lowdeg_x
+        return clone
+
+
+def _resolve_grid(
+    rgb: np.ndarray,
+    valid: np.ndarray,
+    grid: StrokeGrid | None,
+    required_pad: int,
+) -> StrokeGrid:
+    if grid is None:
+        return StrokeGrid(rgb, valid, pad=max(14, required_pad))
+    return grid.ensure_pad(required_pad)
+
+
+def _yield_strokes(
+    yo: np.ndarray, xo: np.ndarray, mask: np.ndarray, dy: int, dx: int, length: int, kind: str
+):
+    if np.any(mask):
+        for y, x in zip(yo[mask].tolist(), xo[mask].tolist(), strict=True):
+            yield Stroke(y, x, dy, dx, length, kind)
+
+
+def _yield_parallel_1px(grid: StrokeGrid, dy: int, dx: int):
+    if grid.deg2_y.size == 0:
+        return
+    p = grid.pad
+    kp, ip, dp = grid.keys_pad, grid.interior_pad, grid.degree_pad
+    d2y, d2x = grid.deg2_y, grid.deg2_x
+    p2y, p2x = d2y + p, d2x + p
+    k2 = kp[p2y, p2x]
+    s_here = (kp[p2y - dx, p2x + dy] == k2) & (kp[p2y + dx, p2x - dy] == k2)
+    if not np.any(s_here):
+        return
+    i2 = np.flatnonzero(s_here)
+    qy, qx, qk = p2y[i2], p2x[i2], k2[i2]
+    ny2, nx2 = qy + 2 * dy, qx + 2 * dx
+    ch = kp[qy + dy, qx + dx]
+    par = (
+        ip[ny2, nx2]
+        & (dp[ny2, nx2] == 2)
+        & (kp[ny2, nx2] == qk)
+        & (kp[ny2 - dx, nx2 + dy] == qk)
+        & (kp[ny2 + dx, nx2 - dy] == qk)
+        & (ch != qk)
+        & (kp[qy + dy - dx, qx + dx + dy] == ch)
+        & (kp[qy + dy + dx, qx + dx - dy] == ch)
+    )
+    yield from _yield_strokes(d2y[i2], d2x[i2], par, dy, dx, 1, "parallel")
+
+
+def _candidates_bridge_dir(
+    grid: StrokeGrid,
+    dy: int,
+    dx: int,
+    lengths: tuple[int, ...],
+    max_step: int,
+    py: np.ndarray,
+    px: np.ndarray,
+    k0: np.ndarray,
+    d0: np.ndarray,
+):
+    if (dy == 0 or dx == 0) and 1 in lengths:
+        yield from _yield_parallel_1px(grid, dy, dx)
+
+    kp, ip, dp = grid.keys_pad, grid.interior_pad, grid.degree_pad
+    prev_eq = kp[py - dy, px - dx] == k0
+    nxt_eq = kp[py + dy, px + dx] == k0
+    thin = d0 == (prev_eq.astype(np.uint8) + nxt_eq)
+    dashed = thin & prev_eq & ip[py - dy, px - dx]
+    dot = thin & (d0 == 0)
+    start_cand = dashed | dot
+    if not np.any(start_cand):
+        return
+
+    idx = np.flatnonzero(start_cand)
+    qy, qx, qk = py[idx], px[idx], k0[idx]
+    yo, xo = grid.lowdeg_y[idx], grid.lowdeg_x[idx]
+    q_dashed, q_dot = dashed[idx], dot[idx]
+
+    k1 = kp[qy + dy, qx + dx]
+    cum: dict[int, np.ndarray] = {}
+    acc = np.ones(len(idx), dtype=bool)
+    for k in range(1, max_step):
+        ky, kx = qy + dy * k, qx + dx * k
+        kk = kp[ky, kx]
+        ka = kp[ky - dx, kx + dy]
+        kb = kp[ky + dx, kx - dy]
+        acc = acc & ip[ky, kx] & (kk != qk) & (ka == kb) & (ka == kk) & (kk == k1)
+        cum[k] = acc
+
+    for length in lengths:
+        step = length + 1
+        sy, sx = dy * step, dx * step
+        ny_s, nx_s = qy + sy, qx + sx
+        v_base = (kp[ny_s, nx_s] == qk) & cum[length]
+        if not np.any(v_base):
+            continue
+        e_prev = kp[ny_s - dy, nx_s - dx] == qk
+        e_nxt = kp[ny_s + dy, nx_s + dx] == qk
+        e_thin = ip[ny_s, nx_s] & (dp[ny_s, nx_s] == (e_prev.astype(np.uint8) + e_nxt))
+        pair = q_dashed & e_thin & e_nxt & ip[ny_s + dy, nx_s + dx]
+
+        dot_step = ip[ny_s, nx_s] & (dp[ny_s, nx_s] == 0)
+        neg_y, neg_x = qy - sy, qx - sx
+        rep_neg = ip[neg_y, neg_x] & (dp[neg_y, neg_x] == 0) & (kp[neg_y, neg_x] == qk)
+        pos2_y, pos2_x = qy + 2 * sy, qx + 2 * sx
+        rep_pos2 = ip[pos2_y, pos2_x] & (dp[pos2_y, pos2_x] == 0) & (kp[pos2_y, pos2_x] == qk)
+        dotted = q_dot & dot_step & (rep_neg | rep_pos2)
+
+        yield from _yield_strokes(yo, xo, v_base & dotted, dy, dx, length, "dotted")
+        yield from _yield_strokes(yo, xo, v_base & pair, dy, dx, length, "dashed")
+
+
+def _candidates_break_dir(
+    grid: StrokeGrid,
+    dy: int,
+    dx: int,
+    lengths: tuple[int, ...],
+    max_step: int,
+    py: np.ndarray,
+    px: np.ndarray,
+    k0: np.ndarray,
+    d0: np.ndarray,
+):
+    kp, ip, dp = grid.keys_pad, grid.interior_pad, grid.degree_pad
+    prev_eq = kp[py - dy, px - dx] == k0
+    nxt_eq = kp[py + dy, px + dx] == k0
+    thin = d0 == (prev_eq.astype(np.uint8) + nxt_eq)
+    dashed = thin & prev_eq & ip[py - dy, px - dx]
+    if not np.any(dashed):
+        return
+
+    idx = np.flatnonzero(dashed)
+    qy, qx, qk = py[idx], px[idx], k0[idx]
+    yo, xo = grid.lowdeg_y[idx], grid.lowdeg_x[idx]
+
+    inside = kp[qy + dy - dx, qx + dx + dy] == kp[qy + dy + dx, qx + dx - dy]
+    cum: dict[int, np.ndarray] = {}
+    acc = np.ones(len(idx), dtype=bool)
+    for k in range(1, max_step):
+        ky, kx = qy + dy * k, qx + dx * k
+        k_prev = kp[ky - dy, kx - dx] == qk
+        k_nxt = kp[ky + dy, kx + dx] == qk
+        k_thin = ip[ky, kx] & (dp[ky, kx] == (k_prev.astype(np.uint8) + k_nxt))
+        k_ss = kp[ky - dx, kx + dy] == kp[ky + dx, kx - dy]
+        acc = acc & k_thin & (kp[ky, kx] == qk) & (k_ss == inside)
+        cum[k] = acc
+
+    for length in lengths:
+        step = length + 1
+        ny_s, nx_s = qy + dy * step, qx + dx * step
+        same = kp[ny_s, nx_s] == qk
+        e_prev = kp[ny_s - dy, nx_s - dx] == qk
+        e_nxt = kp[ny_s + dy, nx_s + dx] == qk
+        e_thin = ip[ny_s, nx_s] & (dp[ny_s, nx_s] == (e_prev.astype(np.uint8) + e_nxt))
+        viable = e_thin & e_nxt & ip[ny_s + dy, nx_s + dx] & same & cum[length]
+        yield from _yield_strokes(yo, xo, viable & inside, dy, dx, length, "interior")
+        yield from _yield_strokes(yo, xo, viable & ~inside, dy, dx, length, "boundary")
+
+
+def candidates(
+    rgb: np.ndarray,
+    valid: np.ndarray,
+    *,
+    bridge: bool,
+    lengths=None,
+    grid: StrokeGrid | None = None,
+):
     """Yield thin straight runs in four orientations, excluding invalid neighborhoods."""
     if lengths is None:
         lengths = (1, 2) if bridge else (1, 2, 3, 4, 5)
-    keys = _pack_rgb(rgb)
-    interior = _interior(valid)
-    degree = np.zeros_like(keys, dtype=np.uint8)
+    clean_lengths = tuple(int(n) for n in lengths if n >= 1)
+    if not clean_lengths:
+        return
+    max_step = max(clean_lengths) + 1
+    req_pad = (2 * max_step + 1) if bridge else (max_step + 2)
+    g = _resolve_grid(rgb, valid, grid, req_pad)
+    if g.lowdeg_y.size == 0:
+        return
+
+    py, px = g.lowdeg_y + g.pad, g.lowdeg_x + g.pad
+    k0 = g.keys_pad[py, px]
+    d0 = g.degree_pad[py, px]
+    runner = _candidates_bridge_dir if bridge else _candidates_break_dir
     for dy, dx in _DIRECTIONS:
-        degree += _shift(keys, dy, dx) == keys
-        degree += _shift(keys, -dy, -dx) == keys
-    for dy, dx in _DIRECTIONS:
-        yield from _direction_candidates(keys, interior, degree, dy, dx, bridge, lengths)
+        yield from runner(g, dy, dx, clean_lengths, max_step, py, px, k0, d0)
 
 
-def protected_openings(rgb, visible, *, lengths=(1, 2, 3, 4, 5)):
+def _boundary_openings_by_len(
+    grid: StrokeGrid, dy: int, dx: int, multi_lengths: tuple[int, ...], max_len: int
+) -> dict[int, tuple[list[int], list[int]]]:
+    out: dict[int, tuple[list[int], list[int]]] = {}
+    if grid.deg1_y.size == 0:
+        return out
+    p = grid.pad
+    kp, ip, dp = grid.keys_pad, grid.interior_pad, grid.degree_pad
+    d1y, d1x = grid.deg1_y, grid.deg1_x
+    py, px = d1y + p, d1x + p
+    k0 = kp[py, px]
+    st_ok = ip[py - dy, px - dx] & (kp[py - dy, px - dx] == k0)
+    if not np.any(st_ok):
+        return out
+
+    idx = np.flatnonzero(st_ok)
+    qy, qx, qk = py[idx], px[idx], k0[idx]
+    yo, xo = d1y[idx], d1x[idx]
+    acc_l = np.ones(len(idx), dtype=bool)
+    acc_r = np.ones(len(idx), dtype=bool)
+    cum_l: dict[int, np.ndarray] = {}
+    cum_r: dict[int, np.ndarray] = {}
+    for i in range(1, max_len + 1):
+        iy, ix = qy + dy * i, qx + dx * i
+        centre = kp[iy, ix]
+        good = ip[iy, ix] & (centre != qk)
+        one = kp[iy - dx, ix + dy]
+        two = kp[iy + dx, ix - dy]
+        neq = one != two
+        acc_l = acc_l & good & (centre == one) & neq & (two != qk)
+        acc_r = acc_r & good & (centre == two) & neq & (one != qk)
+        cum_l[i], cum_r[i] = acc_l, acc_r
+
+    for length in multi_lengths:
+        stop = length + 1
+        ny_s, nx_s = qy + dy * stop, qx + dx * stop
+        end_ok = (
+            (kp[ny_s, nx_s] == qk)
+            & ip[ny_s, nx_s]
+            & (dp[ny_s, nx_s] == 1)
+            & ip[ny_s + dy, nx_s + dx]
+            & (kp[ny_s + dy, nx_s + dx] == qk)
+        )
+        hit = end_ok & (cum_l[length] | cum_r[length])
+        if np.any(hit):
+            out[length] = (yo[hit].tolist(), xo[hit].tolist())
+    return out
+
+
+def _parallel_openings_by_len(
+    grid: StrokeGrid, dy: int, dx: int, multi_lengths: tuple[int, ...], max_len: int
+) -> dict[int, tuple[list[int], list[int]]]:
+    out: dict[int, tuple[list[int], list[int]]] = {}
+    if (dy * dx != 0) or grid.deg2_y.size == 0:
+        return out
+    p = grid.pad
+    kp, ip, dp = grid.keys_pad, grid.interior_pad, grid.degree_pad
+    d2y, d2x = grid.deg2_y, grid.deg2_x
+    py, px = d2y + p, d2x + p
+    k0 = kp[py, px]
+    r_ok = (kp[py - dx, px + dy] == k0) & (kp[py + dx, px - dy] == k0)
+    if not np.any(r_ok):
+        return out
+
+    idx = np.flatnonzero(r_ok)
+    qy, qx, qk = py[idx], px[idx], k0[idx]
+    yo, xo = d2y[idx], d2x[idx]
+    k1 = kp[qy + dy, qx + dx]
+    acc_p = np.ones(len(idx), dtype=bool)
+    cum_p: dict[int, np.ndarray] = {}
+    for i in range(1, max_len + 1):
+        iy, ix = qy + dy * i, qx + dx * i
+        centre = kp[iy, ix]
+        one = kp[iy - dx, ix + dy]
+        two = kp[iy + dx, ix - dy]
+        acc_p = (
+            acc_p & ip[iy, ix] & (centre != qk) & (one == two) & (one == centre) & (centre == k1)
+        )
+        cum_p[i] = acc_p
+
+    for length in multi_lengths:
+        stop = length + 1
+        ny_s, nx_s = qy + dy * stop, qx + dx * stop
+        rail_end = (
+            (kp[ny_s, nx_s] == qk)
+            & ip[ny_s, nx_s]
+            & (dp[ny_s, nx_s] == 2)
+            & (kp[ny_s - dx, nx_s + dy] == qk)
+            & (kp[ny_s + dx, nx_s - dy] == qk)
+        )
+        hit = rail_end & cum_p[length]
+        if np.any(hit):
+            out[length] = (yo[hit].tolist(), xo[hit].tolist())
+    return out
+
+
+def protected_openings(
+    rgb: np.ndarray,
+    visible: np.ndarray,
+    *,
+    lengths=(1, 2, 3, 4, 5),
+    grid: StrokeGrid | None = None,
+):
     """Yield natural protected openings (dotted/dashed rhythms, parallel channels, boundary voids)."""
-    yield from candidates(rgb, visible, bridge=True, lengths=lengths)
-    multi_lengths = tuple(n for n in lengths if n >= 2)
+    clean_lengths = tuple(int(n) for n in lengths if n >= 1)
+    if not clean_lengths:
+        return
+    max_step = max(clean_lengths) + 1
+    g = _resolve_grid(rgb, visible, grid, 2 * max_step + 1)
+    yield from candidates(rgb, visible, bridge=True, lengths=clean_lengths, grid=g)
+
+    multi_lengths = tuple(n for n in clean_lengths if n >= 2)
     if not multi_lengths:
         return
-    keys = _pack_rgb(rgb)
-    valid = _interior(visible)
-    degree = np.zeros(keys.shape, dtype=np.uint8)
+    max_len = max(multi_lengths)
     for dy, dx in _DIRECTIONS:
-        for sign in (-1, 1):
-            degree += keys == _shift(keys, sign * dy, sign * dx)
-
-    for dy, dx in _DIRECTIONS:
-
-        def ahead(arr, n, dy=dy, dx=dx):
-            return _shift(arr, n * dy, n * dx)
-
-        a = _shift(keys, -dx, dy)
-        b = _shift(keys, dx, -dy)
-        rail = valid & (keys == a) & (keys == b) & (degree == 2)
-        ends = valid & (degree == 1)
-        start = ends & ahead(valid, -1) & (ahead(keys, -1) == keys)
-        end = ends & ahead(valid, 1) & (ahead(keys, 1) == keys)
+        b_by_len = _boundary_openings_by_len(g, dy, dx, multi_lengths, max_len)
+        p_by_len = _parallel_openings_by_len(g, dy, dx, multi_lengths, max_len)
         for length in multi_lengths:
-            stop = length + 1
-            same = ahead(keys, stop) == keys
-            boundary = start & same & ahead(end, stop)
-            parallel = rail & same & ahead(rail, stop) & (dy * dx == 0)
-            left, right = boundary.copy(), boundary.copy()
-            for i in range(1, stop):
-                centre = ahead(keys, i)
-                good = ahead(valid, i) & (centre != keys)
-                one, two = ahead(a, i), ahead(b, i)
-                left &= good & (centre == one) & (one != two) & (two != keys)
-                right &= good & (centre == two) & (one != two) & (one != keys)
-                parallel &= good & (one == two) & (one == centre) & (centre == ahead(keys, 1))
-            for mask, kind in ((left | right, "boundary"), (parallel, "parallel")):
-                yield from _events(mask, dy, dx, length, kind)
+            if length in b_by_len:
+                for y, x in zip(*b_by_len[length], strict=True):
+                    yield Stroke(y, x, dy, dx, length, "boundary")
+            if length in p_by_len:
+                for y, x in zip(*p_by_len[length], strict=True):
+                    yield Stroke(y, x, dy, dx, length, "parallel")
 
 
 def _fade(ink, background, fraction):
@@ -181,11 +473,21 @@ def _fade(ink, background, fraction):
     return blended
 
 
-def corrupt_strokes(truth, visible, *, bridge, rng, limit, source=None, lengths=None):
+def corrupt_strokes(
+    truth,
+    visible,
+    *,
+    bridge,
+    rng,
+    limit,
+    source=None,
+    lengths=None,
+    grid: StrokeGrid | None = None,
+):
     """Return a new RGB input and disjoint events. Leave existing damage untouched."""
     out = (truth if source is None else source).copy()
     available = visible & np.all(out == truth, axis=-1)
-    pool = list(candidates(truth, visible, bridge=bridge, lengths=lengths))
+    pool = list(candidates(truth, visible, bridge=bridge, lengths=lengths, grid=grid))
     if not pool or limit <= 0:
         return out, []
     rng.shuffle(pool)
@@ -214,117 +516,151 @@ def corrupt_strokes(truth, visible, *, bridge, rng, limit, source=None, lengths=
     return out, selected
 
 
-@dataclass(frozen=True)
-class ArcStroke:
-    """A thin 1px curved arch with two intact anchors, an offset apex, and a clear chord."""
-
-    anchor_a: tuple[int, int]
-    anchor_b: tuple[int, int]
-    arc_path: tuple[tuple[int, int], ...]
-    chord_path: tuple[tuple[int, int], ...]
-    outer_path: tuple[tuple[int, int], ...]
-    kind: str = "arc_arch"
-
-    @property
-    def length(self) -> int:
-        return len(self.arc_path)
-
-    def all_points(self) -> tuple[tuple[int, int], ...]:
-        return (self.anchor_a, *self.arc_path, self.anchor_b)
-
-
-def _degree_8(keys: np.ndarray) -> np.ndarray:
-    degree = np.zeros(keys.shape, dtype=np.uint8)
-    for dy, dx in _DIRECTIONS:
-        degree += _shift(keys, dy, dx) == keys
-        degree += _shift(keys, -dy, -dx) == keys
-    return degree
-
-
-def protected_line_tips(rgb, visible, *, length: int = 3):
+def protected_line_tips(
+    rgb: np.ndarray,
+    visible: np.ndarray,
+    *,
+    length: int = 3,
+    grid: StrokeGrid | None = None,
+):
     """Yield free 1px stroke endpoints pointing into open background with no opposing anchor."""
     if length < 1:
         return
-    keys = _pack_rgb(rgb)
-    interior = _interior(visible)
-    degree = _degree_8(keys)
+    g = _resolve_grid(rgb, visible, grid, length + 3)
+    if g.deg1_y.size == 0:
+        return
+    p = g.pad
+    kp, ip, dp = g.keys_pad, g.interior_pad, g.degree_pad
+    ty, tx = g.deg1_y, g.deg1_x
+    py, px = ty + p, tx + p
+    k0 = kp[py, px]
     all_dirs = _DIRECTIONS + tuple((-dy, -dx) for dy, dx in _DIRECTIONS)
     for dy, dx in all_dirs:
-
-        def ahead(arr, step, dy=dy, dx=dx):
-            return _shift(arr, dy * step, dx * step)
-
-        side_a = _shift(keys, -dx, dy)
-        side_b = _shift(keys, dx, -dy)
-        # Tip has degree 1 and its unique neighbor is an interior stroke pixel (degree >= 2).
-        tip = interior & (degree == 1)
-        prev_same = ahead(interior, -1) & (ahead(keys, -1) == keys) & (ahead(degree, -1) >= 2)
-        viable = tip & prev_same
-        bg = ahead(keys, 1)
-        viable &= bg != keys
-        for k in range(1, length + 1):
-            viable &= ahead(interior, k) & (ahead(keys, k) == bg)
-        # Reject if any same-color pixel appears in the forward cone (k=1..length+1 and sides).
+        ok = ip[py - dy, px - dx] & (kp[py - dy, px - dx] == k0) & (dp[py - dy, px - dx] >= 2)
+        if not np.any(ok):
+            continue
+        idx = np.flatnonzero(ok)
+        qy, qx, qk = py[idx], px[idx], k0[idx]
+        bg = kp[qy + dy, qx + dx]
+        m = (bg != qk) & ip[qy + dy, qx + dx]
+        for k in range(2, length + 1):
+            ky, kx = dy * k, dx * k
+            m &= ip[qy + ky, qx + kx] & (kp[qy + ky, qx + kx] == bg)
         for k in range(1, length + 2):
-            viable &= ahead(keys, k) != keys
-            viable &= ahead(side_a, k) != keys
-            viable &= ahead(side_b, k) != keys
-        yield from _events(viable, dy, dx, length, "line_tip")
+            ky, kx = dy * k, dx * k
+            if k == length + 1:
+                m &= kp[qy + ky, qx + kx] != qk
+            m &= (kp[qy + ky - dx, qx + kx + dy] != qk) & (kp[qy + ky + dx, qx + kx - dy] != qk)
+        yield from _yield_strokes(ty[idx], tx[idx], m, dy, dx, length, "line_tip")
 
 
-def arc_candidates(rgb, visible, *, lengths=(1, 2, 3)):
+def _arc_candidates_oriented(
+    grid: StrokeGrid,
+    dy: int,
+    dx: int,
+    ny: int,
+    nx: int,
+    clean_lengths: tuple[int, ...],
+    max_len: int,
+):
+    p = grid.pad
+    kp, ip, dp = grid.keys_pad, grid.interior_pad, grid.degree_pad
+    apy, apx = grid.deg2_y, grid.deg2_x
+    ay0, ax0 = apy - dy - ny, apx - dx - nx
+    py, px = ay0 + p, ax0 + p
+    k0 = kp[py, px]
+    c1_y, c1_x = py + dy, px + dx
+    o1_y, o1_x = py + dy + 2 * ny, px + dx + 2 * nx
+    base_ok = (
+        ip[py, px]
+        & (kp[apy + p, apx + p] == k0)
+        & ip[c1_y, c1_x]
+        & (kp[c1_y, c1_x] != k0)
+        & ip[o1_y, o1_x]
+        & (kp[o1_y, o1_x] != k0)
+    )
+    if not np.any(base_ok):
+        return
+
+    idx = np.flatnonzero(base_ok)
+    qy, qx, qk = py[idx], px[idx], k0[idx]
+    yo, xo = ay0[idx], ax0[idx]
+    cum: dict[int, np.ndarray] = {1: np.ones(len(idx), dtype=bool)}
+    acc = cum[1]
+    for k in range(2, max_len + 1):
+        cy, cx = dy * k, dx * k
+        apk_y, apk_x = cy + ny, cx + nx
+        ok_y, ok_x = cy + 2 * ny, cx + 2 * nx
+        acc = (
+            acc
+            & ip[qy + apk_y, qx + apk_x]
+            & (kp[qy + apk_y, qx + apk_x] == qk)
+            & (dp[qy + apk_y, qx + apk_x] == 2)
+            & ip[qy + cy, qx + cx]
+            & (kp[qy + cy, qx + cx] != qk)
+            & ip[qy + ok_y, qx + ok_x]
+            & (kp[qy + ok_y, qx + ok_x] != qk)
+        )
+        cum[k] = acc
+
+    for length in clean_lengths:
+        step = length + 1
+        by, bx = dy * step, dx * step
+        v = cum[length] & ip[qy + by, qx + bx] & (kp[qy + by, qx + bx] == qk)
+        if np.any(v):
+            for yi, xi in zip(yo[v].tolist(), xo[v].tolist(), strict=True):
+                yield ArcStroke(
+                    anchor_a=(yi, xi),
+                    anchor_b=(yi + by, xi + bx),
+                    arc_path=tuple((yi + dy * k + ny, xi + dx * k + nx) for k in range(1, step)),
+                    chord_path=tuple((yi + dy * k, xi + dx * k) for k in range(1, step)),
+                    outer_path=tuple(
+                        (yi + dy * k + 2 * ny, xi + dx * k + 2 * nx) for k in range(1, step)
+                    ),
+                )
+
+
+def arc_candidates(
+    rgb: np.ndarray,
+    visible: np.ndarray,
+    *,
+    lengths=(1, 2, 3),
+    grid: StrokeGrid | None = None,
+):
     """Yield 1px curved arches in four orientations (top/bottom/left/right) with clear chords."""
-    keys = _pack_rgb(rgb)
-    interior = _interior(visible)
-    degree = _degree_8(keys)
-
+    clean_lengths = tuple(int(n) for n in lengths if n >= 1)
+    if not clean_lengths:
+        return
+    max_len = max(clean_lengths)
+    g = _resolve_grid(rgb, visible, grid, max_len + 4)
+    if g.deg2_y.size == 0:
+        return
     for dy, dx in ((0, 1), (1, 0)):
         for sign in (-1, 1):
-            ny, nx = sign * dx, -sign * dy
-            for length in lengths:
-                if length < 1:
-                    continue
-                step = length + 1
-                anchor_b_y = dy * step
-                anchor_b_x = dx * step
-                viable = (
-                    interior
-                    & _shift(interior, anchor_b_y, anchor_b_x)
-                    & (_shift(keys, anchor_b_y, anchor_b_x) == keys)
-                )
-                for k in range(1, step):
-                    cy, cx = dy * k, dx * k
-                    ay, ax = cy + ny, cx + nx
-                    oy, ox = cy + 2 * ny, cx + 2 * nx
-                    # Apex is a genuine thin 1px arch (degree == 2), while chord & outer are non-ink.
-                    viable &= _shift(interior, ay, ax)
-                    viable &= _shift(keys, ay, ax) == keys
-                    viable &= _shift(degree, ay, ax) == 2
-                    viable &= _shift(interior, cy, cx) & (_shift(keys, cy, cx) != keys)
-                    viable &= _shift(interior, oy, ox) & (_shift(keys, oy, ox) != keys)
-                for y, x in zip(*np.nonzero(viable), strict=True):
-                    yi, xi = int(y), int(x)
-                    anchor_a = (yi, xi)
-                    anchor_b = (yi + anchor_b_y, xi + anchor_b_x)
-                    arc_path = tuple((yi + dy * k + ny, xi + dx * k + nx) for k in range(1, step))
-                    chord_path = tuple((yi + dy * k, xi + dx * k) for k in range(1, step))
-                    outer_path = tuple(
-                        (yi + dy * k + 2 * ny, xi + dx * k + 2 * nx) for k in range(1, step)
-                    )
-                    yield ArcStroke(
-                        anchor_a=anchor_a,
-                        anchor_b=anchor_b,
-                        arc_path=arc_path,
-                        chord_path=chord_path,
-                        outer_path=outer_path,
-                    )
+            yield from _arc_candidates_oriented(
+                g, dy, dx, sign * dx, -sign * dy, clean_lengths, max_len
+            )
 
 
-def corrupt_arcs(truth, visible, *, rng, limit, source=None, lengths=(1, 2, 3)):
+def corrupt_arcs(
+    truth,
+    visible,
+    *,
+    rng,
+    limit,
+    source=None,
+    lengths=(1, 2, 3),
+    grid: StrokeGrid | None = None,
+    candidates_pool: list[ArcStroke] | tuple[ArcStroke, ...] | None = None,
+):
     """Break 1px curved arches at their apex while leaving anchors and chords intact."""
     out = (truth if source is None else source).copy()
     available = visible & np.all(out == truth, axis=-1)
-    pool = list(arc_candidates(truth, visible, lengths=lengths))
+    pool = (
+        list(candidates_pool)
+        if candidates_pool is not None
+        else list(arc_candidates(truth, visible, lengths=lengths, grid=grid))
+    )
     if not pool or limit <= 0:
         return out, []
     rng.shuffle(pool)
