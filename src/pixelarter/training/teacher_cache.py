@@ -27,7 +27,15 @@ from PIL import Image
 from ..config import DegradationConfig, ModelConfig
 from ..data.degradations import DegradationPipeline
 from ..data.indexed import _decode_work
-from ..data.strokes import Stroke, corrupt_strokes, protected_openings
+from ..data.strokes import (
+    ArcStroke,
+    Stroke,
+    arc_candidates,
+    corrupt_arcs,
+    corrupt_strokes,
+    protected_line_tips,
+    protected_openings,
+)
 from ..inference.checkpoint import load_checkpoint
 from ..models.factory import build_model, canonical_model_name
 from ..models.palette_refiner import GlobalCanvasPalette, extract_global_canvas_palette
@@ -61,6 +69,9 @@ class SelectiveTeacherEntry:
     target_palette_f32: torch.Tensor
     gaps: tuple[Stroke, ...] = ()
     openings: tuple[Stroke, ...] = ()
+    arc_gaps: tuple[ArcStroke, ...] = ()
+    clean_arcs: tuple[ArcStroke, ...] = ()
+    line_tips: tuple[Stroke, ...] = ()
 
 
 def _extract_saved_model_dict(checkpoint: dict) -> tuple[dict | None, dict | None]:
@@ -240,6 +251,12 @@ class Pass1TeacherCache:
         stroke_gap_limit: int = 3,
         collect_protected_openings: bool = False,
         max_protected_openings: int = 24,
+        arc_gap_prob: float = 0.0,
+        arc_gap_limit: int = 3,
+        collect_clean_arcs: bool = False,
+        max_clean_arcs: int = 24,
+        collect_line_tips: bool = False,
+        max_line_tips: int = 32,
         seed: int | None = None,
     ) -> None:
         self.teacher = teacher.cpu().eval()
@@ -254,6 +271,12 @@ class Pass1TeacherCache:
         self.stroke_gap_limit = int(stroke_gap_limit)
         self.collect_protected_openings = bool(collect_protected_openings)
         self.max_protected_openings = int(max_protected_openings)
+        self.arc_gap_prob = float(arc_gap_prob)
+        self.arc_gap_limit = int(arc_gap_limit)
+        self.collect_clean_arcs = bool(collect_clean_arcs)
+        self.max_clean_arcs = int(max_clean_arcs)
+        self.collect_line_tips = bool(collect_line_tips)
+        self.max_line_tips = int(max_line_tips)
         self._rng = np.random.default_rng(seed)
         self.degrader = DegradationPipeline(
             degradation_config
@@ -313,22 +336,59 @@ class Pass1TeacherCache:
             self._stroke_stats["gap_pixels_total"] += int(ev.length)
         return np.ascontiguousarray(changed, dtype=np.uint8), tuple(events)
 
+    @staticmethod
+    def _occupied_gap_mask(
+        shape: tuple[int, int], gaps: tuple[Stroke, ...], arc_gaps: tuple[ArcStroke, ...]
+    ) -> np.ndarray | None:
+        if not gaps and not arc_gaps:
+            return None
+        occupied = np.zeros(shape, dtype=bool)
+        for g in gaps:
+            for py, px in g.path():
+                occupied[
+                    max(0, py - 1) : min(shape[0], py + 2),
+                    max(0, px - 1) : min(shape[1], px + 2),
+                ] = True
+        for ag in arc_gaps:
+            for py, px in (*ag.all_points(), *ag.chord_path):
+                occupied[
+                    max(0, py - 1) : min(shape[0], py + 2),
+                    max(0, px - 1) : min(shape[1], px + 2),
+                ] = True
+        return occupied
+
+    def _maybe_inject_arc_gaps(
+        self, clean_u8: np.ndarray, visible_u8: np.ndarray, source_u8: np.ndarray
+    ) -> tuple[np.ndarray, tuple[ArcStroke, ...]]:
+        if self.arc_gap_prob <= 0.0 or self.arc_gap_limit <= 0 or self._rng.random() >= self.arc_gap_prob:
+            return source_u8, ()
+        self._stroke_stats["arc_gap_attempts"] += 1
+        changed, events = corrupt_arcs(
+            clean_u8,
+            visible_u8.astype(bool),
+            rng=self._rng,
+            source=source_u8,
+            limit=self.arc_gap_limit,
+        )
+        if not events:
+            return source_u8, ()
+        self._stroke_stats["works_with_arc_gaps"] += 1
+        self._stroke_stats["arc_gap_events_total"] += len(events)
+        self._stroke_stats["arc_gap_pixels_total"] += sum(ev.length for ev in events)
+        return np.ascontiguousarray(changed, dtype=np.uint8), tuple(events)
+
     def _sample_protected_openings(
-        self, clean_u8: np.ndarray, visible_u8: np.ndarray, gaps: tuple[Stroke, ...]
+        self,
+        clean_u8: np.ndarray,
+        visible_u8: np.ndarray,
+        occupied: np.ndarray | None,
     ) -> tuple[Stroke, ...]:
         if not self.collect_protected_openings or self.max_protected_openings <= 0:
             return ()
         pool = list(protected_openings(clean_u8, visible_u8.astype(bool)))
         if not pool:
             return ()
-        if gaps:
-            occupied = np.zeros(visible_u8.shape, dtype=bool)
-            for g in gaps:
-                for py, px in g.path():
-                    occupied[
-                        max(0, py - 1) : min(occupied.shape[0], py + 2),
-                        max(0, px - 1) : min(occupied.shape[1], px + 2),
-                    ] = True
+        if occupied is not None:
             pool = [op for op in pool if not any(occupied[p] for p in op.path())]
             if not pool:
                 return ()
@@ -336,6 +396,52 @@ class Pass1TeacherCache:
         selected = tuple(pool[: self.max_protected_openings])
         self._stroke_stats["works_with_openings"] += 1
         self._stroke_stats["protected_openings_total"] += len(selected)
+        return selected
+
+    def _sample_clean_arcs(
+        self,
+        clean_u8: np.ndarray,
+        visible_u8: np.ndarray,
+        occupied: np.ndarray | None,
+    ) -> tuple[ArcStroke, ...]:
+        if not self.collect_clean_arcs or self.max_clean_arcs <= 0:
+            return ()
+        pool = list(arc_candidates(clean_u8, visible_u8.astype(bool)))
+        if not pool:
+            return ()
+        if occupied is not None:
+            pool = [
+                arc
+                for arc in pool
+                if not any(occupied[p] for p in (*arc.all_points(), *arc.chord_path))
+            ]
+            if not pool:
+                return ()
+        self._rng.shuffle(pool)
+        selected = tuple(pool[: self.max_clean_arcs])
+        self._stroke_stats["works_with_clean_arcs"] += 1
+        self._stroke_stats["clean_arcs_total"] += len(selected)
+        return selected
+
+    def _sample_line_tips(
+        self,
+        clean_u8: np.ndarray,
+        visible_u8: np.ndarray,
+        occupied: np.ndarray | None,
+    ) -> tuple[Stroke, ...]:
+        if not self.collect_line_tips or self.max_line_tips <= 0:
+            return ()
+        pool = list(protected_line_tips(clean_u8, visible_u8.astype(bool)))
+        if not pool:
+            return ()
+        if occupied is not None:
+            pool = [tip for tip in pool if not any(occupied[p] for p in tip.path())]
+            if not pool:
+                return ()
+        self._rng.shuffle(pool)
+        selected = tuple(pool[: self.max_line_tips])
+        self._stroke_stats["works_with_line_tips"] += 1
+        self._stroke_stats["line_tips_total"] += len(selected)
         return selected
 
     def _render_one(
@@ -355,7 +461,11 @@ class Pass1TeacherCache:
             self._stroke_stats["degraded_works"] += 1
 
         source_u8, gaps = self._maybe_inject_stroke_gaps(clean_u8, visible_u8, source_u8)
-        openings = self._sample_protected_openings(clean_u8, visible_u8, gaps)
+        source_u8, arc_gaps = self._maybe_inject_arc_gaps(clean_u8, visible_u8, source_u8)
+        occupied = self._occupied_gap_mask(visible_u8.shape, gaps, arc_gaps)
+        openings = self._sample_protected_openings(clean_u8, visible_u8, occupied)
+        clean_arcs = self._sample_clean_arcs(clean_u8, visible_u8, occupied)
+        line_tips = self._sample_line_tips(clean_u8, visible_u8, occupied)
 
         pass1_u8 = infer_pass1_canvas_u8(
             self.teacher,
@@ -379,6 +489,9 @@ class Pass1TeacherCache:
             target_palette_f32=target_pal,
             gaps=gaps,
             openings=openings,
+            arc_gaps=arc_gaps,
+            clean_arcs=clean_arcs,
+            line_tips=line_tips,
         )
         return pair, entry
 

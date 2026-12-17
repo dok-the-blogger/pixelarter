@@ -212,3 +212,141 @@ def corrupt_strokes(truth, visible, *, bridge, rng, limit, source=None, lengths=
         if len(selected) >= limit:
             break
     return out, selected
+
+
+@dataclass(frozen=True)
+class ArcStroke:
+    """A thin 1px curved arch with two intact anchors, an offset apex, and a clear chord."""
+
+    anchor_a: tuple[int, int]
+    anchor_b: tuple[int, int]
+    arc_path: tuple[tuple[int, int], ...]
+    chord_path: tuple[tuple[int, int], ...]
+    outer_path: tuple[tuple[int, int], ...]
+    kind: str = "arc_arch"
+
+    @property
+    def length(self) -> int:
+        return len(self.arc_path)
+
+    def all_points(self) -> tuple[tuple[int, int], ...]:
+        return (self.anchor_a, *self.arc_path, self.anchor_b)
+
+
+def _degree_8(keys: np.ndarray) -> np.ndarray:
+    degree = np.zeros(keys.shape, dtype=np.uint8)
+    for dy, dx in _DIRECTIONS:
+        degree += _shift(keys, dy, dx) == keys
+        degree += _shift(keys, -dy, -dx) == keys
+    return degree
+
+
+def protected_line_tips(rgb, visible, *, length: int = 3):
+    """Yield free 1px stroke endpoints pointing into open background with no opposing anchor."""
+    if length < 1:
+        return
+    keys = _pack_rgb(rgb)
+    interior = _interior(visible)
+    degree = _degree_8(keys)
+    all_dirs = _DIRECTIONS + tuple((-dy, -dx) for dy, dx in _DIRECTIONS)
+    for dy, dx in all_dirs:
+
+        def ahead(arr, step, dy=dy, dx=dx):
+            return _shift(arr, dy * step, dx * step)
+
+        side_a = _shift(keys, -dx, dy)
+        side_b = _shift(keys, dx, -dy)
+        # Tip has degree 1 and its unique neighbor is an interior stroke pixel (degree >= 2).
+        tip = interior & (degree == 1)
+        prev_same = ahead(interior, -1) & (ahead(keys, -1) == keys) & (ahead(degree, -1) >= 2)
+        viable = tip & prev_same
+        bg = ahead(keys, 1)
+        viable &= bg != keys
+        for k in range(1, length + 1):
+            viable &= ahead(interior, k) & (ahead(keys, k) == bg)
+        # Reject if any same-color pixel appears in the forward cone (k=1..length+1 and sides).
+        for k in range(1, length + 2):
+            viable &= ahead(keys, k) != keys
+            viable &= ahead(side_a, k) != keys
+            viable &= ahead(side_b, k) != keys
+        yield from _events(viable, dy, dx, length, "line_tip")
+
+
+def arc_candidates(rgb, visible, *, lengths=(1, 2, 3)):
+    """Yield 1px curved arches in four orientations (top/bottom/left/right) with clear chords."""
+    keys = _pack_rgb(rgb)
+    interior = _interior(visible)
+    degree = _degree_8(keys)
+
+    for dy, dx in ((0, 1), (1, 0)):
+        for sign in (-1, 1):
+            ny, nx = sign * dx, -sign * dy
+            for length in lengths:
+                if length < 1:
+                    continue
+                step = length + 1
+                anchor_b_y = dy * step
+                anchor_b_x = dx * step
+                viable = (
+                    interior
+                    & _shift(interior, anchor_b_y, anchor_b_x)
+                    & (_shift(keys, anchor_b_y, anchor_b_x) == keys)
+                )
+                for k in range(1, step):
+                    cy, cx = dy * k, dx * k
+                    ay, ax = cy + ny, cx + nx
+                    oy, ox = cy + 2 * ny, cx + 2 * nx
+                    # Apex is a genuine thin 1px arch (degree == 2), while chord & outer are non-ink.
+                    viable &= _shift(interior, ay, ax)
+                    viable &= _shift(keys, ay, ax) == keys
+                    viable &= _shift(degree, ay, ax) == 2
+                    viable &= _shift(interior, cy, cx) & (_shift(keys, cy, cx) != keys)
+                    viable &= _shift(interior, oy, ox) & (_shift(keys, oy, ox) != keys)
+                for y, x in zip(*np.nonzero(viable), strict=True):
+                    yi, xi = int(y), int(x)
+                    anchor_a = (yi, xi)
+                    anchor_b = (yi + anchor_b_y, xi + anchor_b_x)
+                    arc_path = tuple((yi + dy * k + ny, xi + dx * k + nx) for k in range(1, step))
+                    chord_path = tuple((yi + dy * k, xi + dx * k) for k in range(1, step))
+                    outer_path = tuple(
+                        (yi + dy * k + 2 * ny, xi + dx * k + 2 * nx) for k in range(1, step)
+                    )
+                    yield ArcStroke(
+                        anchor_a=anchor_a,
+                        anchor_b=anchor_b,
+                        arc_path=arc_path,
+                        chord_path=chord_path,
+                        outer_path=outer_path,
+                    )
+
+
+def corrupt_arcs(truth, visible, *, rng, limit, source=None, lengths=(1, 2, 3)):
+    """Break 1px curved arches at their apex while leaving anchors and chords intact."""
+    out = (truth if source is None else source).copy()
+    available = visible & np.all(out == truth, axis=-1)
+    pool = list(arc_candidates(truth, visible, lengths=lengths))
+    if not pool or limit <= 0:
+        return out, []
+    rng.shuffle(pool)
+    selected = []
+    for event in pool:
+        check_pts = (*event.all_points(), *event.chord_path, *event.outer_path)
+        if not all(available[pt] for pt in check_pts):
+            continue
+        ink = truth[event.anchor_a]
+        use_chord_bg = bool(rng.integers(2) == 0)
+        bg_pts = event.chord_path if use_chord_bg else event.outer_path
+        fill = [truth[pt] for pt in bg_pts]
+        if event.length >= 2 and float(rng.random()) < 0.6:
+            fraction = float(rng.uniform(0.65, 0.85))
+            faded = [_fade(ink, bg, fraction) for bg in fill]
+            if all(px is not None for px in faded):
+                fill = faded
+        for pt, pixel in zip(event.arc_path, fill, strict=True):
+            out[pt] = pixel
+        selected.append(event)
+        for y, x in (*event.all_points(), *event.chord_path):
+            available[max(0, y - 1) : y + 2, max(0, x - 1) : x + 2] = False
+        if len(selected) >= limit:
+            break
+    return out, selected

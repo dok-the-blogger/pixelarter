@@ -364,6 +364,8 @@ def _build_criterion(
         return SelectiveRefinerLoss.v2().to(device), None
     if config.training.loss == "selective_refiner_v3":
         return SelectiveRefinerLoss.v3().to(device), None
+    if config.training.loss == "selective_refiner_v4":
+        return SelectiveRefinerLoss.v4().to(device), None
     return nn.L1Loss() if config.training.loss == "l1" else nn.MSELoss(), None
 
 
@@ -683,6 +685,16 @@ def _run_selective_refiner_step(
         if "opening_mask" in batch
         else None
     )
+    chord_mask = (
+        batch["chord_mask"].to(device, non_blocking=non_blocking)
+        if "chord_mask" in batch
+        else None
+    )
+    tip_mask = (
+        batch["tip_mask"].to(device, non_blocking=non_blocking)
+        if "tip_mask" in batch
+        else None
+    )
     th, tw = targets.shape[-2:]
     _, _, in_h, in_w = f_raw.shape
     in_hs, in_ws = (in_h - th) // 2, (in_w - tw) // 2
@@ -714,6 +726,8 @@ def _run_selective_refiner_step(
         coarse_rgb=coarse_c,
         gap_mask=gap_mask,
         opening_mask=opening_mask,
+        chord_mask=chord_mask,
+        tip_mask=tip_mask,
     )
     for k, v in batch_comps.items():
         comp_sums[k] = comp_sums.get(k, 0.0) + v
@@ -1114,7 +1128,12 @@ def _build_selective_teacher_cache(
     config: Config,
     is_selective: bool,
 ) -> Pass1TeacherCache:
-    is_v2 = is_selective and config.training.loss in ("selective_refiner_v2", "selective_refiner_v3")
+    is_v2 = is_selective and config.training.loss in (
+        "selective_refiner_v2",
+        "selective_refiner_v3",
+        "selective_refiner_v4",
+    )
+    is_v4 = is_selective and config.training.loss == "selective_refiner_v4"
     return Pass1TeacherCache(
         teacher,
         [],
@@ -1130,6 +1149,10 @@ def _build_selective_teacher_cache(
         stroke_long_prob=SELECTIVE_V2_STROKE_LONG_PROB if is_v2 else 0.5,
         stroke_gap_limit=SELECTIVE_V2_STROKE_GAP_LIMIT if is_v2 else 3,
         collect_protected_openings=is_v2,
+        arc_gap_prob=0.40 if is_v4 else 0.0,
+        arc_gap_limit=4 if is_v4 else 0,
+        collect_clean_arcs=is_v4,
+        collect_line_tips=is_v4,
         seed=config.training.seed,
     )
 
@@ -1195,7 +1218,11 @@ def _attach_teacher_cache_to_dataset(
     amp_dtype: torch.dtype | None,
 ) -> Pass1TeacherCache | None:
     is_selective = canonical_model_name(config.model.name) == "selective_multiscale_refiner_cnn"
-    is_v2 = is_selective and config.training.loss in ("selective_refiner_v2", "selective_refiner_v3")
+    is_v2 = is_selective and config.training.loss in (
+        "selective_refiner_v2",
+        "selective_refiner_v3",
+        "selective_refiner_v4",
+    )
     if teacher_cache is None and teacher_from is not None:
         teacher, t_win, t_tgt = load_pass1_teacher(
             teacher_from,

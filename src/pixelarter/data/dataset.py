@@ -245,6 +245,9 @@ class PixelartDataset(Dataset):
         )
         gaps = ()
         openings = ()
+        arc_gaps = ()
+        clean_arcs = ()
+        line_tips = ()
         if entry is not None:
             f_raw_u8 = entry.pass1_u8[np.ix_(ys, xs)].copy()
             source_u8 = entry.source_u8[np.ix_(ys, xs)].copy()
@@ -264,6 +267,9 @@ class PixelartDataset(Dataset):
             source_t = _hwc_uint8_to_tensor(source_u8)
             gaps = entry.gaps
             openings = getattr(entry, "openings", ())
+            arc_gaps = getattr(entry, "arc_gaps", ())
+            clean_arcs = getattr(entry, "clean_arcs", ())
+            line_tips = getattr(entry, "line_tips", ())
         else:
             if replacements:
                 deg_work = arr.copy()
@@ -303,8 +309,16 @@ class PixelartDataset(Dataset):
         center = slice(start, start + self.target_size)
         t_ys, t_xs = ys[center], xs[center]
         t_yv, t_xv = y_valid[center], x_valid[center]
-        gap_mask, opening_mask = _build_selective_stroke_masks(
-            gaps, openings, t_ys, t_xs, t_yv, t_xv
+        gap_mask, opening_mask, chord_mask, tip_mask = _build_selective_stroke_masks(
+            gaps,
+            openings,
+            t_ys,
+            t_xs,
+            t_yv,
+            t_xv,
+            arc_gaps=arc_gaps,
+            clean_arcs=clean_arcs,
+            line_tips=line_tips,
         )
         return {
             "f_raw": f_raw_t,
@@ -316,6 +330,8 @@ class PixelartDataset(Dataset):
             "target_palette": target_pal,
             "gap_mask": gap_mask,
             "opening_mask": opening_mask,
+            "chord_mask": chord_mask,
+            "tip_mask": tip_mask,
             "sampled_gaps": _sampled_gaps(gaps, t_ys[t_yv], t_xs[t_xv]),
         }
 
@@ -399,6 +415,8 @@ class PixelartDataset(Dataset):
                 "target_palette": sample["target_palette"],
                 "gap_mask": sample["gap_mask"],
                 "opening_mask": sample["opening_mask"],
+                "chord_mask": sample["chord_mask"],
+                "tip_mask": sample["tip_mask"],
                 "sampled_gaps": sample["sampled_gaps"],
             }
         if self.stroke_visibility:

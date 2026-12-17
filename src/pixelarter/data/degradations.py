@@ -28,6 +28,7 @@ _SPARSE_REPLACEMENT_PROBS = {
     "pseudo_pixelart_v2": 0.06,
     "unified_art_v1": 0.05,
     "unified_art_v2": 0.03,
+    "unified_art_v3": 0.03,
 }
 _RESCALE_PROBS = {
     "near_pixelart_rescale_v1": 0.30,
@@ -38,6 +39,7 @@ _RESCALE_PROBS = {
     "pseudo_pixelart_v2": 0.12,
     "unified_art_v1": 0.14,
     "unified_art_v2": 0.03,
+    "unified_art_v3": 0.03,
 }
 _QUASI_GRID_SPECS: tuple[tuple[int, int], ...] = (
     (2, 2),
@@ -246,6 +248,7 @@ class DegradationPipeline:
                 "pass2_palette_v3",
                 "unified_art_v1",
                 "unified_art_v2",
+                "unified_art_v3",
             )
         )
 
@@ -263,6 +266,7 @@ class DegradationPipeline:
                 "pass2_palette_v3",
                 "unified_art_v1",
                 "unified_art_v2",
+                "unified_art_v3",
             )
         )
 
@@ -295,7 +299,7 @@ class DegradationPipeline:
             subsampling = 2 if random.random() < 0.75 else 0
             return _jpeg(resampled, quality, subsampling=subsampling)
         if (
-            profile in ("near_pixelart_v4", "pseudo_pixelart_v1", "pseudo_pixelart_v2", "unified_art_v1", "unified_art_v2")
+            profile in ("near_pixelart_v4", "pseudo_pixelart_v1", "pseudo_pixelart_v2", "unified_art_v1", "unified_art_v2", "unified_art_v3")
             and random.random() < 0.12
         ):
             quality = random.randint(72, 95)
@@ -330,6 +334,7 @@ class DegradationPipeline:
             "pass2_palette_v3": self._pass2_palette_v3,
             "unified_art_v1": self._unified_art_v1,
             "unified_art_v2": self._unified_art_v2,
+            "unified_art_v3": self._unified_art_v3,
             "clean_weak_mix": self._clean_weak_mix,
             "restoration_v1": self._restoration_v1,
         }
@@ -598,6 +603,66 @@ class DegradationPipeline:
             return _jpeg_with_phase(
                 pseudo, quality, subsampling=subsampling, phase=_sample_v3_jpeg_phase()
             )
+        if p < 0.93:
+            return self._moderate_jpeg_blur(img)
+        rng = np.random.default_rng(random.getrandbits(64))
+        if random.random() < 0.65:
+            return apply_pass2_v3_drift_and_halo(img, rng)
+        return apply_pass2_v2_craft(img, rng, protect_subtle_ramps=True)
+
+    def _smooth_illustration_round_trip(self, img: Image.Image) -> Image.Image:
+        """Simulate smooth non-pixel-art 2D illustration (AA curves & soft brush edges) -> 1x."""
+        w, h = img.size
+        scale = 2 if (max(w, h) >= 384 or random.random() < 0.55) else 3
+        up_method = (
+            Image.Resampling.LANCZOS if random.random() < 0.5 else Image.Resampling.BICUBIC
+        )
+        hi = img.resize((w * scale, h * scale), resample=up_method)
+        radius = random.uniform(0.35, 0.95)
+        hi = hi.filter(ImageFilter.GaussianBlur(radius=radius))
+        down_method = (
+            Image.Resampling.BOX if random.random() < 0.55 else Image.Resampling.LANCZOS
+        )
+        out = hi.resize((w, h), resample=down_method)
+        if random.random() < 0.50:
+            quality = random.randint(80, 95)
+            subsampling = 2 if random.random() < 0.60 else 0
+            out = _jpeg_with_phase(
+                out, quality, subsampling=subsampling, phase=_sample_v3_jpeg_phase()
+            )
+        return out
+
+    def _unified_art_v3(self, img: Image.Image) -> Image.Image:
+        """
+        Stage 9D unified art mix preserving smooth non-pixel-art illustration -> pixel-art
+        conversion alongside quasi-pixel-art craft, moderate JPEG/blur, and clean 1x lock:
+        - 12% clean 1x identity lock
+        - 52% quasi-pixel-art craft (pseudo_pixelart_v3 + quasi-medoid/JPEG)
+        - 14% smooth-brush / AA non-pixel-art round-trip
+        - 15% moderate JPEG 72-95 / light blur 0.20-0.50
+        - 7% Pass-2 subtle palette drift / halo / craft residual
+        """
+        p = random.random()
+        if p < 0.12:
+            return img
+        if p < 0.64:
+            pseudo = apply_pseudo_pixelart_v3_defects(img)
+            tail = random.random()
+            if tail < 0.45:
+                return pseudo
+            if tail < 0.80:
+                return _quasi_medoid_v4(pseudo, max_jpeg_quality=95)
+            if random.random() < 0.45:
+                pseudo = pseudo.filter(
+                    ImageFilter.GaussianBlur(radius=random.uniform(0.18, 0.42))
+                )
+            quality = random.randint(76, 95)
+            subsampling = 2 if random.random() < 0.70 else 0
+            return _jpeg_with_phase(
+                pseudo, quality, subsampling=subsampling, phase=_sample_v3_jpeg_phase()
+            )
+        if p < 0.78:
+            return self._smooth_illustration_round_trip(img)
         if p < 0.93:
             return self._moderate_jpeg_blur(img)
         rng = np.random.default_rng(random.getrandbits(64))

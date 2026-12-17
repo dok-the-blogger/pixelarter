@@ -19,6 +19,12 @@ from typing import Any
 import numpy as np
 
 from pixelarter.data.single_pixel import isolated_single_pixel_mask
+from pixelarter.data.strokes import (
+    ArcStroke,
+    arc_candidates,
+    corrupt_arcs,
+    protected_line_tips,
+)
 from pixelarter.lab.cache import RawPredKey, TwoLevelCache, hash_rgb_bytes, project_to_palette
 from pixelarter.lab.paired import load_paired_suite
 from pixelarter.lab.registry import ModelEntry, ModelRegistry, atomic_write_json
@@ -38,7 +44,13 @@ _PROB_BUCKETS = (
     "jpeg_f_error",
     "jpeg_f_correct",
 )
+_ARC_TIP_PROB_BUCKETS = (
+    "protected_line_tips",
+    "arc_gap_missing",
+    "arc_chord_protected",
+)
 _SCOPES = ("long_gaps", "short_gaps", "openings", "clean", "jpeg")
+_ARC_TIP_SCOPES = ("line_tips", "clean_arcs", "arc_gaps")
 
 
 @dataclass(frozen=True)
@@ -99,9 +111,11 @@ def _parse_hysteresis_grid(raw_grid: list[dict[str, Any]] | None) -> list[_Hyste
 class _SuiteAccum:
     thresholds: list[float]
     hysteresis_specs: list[_HysteresisSpec] = field(default_factory=list)
+    include_arc_tip_cases: bool = False
     prob_buckets: dict[str, list[np.ndarray]] = field(init=False)
     proposal_long: Counter = field(default_factory=Counter)
     proposal_short: Counter = field(default_factory=Counter)
+    proposal_arc: Counter = field(default_factory=Counter)
     f_raw_cache_hits: int = 0
     f_raw_cache_misses: int = 0
     sweep: dict[str, dict[str, Counter]] = field(init=False)
@@ -109,12 +123,14 @@ class _SuiteAccum:
     f_baseline: dict[str, Counter] = field(init=False)
 
     def __post_init__(self) -> None:
-        self.prob_buckets = {k: [] for k in _PROB_BUCKETS}
-        self.sweep = {f"{t:g}": {s: Counter() for s in _SCOPES} for t in self.thresholds}
+        buckets = _PROB_BUCKETS + (_ARC_TIP_PROB_BUCKETS if self.include_arc_tip_cases else ())
+        scopes = _SCOPES + (_ARC_TIP_SCOPES if self.include_arc_tip_cases else ())
+        self.prob_buckets = {k: [] for k in buckets}
+        self.sweep = {f"{t:g}": {s: Counter() for s in scopes} for t in self.thresholds}
         self.hysteresis_sweep = {
-            spec.name: {s: Counter() for s in _SCOPES} for spec in self.hysteresis_specs
+            spec.name: {s: Counter() for s in scopes} for spec in self.hysteresis_specs
         }
-        self.f_baseline = {s: Counter() for s in _SCOPES}
+        self.f_baseline = {s: Counter() for s in scopes}
 
 
 def _prob_summary(values: list[np.ndarray], thresholds: list[float]) -> dict[str, Any]:
@@ -221,6 +237,72 @@ def _score_short_gaps(truth: np.ndarray, projected: np.ndarray, events: list[Any
         )
     return counts
 
+def _score_line_tips(truth: np.ndarray, projected: np.ndarray, tips: list[Any]) -> Counter:
+    counts: Counter = Counter()
+    for tip in tips:
+        coords = tuple(np.array(tip.path()[1:-1]).T)
+        changed = int(np.count_nonzero(np.any(projected[coords] != truth[coords], axis=1)))
+        counts.update(
+            events=1,
+            tip_extended_events=int(changed > 0),
+            changed_pixels=changed,
+            unchanged_events=int(changed == 0),
+        )
+    return counts
+
+
+def _score_clean_arcs(truth: np.ndarray, projected: np.ndarray, arcs: list[ArcStroke]) -> Counter:
+    counts: Counter = Counter()
+    for arc in arcs:
+        arc_coords = tuple(np.array(arc.arc_path).T)
+        chord_coords = tuple(np.array(arc.chord_path).T)
+        apex_shaved = bool(np.any(projected[arc_coords] != truth[arc_coords]))
+        chord_intrusion = bool(np.any(projected[chord_coords] != truth[chord_coords]))
+        counts.update(
+            events=1,
+            apex_shaved=int(apex_shaved),
+            chord_intrusion=int(chord_intrusion),
+            flattened=int(apex_shaved and chord_intrusion),
+            intact=int(not apex_shaved and not chord_intrusion),
+        )
+    return counts
+
+
+def _score_arc_gaps(truth: np.ndarray, projected: np.ndarray, arcs: list[ArcStroke]) -> Counter:
+    counts: Counter = Counter()
+    for arc in arcs:
+        arc_coords = tuple(np.array(arc.arc_path).T)
+        chord_coords = tuple(np.array(arc.chord_path).T)
+        ink = truth[arc.anchor_a]
+        arc_hits = np.all(projected[arc_coords] == truth[arc_coords], axis=1)
+        anchors_ok = bool(
+            np.array_equal(projected[arc.anchor_a], ink)
+            and np.array_equal(projected[arc.anchor_b], truth[arc.anchor_b])
+        )
+        chord_clean = bool(np.all(projected[chord_coords] == truth[chord_coords]))
+        chord_shortcut = bool(np.any(np.all(projected[chord_coords] == ink, axis=1)))
+        inner = int(arc_hits.sum())
+        counts.update(
+            events=1,
+            inner_pixels=arc.length,
+            inner_hits=inner,
+            any_hit=int(inner > 0),
+            arc_whole=int(bool(arc_hits.all()) and anchors_ok and chord_clean),
+            chord_shortcut=int(chord_shortcut),
+        )
+    return counts
+
+
+def _arc_masks(shape: tuple[int, int], arcs: list[ArcStroke]) -> tuple[np.ndarray, np.ndarray]:
+    arc_mask = np.zeros(shape, dtype=bool)
+    chord_mask = np.zeros(shape, dtype=bool)
+    for arc in arcs:
+        for y, x in arc.arc_path:
+            arc_mask[y, x] = True
+        for y, x in arc.chord_path:
+            chord_mask[y, x] = True
+    return arc_mask, chord_mask
+
 
 def _infer_pass2(
     runner: Any,
@@ -258,6 +340,11 @@ def _probe_clean_case(
 ) -> None:
     opening_spans = list(openings(truth_rgb, vis))
     open_mask = _openings_mask(vis.shape, opening_spans)
+    tip_spans = list(protected_line_tips(truth_rgb, vis, length=3)) if acc.include_arc_tip_cases else []
+    tip_mask = _openings_mask(vis.shape, tip_spans) if tip_spans else None
+    clean_arc_spans = (
+        list(arc_candidates(truth_rgb, vis, lengths=(1, 2, 3))) if acc.include_arc_tip_cases else []
+    )
     f_raw = _get_f_raw_readonly_first(
         runner, registry, base_entry, truth_rgb, palette, vis, ro_cache, acc
     )
@@ -272,12 +359,17 @@ def _probe_clean_case(
     )
     for counts in score_openings(truth_rgb, f_proj, opening_spans).values():
         acc.f_baseline["openings"].update(counts)
+    if acc.include_arc_tip_cases:
+        acc.f_baseline["line_tips"].update(_score_line_tips(truth_rgb, f_proj, tip_spans))
+        acc.f_baseline["clean_arcs"].update(_score_clean_arcs(truth_rgb, f_proj, clean_arc_spans))
 
     prob, prop = _infer_pass2(runner, pass2_entry, pass2_model, f_raw, truth_rgb, vis)
     acc.prob_buckets["clean_f_correct"].append(prob[f_ok])
     acc.prob_buckets["clean_f_error"].append(prob[vis & ~f_ok])
     if np.any(open_mask):
         acc.prob_buckets["protected_openings"].append(prob[open_mask])
+    if tip_mask is not None and np.any(tip_mask):
+        acc.prob_buckets["protected_line_tips"].append(prob[tip_mask])
 
     prop_proj = project_to_palette(prop, palette, vis)
     def _record_clean(bucket: dict[str, Counter], active: np.ndarray) -> None:
@@ -293,6 +385,9 @@ def _probe_clean_case(
         )
         for counts in score_openings(truth_rgb, proj_t, opening_spans).values():
             bucket["openings"].update(counts)
+        if acc.include_arc_tip_cases:
+            bucket["line_tips"].update(_score_line_tips(truth_rgb, proj_t, tip_spans))
+            bucket["clean_arcs"].update(_score_clean_arcs(truth_rgb, proj_t, clean_arc_spans))
 
     for t in acc.thresholds:
         _record_clean(acc.sweep[f"{t:g}"], (prob >= t) & vis)
@@ -379,6 +474,69 @@ def _probe_gap_case(
             max_component_pixels=spec.max_component_pixels,
         )
         _record_gap(acc.hysteresis_sweep[spec.name], active)
+
+def _probe_arc_gap_case(
+    runner: Any,
+    registry: ModelRegistry,
+    pass2_entry: ModelEntry,
+    base_entry: ModelEntry,
+    pass2_model: Any,
+    truth_rgb: np.ndarray,
+    vis: np.ndarray,
+    palette: np.ndarray,
+    work_seed_bytes: bytes,
+    ro_cache: TwoLevelCache | None,
+    acc: _SuiteAccum,
+) -> None:
+    seed = int.from_bytes(hashlib.sha256(work_seed_bytes).digest()[:8], "little")
+    arc_rgb, arc_events = corrupt_arcs(
+        truth_rgb, vis, rng=np.random.default_rng(seed), limit=6, lengths=(1, 2, 3)
+    )
+    if not arc_events:
+        return
+    f_raw = _get_f_raw_readonly_first(
+        runner, registry, base_entry, arc_rgb, palette, vis, ro_cache, acc
+    )
+    f_proj = project_to_palette(f_raw, palette, vis)
+    acc.f_baseline["arc_gaps"].update(_score_arc_gaps(truth_rgb, f_proj, arc_events))
+
+    prob, prop = _infer_pass2(runner, pass2_entry, pass2_model, f_raw, arc_rgb, vis)
+    prop_proj = project_to_palette(prop, palette, vis)
+    f_ok = np.all(f_proj == truth_rgb, axis=-1) & vis
+    arc_mask, chord_mask = _arc_masks(vis.shape, arc_events)
+    arc_missing = arc_mask & ~f_ok & vis
+    chord_ok = chord_mask & f_ok & vis
+
+    if np.any(arc_missing):
+        acc.prob_buckets["arc_gap_missing"].append(prob[arc_missing])
+        acc.proposal_arc.update(
+            missing_pixels=int(arc_missing.sum()),
+            proposed_exact_proj_hits=int(
+                np.all(prop_proj[arc_missing] == truth_rgb[arc_missing], axis=-1).sum()
+            ),
+            proposed_matches_f_proj=int(
+                np.all(prop_proj[arc_missing] == f_proj[arc_missing], axis=-1).sum()
+            ),
+        )
+    if np.any(chord_ok):
+        acc.prob_buckets["arc_chord_protected"].append(prob[chord_ok])
+
+    def _record_arc_gap(bucket: dict[str, Counter], active: np.ndarray) -> None:
+        proj_t = np.where(active[..., None], prop_proj, f_proj)
+        bucket["arc_gaps"].update(_score_arc_gaps(truth_rgb, proj_t, arc_events))
+
+    for t in acc.thresholds:
+        _record_arc_gap(acc.sweep[f"{t:g}"], (prob >= t) & vis)
+    for spec in acc.hysteresis_specs:
+        active = hysteresis_gate_mask(
+            prob,
+            vis,
+            spec.low,
+            spec.high,
+            connectivity=spec.connectivity,
+            max_component_pixels=spec.max_component_pixels,
+        )
+        _record_arc_gap(acc.hysteresis_sweep[spec.name], active)
 
 
 def _record_jpeg_mask(
@@ -487,6 +645,7 @@ def _probe_suite(
     *,
     hysteresis_specs: list[_HysteresisSpec],
     include_jpeg_cases: bool,
+    include_arc_tip_cases: bool = False,
 ) -> dict[str, Any]:
     suite_path = _resolve_relative_path(runner.lab_dir, str(suite_cfg["paired_suite"]))
     ro_cache = (
@@ -496,7 +655,11 @@ def _probe_suite(
     )
     benchmark_name, source_sha256, works = load_paired_suite(suite_path)
     fingerprint = hashlib.sha256((STROKES_VERSION + source_sha256).encode())
-    acc = _SuiteAccum(thresholds=thresholds, hysteresis_specs=hysteresis_specs)
+    acc = _SuiteAccum(
+        thresholds=thresholds,
+        hysteresis_specs=hysteresis_specs,
+        include_arc_tip_cases=include_arc_tip_cases,
+    )
 
     for work in works:
         cases = fingerprinted_inputs(work, fingerprint)
@@ -515,6 +678,14 @@ def _probe_suite(
             runner, registry, pass2_entry, base_entry, pass2_model,
             truth_rgb, gap_rgb, gap_events, vis, palette, ro_cache, acc,
         )
+        if include_arc_tip_cases:
+            work_id = str(work.get("id") or work.get("name") or "")
+            _probe_arc_gap_case(
+                runner, registry, pass2_entry, base_entry, pass2_model,
+                truth_rgb, vis, palette,
+                f"arc_gaps_v1:{source_sha256}:{work_id}".encode(),
+                ro_cache, acc,
+            )
         if include_jpeg_cases:
             _probe_jpeg_cases(
                 runner, registry, pass2_entry, base_entry, pass2_model,
@@ -532,6 +703,7 @@ def _probe_suite(
         "proposal_before_gate": {
             "long_gap_missing": dict(acc.proposal_long),
             "short_gap_missing": dict(acc.proposal_short),
+            **({"arc_gap_missing": dict(acc.proposal_arc)} if include_arc_tip_cases else {}),
         },
         "f_baseline": {k: dict(v) for k, v in acc.f_baseline.items()},
         "threshold_sweep": {
@@ -569,6 +741,7 @@ def selector_probe_report(runner: Any, registry: ModelRegistry, spec_path: Path)
     thresholds = [float(t) for t in spec.get("thresholds", DEFAULT_THRESHOLDS)]
     hysteresis_specs = _parse_hysteresis_grid(spec.get("hysteresis_grid"))
     include_jpeg_cases = bool(spec.get("include_jpeg_cases", True))
+    include_arc_tip_cases = bool(spec.get("include_arc_tip_cases", False))
     pass2_model = runner._get_model(pass2_entry)
 
     suites_out = [
@@ -582,6 +755,7 @@ def selector_probe_report(runner: Any, registry: ModelRegistry, spec_path: Path)
             thresholds,
             hysteresis_specs=hysteresis_specs,
             include_jpeg_cases=include_jpeg_cases,
+            include_arc_tip_cases=include_arc_tip_cases,
         )
         for suite_cfg in spec.get("suites", [])
     ]
