@@ -1,0 +1,50 @@
+# Stage 9C Heavy Surgical Pass-2 Selective Multi-Scale Refiner over frozen Stage 8.7 F.
+# Scales Pass-2 capacity (96x8 -> 160x16) and doubles schedule (24 -> 48 epochs) on Train v5 + 10% fonts_ui:
+# - `selective_refiner_v3`: hysteresis-aware focal gap-spine gate BCE (`gap_focal_boost=3.0`)
+# - stricter clean false-gate margin guard (`false_gate_margin=0.12`, weight 50.0, `false_edit_weight=5.0`)
+# - explicit authorial 1px recovery weighting (`auth1px_proposal_weight=1.25`, `auth1px_gate_weight=1.0`)
+dataset:
+  data_dir: "pixelarter/datasets/merged/stage87_fonts05.jsonl"
+  input_size: 128
+  target_size: 64
+  epoch_length: 5000
+  source_format: "pixelart"
+  pixelart_cache_mib: 512
+  art_v4_pool_prob: 0.50
+  fonts_ui_pool_prob: 0.10
+
+dataloader:
+  batch_size: 16
+  num_workers: 4
+  shuffle: true
+  persistent_workers: true
+  pin_memory: true
+  prefetch_factor: 4
+
+model:
+  name: "selective_multiscale_refiner_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 160
+  num_blocks: 16
+
+training:
+  epochs: 48
+  lr: 0.0002
+  device: "cuda"
+  save_dir: "runs/selective_refiner_stage9c"
+  log_every_n_steps: 50
+  loss: "selective_refiner_v3"
+  seed: 8903
+  lr_schedule: "cosine"
+  min_lr: 0.00001
+  lr_decay_start_epoch: 3
+  lr_decay_end_epoch: 48
+  warmup_epochs: 2
+  amp: "bf16"
+  max_grad_norm: 1.0
+
+degradation:
+  enabled: true
+  profile: "unified_art_v2"

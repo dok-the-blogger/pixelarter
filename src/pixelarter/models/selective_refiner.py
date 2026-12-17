@@ -677,6 +677,30 @@ def _project_to_palette_batch(
     return proj.transpose(1, 2).reshape(b, 3, h, w), wrong.view(b, 1, h, w)
 
 
+def _isolated_single_pixel_mask_torch(
+    target_q: torch.Tensor, vis: torch.Tensor, eps: float = 0.5 / 255.0
+) -> torch.Tensor:
+    """Return float (B, 1, H, W) mask of visible pixels differing from all visible 8-neighbors."""
+    b, _, h, w = target_q.shape
+    if h == 0 or w == 0:
+        return torch.zeros((b, 1, h, w), device=target_q.device, dtype=torch.float32)
+    vis_b = vis > 0.5
+    padded_col = F.pad(target_q, (1, 1, 1, 1), mode="constant", value=-2.0)
+    padded_vis = F.pad(vis_b, (1, 1, 1, 1), mode="constant", value=False)
+    has_vis_neighbor = torch.zeros_like(vis_b)
+    matches_any = torch.zeros_like(vis_b)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            n_vis = padded_vis[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            n_col = padded_col[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            same_col = (n_col - target_q).abs().amax(dim=1, keepdim=True) <= eps
+            has_vis_neighbor = has_vis_neighbor | n_vis
+            matches_any = matches_any | (n_vis & same_col)
+    return (vis_b & has_vis_neighbor & (~matches_any)).float()
+
+
 class SelectiveRefinerLoss(nn.Module):
     """Stage 9 selective refiner loss supervising decision-space errors of F_raw.
 
@@ -708,6 +732,9 @@ class SelectiveRefinerLoss(nn.Module):
         opening_protect_weight: float = 0.0,
         false_gate_margin: float = 0.18,
         false_gate_margin_weight: float = 0.0,
+        gap_focal_boost: float = 0.0,
+        auth1px_proposal_weight: float = 0.0,
+        auth1px_gate_weight: float = 0.0,
     ):
         super().__init__()
         self.residual_error_eps = float(residual_error_eps)
@@ -727,6 +754,9 @@ class SelectiveRefinerLoss(nn.Module):
         self.opening_protect_weight = float(opening_protect_weight)
         self.false_gate_margin = float(false_gate_margin)
         self.false_gate_margin_weight = float(false_gate_margin_weight)
+        self.gap_focal_boost = float(gap_focal_boost)
+        self.auth1px_proposal_weight = float(auth1px_proposal_weight)
+        self.auth1px_gate_weight = float(auth1px_gate_weight)
 
     @classmethod
     def v2(cls) -> SelectiveRefinerLoss:
@@ -741,6 +771,25 @@ class SelectiveRefinerLoss(nn.Module):
             opening_protect_weight=1.15,
             false_gate_margin=0.18,
             false_gate_margin_weight=40.0,
+        )
+
+    @classmethod
+    def v3(cls) -> SelectiveRefinerLoss:
+        """Construct Stage 9C heavy surgical Pass-2 loss with hysteresis-aware focal gap spine,
+        stricter clean false-gate margin guard, and authorial 1px recovery weighting."""
+        return cls(
+            false_edit_weight=5.0,
+            miss_edit_weight=2.5,
+            gap_proposal_weight=1.75,
+            coarse_proposal_weight=0.85,
+            right_proposal_weight=0.35,
+            gap_gate_weight=1.25,
+            gap_focal_boost=3.0,
+            opening_protect_weight=1.35,
+            false_gate_margin=0.12,
+            false_gate_margin_weight=50.0,
+            auth1px_proposal_weight=1.25,
+            auth1px_gate_weight=1.0,
         )
 
     def _rgb_oklab_error_map(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -773,23 +822,35 @@ class SelectiveRefinerLoss(nn.Module):
         is_f_right: torch.Tensor,
         gap_err: torch.Tensor,
         prot_right: torch.Tensor,
+        auth1px_err: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        bce_map = F.binary_cross_entropy_with_logits(
-            edit_logits.float(), is_f_wrong, reduction="none"
-        )
+        logits_f = edit_logits.float()
+        bce_map = F.binary_cross_entropy_with_logits(logits_f, is_f_wrong, reduction="none")
         gate_weights = self.false_edit_weight * is_f_right + self.miss_edit_weight * is_f_wrong
         loss_gate = (bce_map * gate_weights).sum() / gate_weights.sum().clamp_min(1.0)
         zero = torch.zeros((), device=edit_logits.device, dtype=torch.float32)
         loss_gate_gap = zero
         if self.gap_gate_weight > 0.0 and gap_err.sum().item() > 0.0:
-            loss_gate_gap = (bce_map * gap_err).sum() / gap_err.sum().clamp_min(1.0)
+            if self.gap_focal_boost > 0.0:
+                p_detach = torch.sigmoid(logits_f).detach()
+                focal_w = 1.0 + self.gap_focal_boost * (1.0 - p_detach).clamp(0.0, 1.0).pow(1.5)
+                loss_gate_gap = (bce_map * focal_w * gap_err).sum() / gap_err.sum().clamp_min(1.0)
+            else:
+                loss_gate_gap = (bce_map * gap_err).sum() / gap_err.sum().clamp_min(1.0)
             loss_gate = loss_gate + self.gap_gate_weight * loss_gate_gap
+        if (
+            self.auth1px_gate_weight > 0.0
+            and auth1px_err is not None
+            and auth1px_err.sum().item() > 0.0
+        ):
+            loss_gate_auth1px = (bce_map * auth1px_err).sum() / auth1px_err.sum().clamp_min(1.0)
+            loss_gate = loss_gate + self.auth1px_gate_weight * loss_gate_auth1px
         loss_gate_prot = zero
         if self.opening_protect_weight > 0.0 and prot_right.sum().item() > 0.0:
             loss_gate_prot = (bce_map * prot_right).sum() / prot_right.sum().clamp_min(1.0)
             loss_gate = loss_gate + self.opening_protect_weight * loss_gate_prot
         if self.false_gate_margin_weight > 0.0 and is_f_right.sum().item() > 0.0:
-            excess = (F.relu(torch.sigmoid(edit_logits.float()) - self.false_gate_margin) ** 2) * is_f_right
+            excess = (F.relu(torch.sigmoid(logits_f) - self.false_gate_margin) ** 2) * is_f_right
             loss_gate = loss_gate + self.false_gate_margin_weight * (
                 excess.sum() / is_f_right.sum().clamp_min(1.0)
             )
@@ -806,6 +867,7 @@ class SelectiveRefinerLoss(nn.Module):
         is_f_right: torch.Tensor,
         gap_err: torch.Tensor,
         other_err: torch.Tensor,
+        auth1px_err: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         prop_err = self._rgb_oklab_error_map(proposed_rgb, target)
         if coarse_rgb is not None and self.coarse_proposal_weight > 0.0:
@@ -820,10 +882,17 @@ class SelectiveRefinerLoss(nn.Module):
             loss_gap = (prop_err * gap_err).sum() / gap_cnt.clamp_min(1.0) if gap_cnt.item() > 0.0 else zero
             right_cnt = is_f_right.sum()
             loss_right = (prop_err * is_f_right).sum() / right_cnt.clamp_min(1.0) if right_cnt.item() > 0.0 else zero
-            return (
-                loss_other + self.gap_proposal_weight * loss_gap + self.right_proposal_weight * loss_right,
-                loss_gap,
+            total_prop = (
+                loss_other + self.gap_proposal_weight * loss_gap + self.right_proposal_weight * loss_right
             )
+            if (
+                self.auth1px_proposal_weight > 0.0
+                and auth1px_err is not None
+                and auth1px_err.sum().item() > 0.0
+            ):
+                loss_auth1px = (prop_err * auth1px_err).sum() / auth1px_err.sum().clamp_min(1.0)
+                total_prop = total_prop + self.auth1px_proposal_weight * loss_auth1px
+            return total_prop, loss_gap
         err_cnt = is_f_wrong.sum()
         loss_err = (prop_err * is_f_wrong).sum() / err_cnt.clamp_min(1.0) if err_cnt.item() > 0.0 else zero
         return loss_err + self.right_proposal_weight * ((prop_err * vis).sum() / vis_denom), zero
@@ -868,12 +937,26 @@ class SelectiveRefinerLoss(nn.Module):
             else:
                 gap_ring = torch.zeros_like(is_f_right)
             prot_right = ((open_m + gap_ring) > 0.5).float() * is_f_right
+            if self.auth1px_proposal_weight > 0.0 or self.auth1px_gate_weight > 0.0:
+                target_iso = _isolated_single_pixel_mask_torch(target_q, vis, eps=self.residual_error_eps)
+                auth1px_err = is_f_wrong * target_iso
+            else:
+                auth1px_err = None
 
         loss_gate, loss_gate_gap, loss_gate_prot = self._compute_gate_loss(
-            edit_logits, is_f_wrong, is_f_right, gap_err, prot_right
+            edit_logits, is_f_wrong, is_f_right, gap_err, prot_right, auth1px_err=auth1px_err
         )
         loss_proposal, loss_prop_gap = self._compute_proposal_loss(
-            proposed_rgb, coarse_rgb, target, vis, vis_denom, is_f_wrong, is_f_right, gap_err, other_err
+            proposed_rgb,
+            coarse_rgb,
+            target,
+            vis,
+            vis_denom,
+            is_f_wrong,
+            is_f_right,
+            gap_err,
+            other_err,
+            auth1px_err=auth1px_err,
         )
 
         # 3. Composed output loss + explicit asymmetric penalty for damaging already-correct F_raw.
@@ -960,6 +1043,19 @@ class SelectiveRefinerLoss(nn.Module):
                 "gap_committed_hit_rate": gap_comm_hits / gap_err_sum if gap_err_sum > 0 else 0.0,
                 "opening_false_edit_rate": (
                     open_false / open_right_sum if open_right_sum > 0 else 0.0
+                ),
+                **(
+                    {
+                        "auth1px_f_error_pixels": float(auth1px_err.sum().item()),
+                        "auth1px_committed_hit_rate": (
+                            float((auth1px_err * (1.0 - out_wrong)).sum().item())
+                            / float(auth1px_err.sum().item())
+                            if auth1px_err.sum().item() > 0
+                            else 0.0
+                        ),
+                    }
+                    if auth1px_err is not None
+                    else {}
                 ),
             }
         return total, metrics
