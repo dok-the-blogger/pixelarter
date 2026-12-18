@@ -28,6 +28,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .gated_residual import GatedResidualBlock
 from .palette_refiner import (
@@ -315,6 +316,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         curve_context_blocks: int | None = None,
         film_conditioning: bool | None = None,
         default_refine_mode: float = 0.0,
+        gradient_checkpointing: bool | None = None,
     ):
         super().__init__()
         if num_blocks < 2:
@@ -345,6 +347,9 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         self.palette_size = palette_size
         self.curve_context_blocks = resolved_curve_blocks
         self.uses_film_conditioning = resolved_film
+        self.gradient_checkpointing = (
+            (num_blocks >= 24) if gradient_checkpointing is None else bool(gradient_checkpointing)
+        )
         self.default_refine_mode = float(default_refine_mode)
         self.default_polish_strength = float(default_polish_strength)
         self.default_gate_threshold = float(default_gate_threshold)
@@ -536,22 +541,34 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         inp = torch.cat((x_corrupt, f_raw, x_corrupt - f_raw, vis), dim=1)
         return inp, vis
 
-    def _extract_features(
-        self, inp: torch.Tensor, mode_vec: torch.Tensor | None = None
+    def _run_trunk_stage(
+        self,
+        feat: torch.Tensor,
+        blocks: nn.ModuleList,
+        curve_blocks: nn.ModuleList | None,
+        curve_hooks: tuple[int, ...],
+        *,
+        use_ckpt: bool,
+        chunk_size: int = 4,
     ) -> torch.Tensor:
-        feat = self.stem(inp)
-        pre_c_idx = 0
-        for b_idx, block in enumerate(self.pre_blocks, 1):
-            feat = block(feat)
-            if (
-                self.pre_curve_blocks is not None
-                and pre_c_idx < len(self._pre_curve_hooks)
-                and b_idx == self._pre_curve_hooks[pre_c_idx]
-            ):
-                feat = self.pre_curve_blocks[pre_c_idx](feat)
-                pre_c_idx += 1
-        feat = self.axial_ctx(feat)
+        hook_map = {pos: idx for idx, pos in enumerate(curve_hooks)}
+        total = len(blocks)
+        for start in range(0, total, chunk_size):
+            end = min(total, start + chunk_size)
 
+            def _chunk_fn(x: torch.Tensor, s: int = start, e: int = end) -> torch.Tensor:
+                out = x
+                for idx in range(s, e):
+                    out = blocks[idx](out)
+                    b_pos = idx + 1
+                    if curve_blocks is not None and b_pos in hook_map:
+                        out = curve_blocks[hook_map[b_pos]](out)
+                return out
+
+            feat = checkpoint(_chunk_fn, feat, use_reentrant=False) if use_ckpt else _chunk_fn(feat)
+        return feat
+
+    def _run_multiscale_pyramid(self, feat: torch.Tensor) -> torch.Tensor:
         _, _, h, w = feat.shape
         pad_h = (-h) % 4
         pad_w = (-w) % 4
@@ -571,25 +588,44 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         quarter_up = F.interpolate(quarter, size=feat_pad.shape[-2:], mode="nearest")
         quarter_up = self.up_quarter_proj(quarter_up)[:, :, :h, :w]
 
-        feat = (
+        return (
             feat
             + self.scale_half.to(feat.dtype) * half_up
             + self.scale_quarter.to(feat.dtype) * quarter_up
         )
+
+    def _extract_features(
+        self, inp: torch.Tensor, mode_vec: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        feat = self.stem(inp)
+        feat = self._run_trunk_stage(
+            feat,
+            self.pre_blocks,
+            self.pre_curve_blocks,
+            self._pre_curve_hooks,
+            use_ckpt=use_ckpt,
+        )
+        feat = (
+            checkpoint(self.axial_ctx, feat, use_reentrant=False)
+            if use_ckpt
+            else self.axial_ctx(feat)
+        )
+        feat = (
+            checkpoint(self._run_multiscale_pyramid, feat, use_reentrant=False)
+            if use_ckpt
+            else self._run_multiscale_pyramid(feat)
+        )
         if self.film_mid is not None and mode_vec is not None:
             feat = self.film_mid(feat, mode_vec)
 
-        post_c_idx = 0
-        for b_idx, block in enumerate(self.post_blocks, 1):
-            feat = block(feat)
-            if (
-                self.post_curve_blocks is not None
-                and post_c_idx < len(self._post_curve_hooks)
-                and b_idx == self._post_curve_hooks[post_c_idx]
-            ):
-                feat = self.post_curve_blocks[post_c_idx](feat)
-                post_c_idx += 1
-
+        feat = self._run_trunk_stage(
+            feat,
+            self.post_blocks,
+            self.post_curve_blocks,
+            self._post_curve_hooks,
+            use_ckpt=use_ckpt,
+        )
         feat = self.fuse(feat)
         if self.film_head is not None and mode_vec is not None:
             feat = self.film_head(feat, mode_vec)
