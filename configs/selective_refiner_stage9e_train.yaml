@@ -1,0 +1,56 @@
+# Stage 9E Ultra Curve-Bridging & Dual-Mode FiLM Pass-2 Selective Refiner over frozen Stage 8.7 F.
+# Solves Stage 9C/9D curved-arc blindness (0/138 Art arcs) and clean-Art over-editing (-844 px):
+# - `224x24` (`~30.02M` params) with `160 -> 64` window (`48 px` context halo per side) and
+#   `4x BilateralCurveContextBlock` (`tanh(L) * tanh(R)` zero-sum center-contrast opposing rays:
+#   identically 0.0 on free line tips into open background, active on curved arches & chamfers).
+# - Dual-mode `ModeFiLM` (`refine_mode=0.0` surgical restoration vs `1.0` smooth 2D illustration).
+# - `selective_refiner_v5`: dedicated `arc_gap_mask` proposal & focal gate + helpful-seed logit
+#   margin (`logits -> 5.0` for `h0.99`), active `8.7 F` defect repair, and non-saturating
+#   logit-space false-gate margin (`relu(logits + 2.0)^2`), with `final_weights_only` FP32 export
+#   (`< 160 MB` RunPod contract).
+dataset:
+  data_dir: "pixelarter/datasets/merged/stage87_fonts05.jsonl"
+  input_size: 160
+  target_size: 64
+  epoch_length: 5000
+  source_format: "pixelart"
+  pixelart_cache_mib: 512
+  art_v4_pool_prob: 0.50
+  fonts_ui_pool_prob: 0.10
+
+dataloader:
+  batch_size: 16
+  num_workers: 4
+  shuffle: true
+  persistent_workers: true
+  pin_memory: true
+  prefetch_factor: 4
+
+model:
+  name: "selective_multiscale_refiner_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 224
+  num_blocks: 24
+
+training:
+  epochs: 64
+  lr: 0.00018
+  device: "cuda"
+  save_dir: "runs/selective_refiner_stage9e"
+  log_every_n_steps: 50
+  loss: "selective_refiner_v5"
+  seed: 8905
+  lr_schedule: "cosine"
+  min_lr: 0.00001
+  lr_decay_start_epoch: 4
+  lr_decay_end_epoch: 64
+  warmup_epochs: 3
+  amp: "bf16"
+  max_grad_norm: 1.0
+  checkpoint_optimizer: "final_weights_only"
+
+degradation:
+  enabled: true
+  profile: "unified_art_v3"

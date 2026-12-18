@@ -5,8 +5,10 @@ Takes Pass-1 raw restoration output `F_raw` (from a frozen Pass-1 model such as
 and optional `visible_mask` — never ground truth or target palette — and applies:
 
 1. A multi-scale backbone (`1x` sharp residual trunk + anisotropic `1x7`/`7x1` axial
-   stroke-context + `1/2x` and `1/4x` context branches fused back into `1x`), preserving
-   exact 1px edges and `2x2` dither phase alignment.
+   stroke-context + optional Stage 9E `BilateralCurveContextBlock` (`L * R` two-sided
+   curve/arch bridge gating) + `1/2x` and `1/4x` context branches fused back into `1x`
+   with optional `ModeFiLM` dual-mode conditioning), preserving exact 1px edges and `2x2`
+   dither phase alignment.
 2. A dedicated **decision / selective gate head** (`edit_logits`) trained on the residual
    error of `F_raw` vs target with an asymmetric penalty for modifying already-correct
    `F_raw` pixels. During inference, rejected pixels (`edit_prob < gate_threshold`) pass
@@ -15,7 +17,7 @@ and optional `visible_mask` — never ground truth or target palette — and app
    color-jump anchor (`coarse_proj`) with the Stage 8.2 `K=64` `PalettePointerHead`
    conditioned on `GlobalCanvasPalette` extracted from the full `F_raw` canvas, overcoming
    the exponential OKLab distance barrier when jumping from background color to stroke ink
-   across broken gaps while retaining bit-exact legacy v1 checkpoint compatibility.
+   across broken gaps while retaining bit-exact legacy v1-v4 checkpoint compatibility.
 """
 
 from __future__ import annotations
@@ -38,10 +40,50 @@ from .palette_refiner import (
 
 _OFFSETS_4 = ((-1, 0), (1, 0), (0, -1), (0, 1))
 _OFFSETS_8 = (
-    (-1, -1), (-1, 0), (-1, 1),
-    (0, -1),           (0, 1),
-    (1, -1),  (1, 0),  (1, 1),
+    (-1, -1),
+    (-1, 0),
+    (-1, 1),
+    (0, -1),
+    (0, 1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
 )
+
+# 8 paired opposing half-ray families in a 9x9 window (center at dy=0, dx=0).
+# For every family, L and R lie in strictly disjoint open half-planes (dx < 0 vs dx > 0,
+# or dy < 0 vs dy > 0), guaranteeing that any one-sided free line tip from any of the 8
+# compass directions into open uniform background produces zero response on at least one arm,
+# so `tanh(L) * tanh(R) == 0.0` identically.
+_BILATERAL_CURVE_FAMILIES: tuple[
+    tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]], ...
+] = (
+    # 0: Horizontal straight (0 deg)
+    (((0, -1), (0, -2), (0, -3), (0, -4)), ((0, 1), (0, 2), (0, 3), (0, 4))),
+    # 1: Vertical straight (90 deg)
+    (((-1, 0), (-2, 0), (-3, 0), (-4, 0)), ((1, 0), (2, 0), (3, 0), (4, 0))),
+    # 2: Main diagonal + shallow 2:1 / 1:2 (+45 deg, NW <-> SE)
+    (((-1, -1), (-2, -2), (-1, -2), (-2, -1)), ((1, 1), (2, 2), (1, 2), (2, 1))),
+    # 3: Anti-diagonal + shallow 2:1 / 1:2 (-45 deg, NE <-> SW)
+    (((-1, 1), (-2, 2), (-1, 2), (-2, 1)), ((1, -1), (2, -2), (1, -2), (2, -1))),
+    # 4: Top-apex horizontal arch / corner chamfer (anchors down-left & down-right)
+    (((0, -1), (1, -1), (1, -2), (2, -3)), ((0, 1), (1, 1), (1, 2), (2, 3))),
+    # 5: Bottom-apex horizontal arch / corner chamfer (anchors up-left & up-right)
+    (((0, -1), (-1, -1), (-1, -2), (-2, -3)), ((0, 1), (-1, 1), (-1, 2), (-2, 3))),
+    # 6: Left-apex vertical arch (anchors up-right & down-right)
+    (((-1, 0), (-1, 1), (-2, 1), (-3, 2)), ((1, 0), (1, 1), (2, 1), (3, 2))),
+    # 7: Right-apex vertical arch (anchors up-left & down-left)
+    (((-1, 0), (-1, -1), (-2, -1), (-3, -2)), ((1, 0), (1, -1), (2, -1), (3, -2))),
+)
+
+
+def _build_bilateral_arm_flat_indices() -> torch.Tensor:
+    """Return `(16, 4)` int64 flat indices in a `9x9` kernel (center = 40)."""
+    rows: list[list[int]] = []
+    for left_pts, right_pts in _BILATERAL_CURVE_FAMILIES:
+        for arm in (left_pts, right_pts):
+            rows.append([(4 + dy) * 9 + (4 + dx) for dy, dx in arm])
+    return torch.tensor(rows, dtype=torch.long)
 
 
 def _extract_low_component(
@@ -159,8 +201,95 @@ class AxialStrokeContextBlock(nn.Module):
         return x + self.residual_scale * self.pw(torch.cat((h, v), dim=1))
 
 
+class BilateralCurveContextBlock(nn.Module):
+    """Stage 9E two-sided curve, diagonal, and arch bridge context (`tanh(L) * tanh(R)`).
+
+    Evaluates 8 opposing half-ray families in a `9x9` zero-sum center-contrast depthwise
+    footprint (`0 deg`, `90 deg`, `+-45 deg` shallow diagonals, and 4 curved arch orientations).
+    Because each half-ray measures contrast relative to `(0, 0)` across disjoint half-planes
+    and `out_proj` is bias-free, any one-sided free `line_tip` terminating into uniform open
+    background yields an identically zero residual while two-sided curved arches and gaps fire.
+    """
+
+    def __init__(self, channels: int, init_scale: float = 0.15):
+        super().__init__()
+        self.channels = int(channels)
+        self.mid_ch = max(32, self.channels // 2)
+        self.in_proj = nn.Conv2d(self.channels, self.mid_ch, kernel_size=1)
+        self.arm_weights = nn.Parameter(torch.empty(self.mid_ch, 16, 4))
+        nn.init.normal_(self.arm_weights, mean=0.25, std=0.05)
+        self.register_buffer("_arm_flat_idx", _build_bilateral_arm_flat_indices(), persistent=False)
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(self.mid_ch * 8, self.channels, kernel_size=1, bias=False),
+            nn.GELU(),
+            nn.Conv2d(self.channels, self.channels, kernel_size=1, bias=False),
+        )
+        nn.init.normal_(self.out_proj[-1].weight, mean=0.0, std=0.01)
+        self.residual_scale = nn.Parameter(torch.tensor(float(init_scale), dtype=torch.float32))
+
+    def build_zero_sum_kernels(self, dtype: torch.dtype) -> torch.Tensor:
+        """Assemble `(mid_ch * 16, 1, 9, 9)` zero-sum center-contrast depthwise kernels."""
+        base = self.arm_weights.new_zeros((self.mid_ch, 16, 81))
+        idx = self._arm_flat_idx.unsqueeze(0).expand(self.mid_ch, -1, -1)
+        placed = base.scatter(2, idx, self.arm_weights)
+        center_idx = torch.full(
+            (self.mid_ch, 16, 1), 40, device=self.arm_weights.device, dtype=torch.long
+        )
+        center_vals = -self.arm_weights.sum(dim=-1, keepdim=True)
+        full = placed.scatter(2, center_idx, center_vals)
+        return full.reshape(self.mid_ch * 16, 1, 9, 9).to(dtype=dtype)
+
+    def forward_bridge_map(self, x: torch.Tensor) -> torch.Tensor:
+        """Return `(B, mid_ch, 8, H, W)` multiplicative `tanh(L) * tanh(R)` bridge activations."""
+        b, _, h, w = x.shape
+        u = F.gelu(self.in_proj(x))
+        kernel = self.build_zero_sum_kernels(u.dtype)
+        rays = F.conv2d(u, kernel, padding=4, groups=self.mid_ch)
+        rays = rays.view(b, self.mid_ch, 8, 2, h, w)
+        return torch.tanh(rays[:, :, :, 0]) * torch.tanh(rays[:, :, :, 1])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, _, h, w = x.shape
+        bridge = self.forward_bridge_map(x).reshape(b, self.mid_ch * 8, h, w)
+        delta = self.out_proj(bridge)
+        return x + self.residual_scale.to(x.dtype) * delta
+
+
+class ModeFiLM(nn.Module):
+    """Zero-initialized Feature-wise Linear Modulation conditioned on `refine_mode in [0, 1]`.
+
+    `refine_mode = 0.0` designates surgical pixel-art / JPEG / quasi restoration (default),
+    while `refine_mode = 1.0` designates smooth non-pixel-art 2D illustration conversion.
+    Completely independent of `polish_strength` so both `0.0` and `1.0` execute full Pass-2 edits.
+    """
+
+    def __init__(self, channels: int):
+        super().__init__()
+        hidden = max(32, int(channels) // 4)
+        self.mlp = nn.Sequential(
+            nn.Linear(2, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, int(channels) * 2),
+        )
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(self, feat: torch.Tensor, mode: torch.Tensor) -> torch.Tensor:
+        m = mode.reshape(feat.shape[0], 1).to(device=feat.device, dtype=feat.dtype).clamp(0.0, 1.0)
+        emb = torch.cat((m, 1.0 - m), dim=1)
+        gb = self.mlp(emb).unsqueeze(-1).unsqueeze(-1)
+        gamma, beta = gb.chunk(2, dim=1)
+        return feat * (1.0 + 0.5 * torch.tanh(gamma)) + 0.5 * torch.tanh(beta)
+
+
+def _even_hook_positions(num_blocks: int, count: int) -> tuple[int, ...]:
+    if count <= 0:
+        return ()
+    return tuple(((i + 1) * num_blocks) // (count + 1) for i in range(count))
+
+
 class SelectiveMultiScaleRefinerCNN(nn.Module):
-    """Stage 9 Pass-2 selective multi-scale refiner (`128 -> 64` default window/target)."""
+    """Stage 9 Pass-2 selective multi-scale refiner (`128 -> 64` or Stage 9E `160 -> 64`)."""
 
     accepts_source_rgb: bool = True
     uses_global_canvas_palette: bool = True
@@ -183,6 +312,9 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         default_gate_high_threshold: float | None = None,
         default_gate_max_component_pixels: int | None = None,
         init_gate_bias: float = -3.5,
+        curve_context_blocks: int | None = None,
+        film_conditioning: bool | None = None,
+        default_refine_mode: float = 0.0,
     ):
         super().__init__()
         if num_blocks < 2:
@@ -196,12 +328,24 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 f"default_gate_threshold must be in (0, 1), got {default_gate_threshold!r}"
             )
 
+        resolved_curve_blocks = (
+            (4 if num_blocks >= 24 else 0)
+            if curve_context_blocks is None
+            else int(curve_context_blocks)
+        )
+        if resolved_curve_blocks < 0:
+            raise ValueError(f"curve_context_blocks must be >= 0, got {resolved_curve_blocks!r}")
+        resolved_film = (num_blocks >= 24) if film_conditioning is None else bool(film_conditioning)
+
         self.in_channels = in_channels
         self.base_channels = base_channels
         self.out_channels = out_channels
         self.num_blocks = num_blocks
         self.head_type = head_type
         self.palette_size = palette_size
+        self.curve_context_blocks = resolved_curve_blocks
+        self.uses_film_conditioning = resolved_film
+        self.default_refine_mode = float(default_refine_mode)
         self.default_polish_strength = float(default_polish_strength)
         self.default_gate_threshold = float(default_gate_threshold)
         self.default_gate_high_threshold = (
@@ -273,8 +417,6 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             pointer_dim=pointer_dim,
             residual_cap=residual_cap,
         )
-        # Keep the pointer head's internal snap gate open by default so selective gating is
-        # governed cleanly by `decision_head`, while keeping sharp OKLab snapping around coarse_rgb.
         nn.init.constant_(self.pointer_head.snap_gate_proj.bias, 2.0)
         nn.init.normal_(self.pointer_head.query_proj.weight, mean=0.0, std=0.01)
 
@@ -287,6 +429,32 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         )
         nn.init.zeros_(self.coarse_proj[-1].weight)
         nn.init.zeros_(self.coarse_proj[-1].bias)
+
+        # Stage 9E Ultra modules appended strictly at the end (and omitted when disabled)
+        # so all num_blocks < 24 checkpoints (9A, 9A-v2, 9C, 9D) stay 100% bit-exact.
+        if resolved_curve_blocks > 0:
+            n_c_pre = resolved_curve_blocks // 2
+            n_c_post = resolved_curve_blocks - n_c_pre
+            self._pre_curve_hooks = _even_hook_positions(n_pre, n_c_pre)
+            self._post_curve_hooks = _even_hook_positions(n_post, n_c_post)
+            self.pre_curve_blocks: nn.ModuleList | None = nn.ModuleList(
+                [BilateralCurveContextBlock(base_channels) for _ in range(n_c_pre)]
+            )
+            self.post_curve_blocks: nn.ModuleList | None = nn.ModuleList(
+                [BilateralCurveContextBlock(base_channels) for _ in range(n_c_post)]
+            )
+        else:
+            self._pre_curve_hooks = ()
+            self._post_curve_hooks = ()
+            self.pre_curve_blocks = None
+            self.post_curve_blocks = None
+
+        if resolved_film:
+            self.film_mid: ModeFiLM | None = ModeFiLM(base_channels)
+            self.film_head: ModeFiLM | None = ModeFiLM(base_channels)
+        else:
+            self.film_mid = None
+            self.film_head = None
 
         self._register_load_state_dict_pre_hook(self._upgrade_legacy_state_dict)
 
@@ -307,7 +475,9 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         if stem_key in state_dict and coarse_w0 not in state_dict:
             state_dict[coarse_w0] = torch.zeros_like(self.coarse_proj[0].weight)
             state_dict[f"{prefix}coarse_proj.0.bias"] = torch.zeros_like(self.coarse_proj[0].bias)
-            state_dict[f"{prefix}coarse_proj.2.weight"] = torch.zeros_like(self.coarse_proj[2].weight)
+            state_dict[f"{prefix}coarse_proj.2.weight"] = torch.zeros_like(
+                self.coarse_proj[2].weight
+            )
             state_dict[f"{prefix}coarse_proj.2.bias"] = torch.zeros_like(self.coarse_proj[2].bias)
 
     def _resolve_strength(
@@ -321,6 +491,24 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 s = s.unsqueeze(-1)
             return s.clamp(0.0, 1.0)
         return torch.tensor(float(polish_strength), device=x.device, dtype=torch.float32).clamp(
+            0.0, 1.0
+        )
+
+    def _resolve_refine_mode(
+        self, refine_mode: float | torch.Tensor | None, x: torch.Tensor
+    ) -> torch.Tensor:
+        b = x.shape[0]
+        if refine_mode is None:
+            val = float(self.default_refine_mode)
+            return torch.full((b, 1), val, device=x.device, dtype=torch.float32).clamp(0.0, 1.0)
+        if isinstance(refine_mode, torch.Tensor):
+            m = refine_mode.to(device=x.device, dtype=torch.float32).reshape(-1)
+            if m.numel() == 1 and b > 1:
+                m = m.expand(b)
+            elif m.numel() != b:
+                raise ValueError(f"refine_mode tensor must have 1 or {b} elements, got {m.numel()}")
+            return m.reshape(b, 1).clamp(0.0, 1.0)
+        return torch.full((b, 1), float(refine_mode), device=x.device, dtype=torch.float32).clamp(
             0.0, 1.0
         )
 
@@ -348,10 +536,20 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         inp = torch.cat((x_corrupt, f_raw, x_corrupt - f_raw, vis), dim=1)
         return inp, vis
 
-    def _extract_features(self, inp: torch.Tensor) -> torch.Tensor:
+    def _extract_features(
+        self, inp: torch.Tensor, mode_vec: torch.Tensor | None = None
+    ) -> torch.Tensor:
         feat = self.stem(inp)
-        for block in self.pre_blocks:
+        pre_c_idx = 0
+        for b_idx, block in enumerate(self.pre_blocks, 1):
             feat = block(feat)
+            if (
+                self.pre_curve_blocks is not None
+                and pre_c_idx < len(self._pre_curve_hooks)
+                and b_idx == self._pre_curve_hooks[pre_c_idx]
+            ):
+                feat = self.pre_curve_blocks[pre_c_idx](feat)
+                pre_c_idx += 1
         feat = self.axial_ctx(feat)
 
         _, _, h, w = feat.shape
@@ -378,9 +576,24 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             + self.scale_half.to(feat.dtype) * half_up
             + self.scale_quarter.to(feat.dtype) * quarter_up
         )
-        for block in self.post_blocks:
+        if self.film_mid is not None and mode_vec is not None:
+            feat = self.film_mid(feat, mode_vec)
+
+        post_c_idx = 0
+        for b_idx, block in enumerate(self.post_blocks, 1):
             feat = block(feat)
-        return self.fuse(feat)
+            if (
+                self.post_curve_blocks is not None
+                and post_c_idx < len(self._post_curve_hooks)
+                and b_idx == self._post_curve_hooks[post_c_idx]
+            ):
+                feat = self.post_curve_blocks[post_c_idx](feat)
+                post_c_idx += 1
+
+        feat = self.fuse(feat)
+        if self.film_head is not None and mode_vec is not None:
+            feat = self.film_head(feat, mode_vec)
+        return feat
 
     def forward_train_aux(
         self,
@@ -389,6 +602,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         visible_mask: torch.Tensor | None = None,
         *,
         polish_strength: float | torch.Tensor | None = None,
+        refine_mode: float | torch.Tensor | None = None,
         palette: torch.Tensor | None = None,
         global_palette: GlobalCanvasPalette | list[GlobalCanvasPalette | None] | None = None,
         hard_gate: bool = False,
@@ -400,7 +614,10 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
     ):
         """Return `(composed_rgb, edit_logits, proposed_rgb[, coarse_rgb])` for Stage 9."""
         inp, vis = self._build_input_tensor(f_raw, source_rgb, visible_mask)
-        feat = self._extract_features(inp)
+        mode_vec = (
+            self._resolve_refine_mode(refine_mode, f_raw) if self.uses_film_conditioning else None
+        )
+        feat = self._extract_features(inp, mode_vec=mode_vec)
 
         if palette is None:
             cand_palette = extract_stage82_candidate_palette(
@@ -448,12 +665,15 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         polish_strength: float | torch.Tensor | None = None,
         palette: torch.Tensor | None = None,
         global_palette: GlobalCanvasPalette | list[GlobalCanvasPalette | None] | None = None,
+        *,
+        refine_mode: float | torch.Tensor | None = None,
     ) -> torch.Tensor:
         out, _, _ = self.forward_train_aux(
             f_raw,
             source_rgb=source_rgb,
             visible_mask=visible_mask,
             polish_strength=polish_strength,
+            refine_mode=refine_mode,
             palette=palette,
             global_palette=global_palette,
             hard_gate=not self.training,
@@ -472,6 +692,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         device: str | torch.device = "cpu",
         batch_size: int = 8,
         polish_strength: float | None = None,
+        refine_mode: float | None = None,
         gate_threshold: float | None = None,
         gate_high_threshold: float | None = None,
         gate_max_component_pixels: int | None = None,
@@ -501,9 +722,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         strength = (
             self.default_polish_strength if polish_strength is None else float(polish_strength)
         )
-        thresh = (
-            self.default_gate_threshold if gate_threshold is None else float(gate_threshold)
-        )
+        mode_val = self.default_refine_mode if refine_mode is None else float(refine_mode)
+        thresh = self.default_gate_threshold if gate_threshold is None else float(gate_threshold)
         high_thresh = (
             self.default_gate_high_threshold
             if gate_high_threshold is None
@@ -521,7 +741,9 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         pad_bottom = after + (-height) % target
         pad_right = after + (-width) % target
 
-        f_pad = np.pad(f_raw_u8, ((before, pad_bottom), (before, pad_right), (0, 0)), mode="reflect")
+        f_pad = np.pad(
+            f_raw_u8, ((before, pad_bottom), (before, pad_right), (0, 0)), mode="reflect"
+        )
         s_pad = np.pad(src_u8, ((before, pad_bottom), (before, pad_right), (0, 0)), mode="reflect")
         v_pad = np.pad(vis_u8, ((before, pad_bottom), (before, pad_right)), mode="reflect")
 
@@ -552,6 +774,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 source_rgb=s_tiles,
                 visible_mask=v_tiles,
                 polish_strength=strength,
+                refine_mode=mode_val,
                 global_palette=global_pal,
                 hard_gate=False,
             )
@@ -560,7 +783,9 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 f_tiles.float() + strength * (proposed_rgb.float() - f_tiles.float())
             ).clamp_(0.0, 1.0)
 
-            prob_center = edit_prob[:, 0, before : before + target, before : before + target].cpu().numpy()
+            prob_center = (
+                edit_prob[:, 0, before : before + target, before : before + target].cpu().numpy()
+            )
             blended_u8 = (
                 (
                     blended[:, :, before : before + target, before : before + target]
@@ -602,6 +827,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         device: str | torch.device = "cpu",
         batch_size: int = 8,
         polish_strength: float | None = None,
+        refine_mode: float | None = None,
         gate_threshold: float | None = None,
         gate_high_threshold: float | None = None,
         gate_max_component_pixels: int | None = None,
@@ -616,6 +842,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             device=device,
             batch_size=batch_size,
             polish_strength=polish_strength,
+            refine_mode=refine_mode,
             gate_threshold=gate_threshold,
             gate_high_threshold=gate_high_threshold,
             gate_max_component_pixels=gate_max_component_pixels,
@@ -637,8 +864,6 @@ def _project_to_palette_batch(
     """
     b, _, h, w = rgb.shape
     if target_palette is None:
-        # The trainer supplies full, ordered work palettes. This fallback is for callers
-        # that only have a target tensor and preserves packed-RGB ordering.
         palettes = []
         for sample in target.float():
             t = (sample.clamp(0, 1) * 255).round().int()
@@ -652,7 +877,6 @@ def _project_to_palette_batch(
         pal = pal.unsqueeze(0).expand(b, -1, -1)
     if pal.ndim != 3 or pal.shape[0] != b or pal.shape[1] == 0 or pal.shape[2] != 3:
         raise ValueError("Expected a nonempty RGB palette per sample")
-    # Keep padded slots in place, without boolean indexing or per-sample CUDA sync.
     valid = (pal >= 0).all(-1).unsqueeze(1)
     pal8 = (pal.clamp(0, 1) * 255).round().int()
     pixels = rgb.float().flatten(2).transpose(1, 2)
@@ -660,16 +884,13 @@ def _project_to_palette_batch(
     targ8 = (target.float().clamp(0, 1) * 255).round().int().flatten(2).transpose(1, 2)
     proj = torch.empty_like(pixels)
     wrong = torch.empty((b, h * w), device=rgb.device, dtype=torch.float32)
-    # Bound the total number of comparisons across the batch, including padded slots.
     chunk = max(1, 1_048_576 // (b * pal.shape[1]))
     for start in range(0, h * w, chunk):
         sl = slice(start, start + chunk)
         delta = pix8[:, sl, None, :] - pal8[:, None, :, :]
         d2 = (delta * delta).sum(-1, dtype=torch.int32)
-        # Max valid squared RGB8 distance is 195075. First index wins all ties.
         nearest = d2.masked_fill(~valid, 195076).argmin(-1)
         proj[:, sl] = pal8.gather(1, nearest[..., None].expand(-1, -1, 3)).float() / 255
-        # The margin, unlike the edit decision, uses unrounded distances.
         diff = pixels[:, sl, None, :] - pal[:, None, :, :]
         equal = (targ8[:, sl, None, :] == pal8[:, None, :, :]).all(-1)
         mw = (diff * diff).sum(-1).masked_fill(equal | ~valid, float("inf")).amin(-1)
@@ -704,12 +925,13 @@ def _isolated_single_pixel_mask_torch(
 class SelectiveRefinerLoss(nn.Module):
     """Stage 9 selective refiner loss supervising decision-space errors of F_raw.
 
-    - `selective_refiner_v1` (defaults): original Stage 9A decision-space loss.
-    - `selective_refiner_v2` (`SelectiveRefinerLoss.v2()`): decouples stroke-gap color proposal
-      from JPEG error volume (supervising both `proposed_rgb` and `coarse_rgb` directly on gap
-      errors without gate attenuation) and calibrates `edit_logits` explicitly on missed stroke
-      gaps vs protected natural openings / stroke anchors / side rings with a batch-size-invariant
-      excess false-gate margin penalty.
+    - `selective_refiner_v1`..`v4`: Stage 9A / 9A-v2 / 9C / 9D objectives (100% bit-exact).
+    - `selective_refiner_v5` (`SelectiveRefinerLoss.v5()`): Stage 9E Ultra objective adding
+      dedicated separately-normalized `arc_gap_mask` proposal & focal gate supervision,
+      helpful-proposal logit seed margin (`logits -> 5.0`, `p >= 0.993` for `h0.99` hysteresis),
+      active repair/trimming of `8.7 F` inherited curve/chord/tip defects, and a non-saturating
+      logit-space false-gate margin barrier (`relu(logits + 2.0)^2`) eliminating high-confidence
+      false edits on clean Art.
     """
 
     def __init__(
@@ -737,6 +959,15 @@ class SelectiveRefinerLoss(nn.Module):
         auth1px_gate_weight: float = 0.0,
         chord_protect_weight: float = 0.0,
         tip_protect_weight: float = 0.0,
+        arc_proposal_weight: float = 0.0,
+        arc_gate_weight: float = 0.0,
+        arc_focal_boost: float = 0.0,
+        helpful_seed_logit_target: float = 5.0,
+        helpful_seed_logit_weight: float = 0.0,
+        logit_false_margin: float = -2.0,
+        logit_false_margin_weight: float = 0.0,
+        f_defect_proposal_weight: float = 0.0,
+        f_defect_gate_weight: float = 0.0,
     ):
         super().__init__()
         self.residual_error_eps = float(residual_error_eps)
@@ -761,6 +992,15 @@ class SelectiveRefinerLoss(nn.Module):
         self.auth1px_gate_weight = float(auth1px_gate_weight)
         self.chord_protect_weight = float(chord_protect_weight)
         self.tip_protect_weight = float(tip_protect_weight)
+        self.arc_proposal_weight = float(arc_proposal_weight)
+        self.arc_gate_weight = float(arc_gate_weight)
+        self.arc_focal_boost = float(arc_focal_boost)
+        self.helpful_seed_logit_target = float(helpful_seed_logit_target)
+        self.helpful_seed_logit_weight = float(helpful_seed_logit_weight)
+        self.logit_false_margin = float(logit_false_margin)
+        self.logit_false_margin_weight = float(logit_false_margin_weight)
+        self.f_defect_proposal_weight = float(f_defect_proposal_weight)
+        self.f_defect_gate_weight = float(f_defect_gate_weight)
 
     @classmethod
     def v2(cls) -> SelectiveRefinerLoss:
@@ -816,6 +1056,37 @@ class SelectiveRefinerLoss(nn.Module):
             tip_protect_weight=1.35,
         )
 
+    @classmethod
+    def v5(cls) -> SelectiveRefinerLoss:
+        """Construct Stage 9E Ultra loss with dedicated arc supervision & non-saturating logit barrier."""
+        return cls(
+            false_edit_weight=6.0,
+            miss_edit_weight=2.25,
+            false_edit_rgb_weight=5.0,
+            harmful_flip_weight=5.0,
+            gap_proposal_weight=1.75,
+            coarse_proposal_weight=0.90,
+            right_proposal_weight=0.40,
+            gap_gate_weight=1.30,
+            gap_focal_boost=3.0,
+            opening_protect_weight=1.60,
+            false_gate_margin=0.10,
+            false_gate_margin_weight=55.0,
+            auth1px_proposal_weight=1.25,
+            auth1px_gate_weight=1.0,
+            chord_protect_weight=2.0,
+            tip_protect_weight=1.75,
+            arc_proposal_weight=2.35,
+            arc_gate_weight=1.95,
+            arc_focal_boost=4.0,
+            helpful_seed_logit_target=5.0,
+            helpful_seed_logit_weight=0.18,
+            logit_false_margin=-2.0,
+            logit_false_margin_weight=0.35,
+            f_defect_proposal_weight=1.35,
+            f_defect_gate_weight=1.15,
+        )
+
     def _rgb_oklab_error_map(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         l1 = (pred.float() - target.float()).abs().mean(dim=1, keepdim=True)
         if self.oklab_weight <= 0.0:
@@ -827,7 +1098,10 @@ class SelectiveRefinerLoss(nn.Module):
 
     @staticmethod
     def _validate_spatial_mask(
-        mask: torch.Tensor | None, shape: tuple[int, int, int, int], device: torch.device, name: str
+        mask: torch.Tensor | None,
+        shape: tuple[int, int, int, int],
+        device: torch.device,
+        name: str,
     ) -> torch.Tensor:
         b, _, h, w = shape
         if mask is None:
@@ -836,8 +1110,171 @@ class SelectiveRefinerLoss(nn.Module):
         if m.ndim == 3:
             m = m.unsqueeze(1)
         if m.ndim != 4 or m.shape != (b, 1, h, w):
-            raise ValueError(f"{name} must have shape {(b, h, w)} or {(b, 1, h, w)}, got {tuple(mask.shape)}")
+            raise ValueError(
+                f"{name} must have shape {(b, h, w)} or {(b, 1, h, w)}, got {tuple(mask.shape)}"
+            )
         return (m > 0.5).float()
+
+    @staticmethod
+    def _resolve_sample_weights(
+        refine_mode: torch.Tensor | float | None,
+        is_clean_source: torch.Tensor | float | None,
+        batch_size: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return `(B, 1, 1, 1)` multiplier strengthening false-gate logit guard on clean/surgical inputs."""
+        mult = torch.ones((batch_size, 1, 1, 1), device=device, dtype=torch.float32)
+        if refine_mode is not None:
+            if isinstance(refine_mode, torch.Tensor):
+                rm = refine_mode.to(device=device, dtype=torch.float32).reshape(-1)
+                if rm.numel() == 1:
+                    rm = rm.expand(batch_size)
+            else:
+                rm = torch.full(
+                    (batch_size,), float(refine_mode), device=device, dtype=torch.float32
+                )
+            surgical = (rm < 0.5).float().view(batch_size, 1, 1, 1)
+            mult = mult + 0.50 * surgical
+        if is_clean_source is not None:
+            if isinstance(is_clean_source, torch.Tensor):
+                cs = is_clean_source.to(device=device, dtype=torch.float32).reshape(-1)
+                if cs.numel() == 1:
+                    cs = cs.expand(batch_size)
+            else:
+                cs = torch.full(
+                    (batch_size,), float(is_clean_source), device=device, dtype=torch.float32
+                )
+            clean_flag = (cs > 0.5).float().view(batch_size, 1, 1, 1)
+            mult = mult + 0.75 * clean_flag
+        return mult
+
+    @staticmethod
+    def _focal_masked_bce(
+        bce_map: torch.Tensor,
+        p_detach: torch.Tensor,
+        mask: torch.Tensor,
+        boost: float,
+        gamma: float,
+    ) -> torch.Tensor:
+        denom = mask.sum().clamp_min(1.0)
+        if boost > 0.0:
+            w = 1.0 + boost * (1.0 - p_detach).clamp(0.0, 1.0).pow(gamma)
+            return (bce_map * w * mask).sum() / denom
+        return (bce_map * mask).sum() / denom
+
+    def _compute_positive_gate_terms(
+        self,
+        logits_f: torch.Tensor,
+        bce_map: torch.Tensor,
+        gap_err: torch.Tensor,
+        auth1px_err: torch.Tensor | None,
+        arc_err: torch.Tensor | None,
+        f_defect_err: torch.Tensor | None,
+        prop_helpful: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        zero = torch.zeros((), device=logits_f.device, dtype=torch.float32)
+        p_detach = torch.sigmoid(logits_f).detach()
+        total_pos = zero
+        loss_gate_gap = zero
+        if self.gap_gate_weight > 0.0 and gap_err.sum().item() > 0.0:
+            loss_gate_gap = self._focal_masked_bce(
+                bce_map, p_detach, gap_err, self.gap_focal_boost, 1.5
+            )
+            total_pos = total_pos + self.gap_gate_weight * loss_gate_gap
+
+        loss_gate_arc = zero
+        if self.arc_gate_weight > 0.0 and arc_err is not None and arc_err.sum().item() > 0.0:
+            loss_gate_arc = self._focal_masked_bce(
+                bce_map, p_detach, arc_err, self.arc_focal_boost, 1.25
+            )
+            total_pos = total_pos + self.arc_gate_weight * loss_gate_arc
+
+        if self.helpful_seed_logit_weight > 0.0 and prop_helpful is not None:
+            seed_mask = gap_err * prop_helpful
+            if arc_err is not None:
+                seed_mask = (seed_mask + 1.5 * (arc_err * prop_helpful)).clamp_max(2.5)
+            if f_defect_err is not None and self.f_defect_gate_weight > 0.0:
+                seed_mask = seed_mask + 0.75 * (f_defect_err * prop_helpful)
+            if seed_mask.sum().item() > 0.0:
+                seed_hinge = F.relu(self.helpful_seed_logit_target - logits_f) ** 2
+                total_pos = total_pos + self.helpful_seed_logit_weight * (
+                    (seed_hinge * seed_mask).sum() / seed_mask.sum().clamp_min(1.0)
+                )
+
+        for weight, err_m in (
+            (self.f_defect_gate_weight, f_defect_err),
+            (self.auth1px_gate_weight, auth1px_err),
+        ):
+            if weight > 0.0 and err_m is not None and err_m.sum().item() > 0.0:
+                total_pos = total_pos + weight * (
+                    (bce_map * err_m).sum() / err_m.sum().clamp_min(1.0)
+                )
+        return total_pos, loss_gate_gap, loss_gate_arc
+
+    def _masked_protect_term(
+        self,
+        bce_map: torch.Tensor,
+        probs_f: torch.Tensor,
+        logit_excess_map: torch.Tensor | None,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        denom = mask.sum().clamp_min(1.0)
+        term = (bce_map * mask).sum() / denom + 10.0 * (
+            ((F.relu(probs_f - self.false_gate_margin) ** 2) * mask).sum() / denom
+        )
+        if logit_excess_map is not None:
+            term = term + 0.25 * (logit_excess_map * mask).sum() / denom
+        return term
+
+    def _compute_protected_gate_terms(
+        self,
+        logits_f: torch.Tensor,
+        bce_map: torch.Tensor,
+        is_f_right: torch.Tensor,
+        prot_right: torch.Tensor,
+        chord_right: torch.Tensor | None,
+        tip_right: torch.Tensor | None,
+        false_logit_sample_mult: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        zero = torch.zeros((), device=logits_f.device, dtype=torch.float32)
+        total_neg = zero
+        loss_gate_prot = zero
+        if self.opening_protect_weight > 0.0 and prot_right.sum().item() > 0.0:
+            loss_gate_prot = (bce_map * prot_right).sum() / prot_right.sum().clamp_min(1.0)
+            total_neg = total_neg + self.opening_protect_weight * loss_gate_prot
+
+        probs_f = torch.sigmoid(logits_f)
+        logit_excess_map = (
+            F.relu(logits_f - self.logit_false_margin) ** 2
+            if self.logit_false_margin_weight > 0.0
+            else None
+        )
+        loss_gate_chord = zero
+        if (
+            self.chord_protect_weight > 0.0
+            and chord_right is not None
+            and chord_right.sum().item() > 0.0
+        ):
+            loss_gate_chord = self._masked_protect_term(
+                bce_map, probs_f, logit_excess_map, chord_right
+            )
+            total_neg = total_neg + self.chord_protect_weight * loss_gate_chord
+
+        loss_gate_tip = zero
+        if self.tip_protect_weight > 0.0 and tip_right is not None and tip_right.sum().item() > 0.0:
+            loss_gate_tip = self._masked_protect_term(bce_map, probs_f, logit_excess_map, tip_right)
+            total_neg = total_neg + self.tip_protect_weight * loss_gate_tip
+
+        if self.false_gate_margin_weight > 0.0 and is_f_right.sum().item() > 0.0:
+            right_denom = is_f_right.sum().clamp_min(1.0)
+            excess = (F.relu(probs_f - self.false_gate_margin) ** 2) * is_f_right
+            total_neg = total_neg + self.false_gate_margin_weight * (excess.sum() / right_denom)
+            if logit_excess_map is not None:
+                mult = 1.0 if false_logit_sample_mult is None else false_logit_sample_mult
+                total_neg = total_neg + self.logit_false_margin_weight * (
+                    (logit_excess_map * mult * is_f_right).sum() / right_denom
+                )
+        return total_neg, loss_gate_prot, loss_gate_chord, loss_gate_tip
 
     def _compute_gate_loss(
         self,
@@ -849,65 +1286,44 @@ class SelectiveRefinerLoss(nn.Module):
         auth1px_err: torch.Tensor | None = None,
         chord_right: torch.Tensor | None = None,
         tip_right: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        arc_err: torch.Tensor | None = None,
+        f_defect_err: torch.Tensor | None = None,
+        prop_helpful: torch.Tensor | None = None,
+        false_logit_sample_mult: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
         logits_f = edit_logits.float()
         bce_map = F.binary_cross_entropy_with_logits(logits_f, is_f_wrong, reduction="none")
         gate_weights = self.false_edit_weight * is_f_right + self.miss_edit_weight * is_f_wrong
-        loss_gate = (bce_map * gate_weights).sum() / gate_weights.sum().clamp_min(1.0)
-        zero = torch.zeros((), device=edit_logits.device, dtype=torch.float32)
-        loss_gate_gap = zero
-        if self.gap_gate_weight > 0.0 and gap_err.sum().item() > 0.0:
-            if self.gap_focal_boost > 0.0:
-                p_detach = torch.sigmoid(logits_f).detach()
-                focal_w = 1.0 + self.gap_focal_boost * (1.0 - p_detach).clamp(0.0, 1.0).pow(1.5)
-                loss_gate_gap = (bce_map * focal_w * gap_err).sum() / gap_err.sum().clamp_min(1.0)
-            else:
-                loss_gate_gap = (bce_map * gap_err).sum() / gap_err.sum().clamp_min(1.0)
-            loss_gate = loss_gate + self.gap_gate_weight * loss_gate_gap
-        if (
-            self.auth1px_gate_weight > 0.0
-            and auth1px_err is not None
-            and auth1px_err.sum().item() > 0.0
-        ):
-            loss_gate_auth1px = (bce_map * auth1px_err).sum() / auth1px_err.sum().clamp_min(1.0)
-            loss_gate = loss_gate + self.auth1px_gate_weight * loss_gate_auth1px
-        loss_gate_prot = zero
-        if self.opening_protect_weight > 0.0 and prot_right.sum().item() > 0.0:
-            loss_gate_prot = (bce_map * prot_right).sum() / prot_right.sum().clamp_min(1.0)
-            loss_gate = loss_gate + self.opening_protect_weight * loss_gate_prot
-        loss_gate_chord = zero
-        loss_gate_tip = zero
-        probs_f = torch.sigmoid(logits_f)
-        if (
-            self.chord_protect_weight > 0.0
-            and chord_right is not None
-            and chord_right.sum().item() > 0.0
-        ):
-            chord_denom = chord_right.sum().clamp_min(1.0)
-            chord_bce = (bce_map * chord_right).sum() / chord_denom
-            chord_excess = (
-                (F.relu(probs_f - self.false_gate_margin) ** 2) * chord_right
-            ).sum() / chord_denom
-            loss_gate_chord = chord_bce + 10.0 * chord_excess
-            loss_gate = loss_gate + self.chord_protect_weight * loss_gate_chord
-        if (
-            self.tip_protect_weight > 0.0
-            and tip_right is not None
-            and tip_right.sum().item() > 0.0
-        ):
-            tip_denom = tip_right.sum().clamp_min(1.0)
-            tip_bce = (bce_map * tip_right).sum() / tip_denom
-            tip_excess = (
-                (F.relu(probs_f - self.false_gate_margin) ** 2) * tip_right
-            ).sum() / tip_denom
-            loss_gate_tip = tip_bce + 10.0 * tip_excess
-            loss_gate = loss_gate + self.tip_protect_weight * loss_gate_tip
-        if self.false_gate_margin_weight > 0.0 and is_f_right.sum().item() > 0.0:
-            excess = (F.relu(probs_f - self.false_gate_margin) ** 2) * is_f_right
-            loss_gate = loss_gate + self.false_gate_margin_weight * (
-                excess.sum() / is_f_right.sum().clamp_min(1.0)
+        base_gate = (bce_map * gate_weights).sum() / gate_weights.sum().clamp_min(1.0)
+        pos_gate, loss_gate_gap, loss_gate_arc = self._compute_positive_gate_terms(
+            logits_f, bce_map, gap_err, auth1px_err, arc_err, f_defect_err, prop_helpful
+        )
+        neg_gate, loss_gate_prot, loss_gate_chord, loss_gate_tip = (
+            self._compute_protected_gate_terms(
+                logits_f,
+                bce_map,
+                is_f_right,
+                prot_right,
+                chord_right,
+                tip_right,
+                false_logit_sample_mult,
             )
-        return loss_gate, loss_gate_gap, loss_gate_prot, loss_gate_chord, loss_gate_tip
+        )
+        return (
+            base_gate + pos_gate + neg_gate,
+            loss_gate_gap,
+            loss_gate_prot,
+            loss_gate_chord,
+            loss_gate_tip,
+            loss_gate_arc,
+        )
 
     def _compute_proposal_loss(
         self,
@@ -921,23 +1337,56 @@ class SelectiveRefinerLoss(nn.Module):
         gap_err: torch.Tensor,
         other_err: torch.Tensor,
         auth1px_err: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        arc_err: torch.Tensor | None = None,
+        f_defect_err: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         prop_err = self._rgb_oklab_error_map(proposed_rgb, target)
         if coarse_rgb is not None and self.coarse_proposal_weight > 0.0:
             prop_err = prop_err + self.coarse_proposal_weight * self._rgb_oklab_error_map(
                 coarse_rgb, target
             )
         zero = torch.zeros((), device=proposed_rgb.device, dtype=torch.float32)
+        loss_arc = zero
         if self.gap_proposal_weight > 0.0:
             other_cnt = other_err.sum()
-            loss_other = (prop_err * other_err).sum() / other_cnt.clamp_min(1.0) if other_cnt.item() > 0.0 else zero
-            gap_cnt = gap_err.sum()
-            loss_gap = (prop_err * gap_err).sum() / gap_cnt.clamp_min(1.0) if gap_cnt.item() > 0.0 else zero
-            right_cnt = is_f_right.sum()
-            loss_right = (prop_err * is_f_right).sum() / right_cnt.clamp_min(1.0) if right_cnt.item() > 0.0 else zero
-            total_prop = (
-                loss_other + self.gap_proposal_weight * loss_gap + self.right_proposal_weight * loss_right
+            loss_other = (
+                (prop_err * other_err).sum() / other_cnt.clamp_min(1.0)
+                if other_cnt.item() > 0.0
+                else zero
             )
+            gap_cnt = gap_err.sum()
+            loss_gap = (
+                (prop_err * gap_err).sum() / gap_cnt.clamp_min(1.0)
+                if gap_cnt.item() > 0.0
+                else zero
+            )
+            right_cnt = is_f_right.sum()
+            loss_right = (
+                (prop_err * is_f_right).sum() / right_cnt.clamp_min(1.0)
+                if right_cnt.item() > 0.0
+                else zero
+            )
+            total_prop = (
+                loss_other
+                + self.gap_proposal_weight * loss_gap
+                + self.right_proposal_weight * loss_right
+            )
+            if (
+                self.arc_proposal_weight > 0.0
+                and arc_err is not None
+                and arc_err.sum().item() > 0.0
+            ):
+                loss_arc = (prop_err * arc_err).sum() / arc_err.sum().clamp_min(1.0)
+                total_prop = total_prop + self.arc_proposal_weight * loss_arc
+            if (
+                self.f_defect_proposal_weight > 0.0
+                and f_defect_err is not None
+                and f_defect_err.sum().item() > 0.0
+            ):
+                loss_f_def_prop = (prop_err * f_defect_err).sum() / f_defect_err.sum().clamp_min(
+                    1.0
+                )
+                total_prop = total_prop + self.f_defect_proposal_weight * loss_f_def_prop
             if (
                 self.auth1px_proposal_weight > 0.0
                 and auth1px_err is not None
@@ -945,10 +1394,72 @@ class SelectiveRefinerLoss(nn.Module):
             ):
                 loss_auth1px = (prop_err * auth1px_err).sum() / auth1px_err.sum().clamp_min(1.0)
                 total_prop = total_prop + self.auth1px_proposal_weight * loss_auth1px
-            return total_prop, loss_gap
+            return total_prop, loss_gap, loss_arc
         err_cnt = is_f_wrong.sum()
-        loss_err = (prop_err * is_f_wrong).sum() / err_cnt.clamp_min(1.0) if err_cnt.item() > 0.0 else zero
-        return loss_err + self.right_proposal_weight * ((prop_err * vis).sum() / vis_denom), zero
+        loss_err = (
+            (prop_err * is_f_wrong).sum() / err_cnt.clamp_min(1.0) if err_cnt.item() > 0.0 else zero
+        )
+        return (
+            loss_err + self.right_proposal_weight * ((prop_err * vis).sum() / vis_denom),
+            zero,
+            zero,
+        )
+
+    def _optional_vis_mask(
+        self,
+        mask: torch.Tensor | None,
+        shape: tuple[int, int, int, int],
+        vis: torch.Tensor,
+        name: str,
+    ) -> torch.Tensor | None:
+        if mask is None:
+            return None
+        return self._validate_spatial_mask(mask, shape, vis.device, name) * vis
+
+    def _prepare_v5_aux_targets(
+        self,
+        is_f_wrong: torch.Tensor,
+        gap_m: torch.Tensor,
+        tip_m: torch.Tensor | None,
+        chord_m: torch.Tensor | None,
+        clean_arc_m: torch.Tensor | None,
+        proposed_rgb: torch.Tensor,
+        target: torch.Tensor,
+        target_q: torch.Tensor,
+        target_palette: torch.Tensor | None,
+        vis: torch.Tensor,
+        refine_mode: torch.Tensor | float | None,
+        is_clean_source: torch.Tensor | float | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        f_defect_err: torch.Tensor | None = None
+        if self.f_defect_proposal_weight > 0.0 or self.f_defect_gate_weight > 0.0:
+            def_union = torch.zeros_like(is_f_wrong)
+            for m_part in (tip_m, chord_m, clean_arc_m):
+                if m_part is not None:
+                    def_union = torch.maximum(def_union, m_part)
+            f_defect_err = is_f_wrong * (def_union > 0.5).float() * (1.0 - gap_m)
+
+        prop_helpful: torch.Tensor | None = None
+        if self.helpful_seed_logit_weight > 0.0:
+            prop_detached = proposed_rgb.detach().float().clamp(0.0, 1.0)
+            ref_rgb = (
+                _project_to_palette_batch(prop_detached, target, target_palette=target_palette)[0]
+                if self.use_palette_projection
+                else prop_detached
+            )
+            ref_targ = target_q if self.use_palette_projection else target.float()
+            prop_helpful = (
+                (ref_rgb - ref_targ).abs().amax(dim=1, keepdim=True) <= self.residual_error_eps
+            ).float() * vis
+
+        false_logit_mult = (
+            self._resolve_sample_weights(
+                refine_mode, is_clean_source, is_f_wrong.shape[0], is_f_wrong.device
+            )
+            if self.logit_false_margin_weight > 0.0
+            else None
+        )
+        return f_defect_err, prop_helpful, false_logit_mult
 
     def forward(
         self,
@@ -965,29 +1476,43 @@ class SelectiveRefinerLoss(nn.Module):
         opening_mask: torch.Tensor | None = None,
         chord_mask: torch.Tensor | None = None,
         tip_mask: torch.Tensor | None = None,
+        arc_gap_mask: torch.Tensor | None = None,
+        clean_arc_mask: torch.Tensor | None = None,
+        refine_mode: torch.Tensor | float | None = None,
+        is_clean_source: torch.Tensor | float | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         b, _, h, w = edit_logits.shape
         if visible_mask is None:
             vis = torch.ones_like(edit_logits, dtype=torch.float32)
         else:
-            vis = self._validate_spatial_mask(visible_mask, (b, 1, h, w), edit_logits.device, "visible_mask")
+            vis = self._validate_spatial_mask(
+                visible_mask, (b, 1, h, w), edit_logits.device, "visible_mask"
+            )
 
-        gap_m = self._validate_spatial_mask(gap_mask, (b, 1, h, w), edit_logits.device, "gap_mask") * vis
-        open_m = self._validate_spatial_mask(opening_mask, (b, 1, h, w), edit_logits.device, "opening_mask") * vis
-        chord_m = (
-            self._validate_spatial_mask(chord_mask, (b, 1, h, w), edit_logits.device, "chord_mask")
+        gap_m = (
+            self._validate_spatial_mask(gap_mask, (b, 1, h, w), edit_logits.device, "gap_mask")
             * vis
-            if chord_mask is not None
-            else None
         )
-        tip_m = (
-            self._validate_spatial_mask(tip_mask, (b, 1, h, w), edit_logits.device, "tip_mask")
+        open_m = (
+            self._validate_spatial_mask(
+                opening_mask, (b, 1, h, w), edit_logits.device, "opening_mask"
+            )
             * vis
-            if tip_mask is not None
-            else None
         )
+        chord_m = self._optional_vis_mask(chord_mask, (b, 1, h, w), vis, "chord_mask")
+        tip_m = self._optional_vis_mask(tip_mask, (b, 1, h, w), vis, "tip_mask")
+        arc_gap_m = self._optional_vis_mask(arc_gap_mask, (b, 1, h, w), vis, "arc_gap_mask")
+        clean_arc_m = self._optional_vis_mask(clean_arc_mask, (b, 1, h, w), vis, "clean_arc_mask")
 
         vis_denom = vis.sum().clamp_min(1.0)
+        uses_v5_extras = (
+            self.arc_proposal_weight > 0.0
+            or self.arc_gate_weight > 0.0
+            or self.helpful_seed_logit_weight > 0.0
+            or self.logit_false_margin_weight > 0.0
+            or self.f_defect_proposal_weight > 0.0
+            or self.f_defect_gate_weight > 0.0
+        )
         with torch.no_grad():
             target_q = (target.float().clamp(0.0, 1.0) * 255.0).round() / 255.0
             if self.use_palette_projection:
@@ -999,16 +1524,36 @@ class SelectiveRefinerLoss(nn.Module):
             is_f_right = (1.0 - is_f_wrong) * vis
             gap_err = is_f_wrong * gap_m
             other_err = is_f_wrong * (1.0 - gap_m)
+            arc_err = is_f_wrong * arc_gap_m if arc_gap_m is not None else None
             if gap_m.sum().item() > 0.0:
-                gap_ring = (F.max_pool2d(gap_m, kernel_size=3, stride=1, padding=1) > 0.5).float() * is_f_right
+                gap_ring = (
+                    F.max_pool2d(gap_m, kernel_size=3, stride=1, padding=1) > 0.5
+                ).float() * is_f_right
             else:
                 gap_ring = torch.zeros_like(is_f_right)
             prot_right = ((open_m + gap_ring) > 0.5).float() * is_f_right
             if self.auth1px_proposal_weight > 0.0 or self.auth1px_gate_weight > 0.0:
-                target_iso = _isolated_single_pixel_mask_torch(target_q, vis, eps=self.residual_error_eps)
+                target_iso = _isolated_single_pixel_mask_torch(
+                    target_q, vis, eps=self.residual_error_eps
+                )
                 auth1px_err = is_f_wrong * target_iso
             else:
                 auth1px_err = None
+
+            f_defect_err, prop_helpful, false_logit_mult = self._prepare_v5_aux_targets(
+                is_f_wrong,
+                gap_m,
+                tip_m,
+                chord_m,
+                clean_arc_m,
+                proposed_rgb,
+                target,
+                target_q,
+                target_palette,
+                vis,
+                refine_mode,
+                is_clean_source,
+            )
 
         chord_right = chord_m * is_f_right if chord_m is not None else None
         tip_right = tip_m * is_f_right if tip_m is not None else None
@@ -1018,6 +1563,7 @@ class SelectiveRefinerLoss(nn.Module):
             loss_gate_prot,
             loss_gate_chord,
             loss_gate_tip,
+            loss_gate_arc,
         ) = self._compute_gate_loss(
             edit_logits,
             is_f_wrong,
@@ -1027,8 +1573,12 @@ class SelectiveRefinerLoss(nn.Module):
             auth1px_err=auth1px_err,
             chord_right=chord_right,
             tip_right=tip_right,
+            arc_err=arc_err,
+            f_defect_err=f_defect_err,
+            prop_helpful=prop_helpful,
+            false_logit_sample_mult=false_logit_mult,
         )
-        loss_proposal, loss_prop_gap = self._compute_proposal_loss(
+        loss_proposal, loss_prop_gap, loss_prop_arc = self._compute_proposal_loss(
             proposed_rgb,
             coarse_rgb,
             target,
@@ -1039,6 +1589,8 @@ class SelectiveRefinerLoss(nn.Module):
             gap_err,
             other_err,
             auth1px_err=auth1px_err,
+            arc_err=arc_err,
+            f_defect_err=f_defect_err,
         )
 
         # 3. Composed output loss + explicit asymmetric penalty for damaging already-correct F_raw.
@@ -1071,7 +1623,9 @@ class SelectiveRefinerLoss(nn.Module):
         )
 
         with torch.no_grad():
-            accepted = (torch.sigmoid(edit_logits.float()) >= 0.5) & (vis > 0)
+            probs_eval = torch.sigmoid(edit_logits.float())
+            accepted = (probs_eval >= 0.5) & (vis > 0)
+            seeded99 = (probs_eval >= 0.99) & (vis > 0)
             base = f_raw.float()
             proposal = (base + (proposed_rgb.float() - base)).clamp(0, 1)
             decision_rgb = torch.where(accepted, proposal, base)
@@ -1083,12 +1637,10 @@ class SelectiveRefinerLoss(nn.Module):
                     proposal, target, target_palette=target_palette
                 )
                 out_wrong = (
-                    (out_proj - target_q).abs().amax(dim=1, keepdim=True)
-                    > self.residual_error_eps
+                    (out_proj - target_q).abs().amax(dim=1, keepdim=True) > self.residual_error_eps
                 ).float() * vis
                 prop_wrong = (
-                    (prop_proj - target_q).abs().amax(dim=1, keepdim=True)
-                    > self.residual_error_eps
+                    (prop_proj - target_q).abs().amax(dim=1, keepdim=True) > self.residual_error_eps
                 ).float() * vis
             else:
                 out_wrong = (
@@ -1106,6 +1658,18 @@ class SelectiveRefinerLoss(nn.Module):
             gap_prop_hits = float((gap_err * (1.0 - prop_wrong)).sum().item())
             gap_comm_hits = float((gap_err * (1.0 - out_wrong)).sum().item())
             open_false = float((is_f_right * open_m * accepted.float()).sum().item())
+            arc_err_sum = float(arc_err.sum().item()) if arc_err is not None else 0.0
+            arc_prop_hits = (
+                float((arc_err * (1.0 - prop_wrong)).sum().item()) if arc_err is not None else 0.0
+            )
+            arc_comm_hits = (
+                float((arc_err * (1.0 - out_wrong)).sum().item()) if arc_err is not None else 0.0
+            )
+            arc_seed99_hits = (
+                float((arc_err * (1.0 - prop_wrong) * seeded99.float()).sum().item())
+                if arc_err is not None
+                else 0.0
+            )
             metrics = {
                 "loss_total": float(total.item()),
                 "loss_gate": float(loss_gate.item()),
@@ -1163,6 +1727,27 @@ class SelectiveRefinerLoss(nn.Module):
                         ),
                     }
                     if self.tip_protect_weight > 0.0
+                    else {}
+                ),
+                **(
+                    {
+                        "loss_prop_arc": float(loss_prop_arc.item()),
+                        "loss_gate_arc": float(loss_gate_arc.item()),
+                        "arc_f_error_pixels": arc_err_sum,
+                        "arc_proposed_hit_rate": (
+                            arc_prop_hits / arc_err_sum if arc_err_sum > 0 else 0.0
+                        ),
+                        "arc_committed_hit_rate": (
+                            arc_comm_hits / arc_err_sum if arc_err_sum > 0 else 0.0
+                        ),
+                        "arc_seed99_hit_rate": (
+                            arc_seed99_hits / arc_err_sum if arc_err_sum > 0 else 0.0
+                        ),
+                        "clean_false_seed99_pixels": float(
+                            (is_f_right * seeded99.float()).sum().item()
+                        ),
+                    }
+                    if uses_v5_extras
                     else {}
                 ),
             }

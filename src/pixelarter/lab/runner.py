@@ -116,6 +116,8 @@ def _load_torch_model(entry: ModelEntry, device: str) -> torch.nn.Module:
     network.load_state_dict(state, strict=True)
     if entry.polish_strength is not None and hasattr(network, "default_polish_strength"):
         network.default_polish_strength = float(entry.polish_strength)
+    if entry.refine_mode is not None and hasattr(network, "default_refine_mode"):
+        network.default_refine_mode = float(entry.refine_mode)
     if entry.gate_threshold is not None and hasattr(network, "default_gate_threshold"):
         network.default_gate_threshold = float(entry.gate_threshold)
     if entry.gate_high_threshold is not None and hasattr(network, "default_gate_high_threshold"):
@@ -256,12 +258,14 @@ class LabRunner:
             if entry.gate_high_threshold is None
             else round(float(entry.gate_high_threshold), 6)
         )
+        mode_val = None if entry.refine_mode is None else round(float(entry.refine_mode), 6)
         return (
             self._weights_sha(entry),
             entry.architecture,
             entry.base_channels,
             entry.num_blocks,
             strength,
+            mode_val,
             gate_th,
             gate_hi,
             entry.gate_max_component_pixels,
@@ -324,11 +328,15 @@ class LabRunner:
         if uses_source_rgb:
             src_sha = hash_rgb_bytes(input_rgb) if entry.base_model_alias else "self"
             vis_sha = (
-                hashlib.sha256(np.ascontiguousarray(visible_mask > 0, dtype=np.uint8).tobytes()).hexdigest()
+                hashlib.sha256(
+                    np.ascontiguousarray(visible_mask > 0, dtype=np.uint8).tobytes()
+                ).hexdigest()
                 if visible_mask is not None
                 else "all"
             )
-            input_sha = hashlib.sha256(f"{input_sha}:{src_sha}:{vis_sha}".encode("ascii")).hexdigest()
+            input_sha = hashlib.sha256(
+                f"{input_sha}:{src_sha}:{vis_sha}".encode("ascii")
+            ).hexdigest()
 
         h, w = stage_input_rgb.shape[:2]
         raw_key = RawPredKey(
@@ -339,6 +347,7 @@ class LabRunner:
             window=entry.input_size,
             target=entry.target_size,
             polish_strength=entry.polish_strength,
+            refine_mode=entry.refine_mode,
             batch_size=self.batch_size,
             gate_threshold=entry.gate_threshold,
             gate_high_threshold=entry.gate_high_threshold,
@@ -1037,9 +1046,10 @@ class LabRunner:
         return template_html if has_bench else template()
 
     def _publish_special_mode(self, registry: ModelRegistry) -> BuildStats | None:
-        if self.lab_dir.name.startswith("lab-cloud-plan-") and (
-            self.lab_dir / "cloud-preflight.json"
-        ).is_file():
+        if (
+            self.lab_dir.name.startswith("lab-cloud-plan-")
+            and (self.lab_dir / "cloud-preflight.json").is_file()
+        ):
             from pixelarter.cloud_lab.preflight import publish
 
             return publish(self, registry)

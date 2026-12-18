@@ -68,6 +68,7 @@ class ModelEntry:
     notes: str = ""
     added_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     polish_strength: float | None = None
+    refine_mode: float | None = None
     base_model_alias: str | None = None
     gate_threshold: float | None = None
     gate_high_threshold: float | None = None
@@ -77,6 +78,7 @@ class ModelEntry:
         payload = asdict(self)
         for opt_key in (
             "polish_strength",
+            "refine_mode",
             "base_model_alias",
             "gate_threshold",
             "gate_high_threshold",
@@ -93,6 +95,8 @@ class ModelEntry:
             raise ValueError(f"Unsupported model role: {role!r}")
         raw_polish = data.get("polish_strength")
         polish_val = None if raw_polish is None else float(raw_polish)
+        raw_mode = data.get("refine_mode")
+        mode_val = None if raw_mode is None else float(raw_mode)
         raw_base = data.get("base_model_alias")
         base_alias = (str(raw_base).strip() or None) if raw_base is not None else None
         raw_gate_th = data.get("gate_threshold")
@@ -122,6 +126,7 @@ class ModelEntry:
             notes=str(data.get("notes", "")),
             added_at=str(data.get("added_at", datetime.now(UTC).isoformat())),
             polish_strength=polish_val,
+            refine_mode=mode_val,
             base_model_alias=base_alias,
             gate_threshold=gate_th,
             gate_high_threshold=gate_hi,

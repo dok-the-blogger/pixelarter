@@ -222,6 +222,8 @@ class DegradationPipeline:
             Image.Resampling.BILINEAR,
             Image.Resampling.BICUBIC,
         ]
+        self._last_refine_mode: float = 0.0
+        self._last_clean_identity: bool = False
 
     def sparse_replacement_prob(self) -> float:
         """Probability of synthesizing whole-work sparse single-pixel color replacements."""
@@ -299,7 +301,15 @@ class DegradationPipeline:
             subsampling = 2 if random.random() < 0.75 else 0
             return _jpeg(resampled, quality, subsampling=subsampling)
         if (
-            profile in ("near_pixelart_v4", "pseudo_pixelart_v1", "pseudo_pixelart_v2", "unified_art_v1", "unified_art_v2", "unified_art_v3")
+            profile
+            in (
+                "near_pixelart_v4",
+                "pseudo_pixelart_v1",
+                "pseudo_pixelart_v2",
+                "unified_art_v1",
+                "unified_art_v2",
+                "unified_art_v3",
+            )
             and random.random() < 0.12
         ):
             quality = random.randint(72, 95)
@@ -309,15 +319,30 @@ class DegradationPipeline:
 
     def apply(self, img: Image.Image) -> Image.Image:
         """Apply the profile when the supplied image is the entire work."""
+        self._last_refine_mode = 0.0
+        self._last_clean_identity = not self.cfg.enabled
         size = self.sample_rescale_size(img.size)
         if size is not None:
             return self.degrade_rescaled_work(bilinear_round_trip(img, size))
         return self.apply_local(img)
 
+    def apply_with_mode(self, img: Image.Image) -> tuple[Image.Image, float, bool]:
+        """Apply degradation and return `(degraded_img, refine_mode, is_clean_identity)`.
+
+        `refine_mode == 1.0` marks smooth non-pixel-art 2D illustration branches;
+        `refine_mode == 0.0` marks surgical pixel-art / JPEG / quasi restoration branches.
+        Consumes the exact same RNG stream as `apply()`.
+        """
+        out = self.apply(img)
+        return out, self._last_refine_mode, self._last_clean_identity
+
     def apply_local(self, img: Image.Image) -> Image.Image:
         """Apply the patch-local part after sample_rescale_size selected no whole-work resize."""
+        self._last_refine_mode = 0.0
         if not self.cfg.enabled:
+            self._last_clean_identity = True
             return img
+        self._last_clean_identity = False
 
         profile = getattr(self.cfg, "profile", "baseline")
         handlers = {
@@ -343,6 +368,7 @@ class DegradationPipeline:
     def _clean_weak_mix(self, img: Image.Image) -> Image.Image:
         draw = random.random()
         if draw < 0.25:
+            self._last_clean_identity = True
             return img
         if draw < 0.375:
             return img.filter(ImageFilter.GaussianBlur(radius=0.5))
@@ -353,6 +379,7 @@ class DegradationPipeline:
     def _near_pixelart_v1(self, img: Image.Image) -> Image.Image:
         draw = random.random()
         if draw < 0.5:
+            self._last_clean_identity = True
             return img
         if draw < 0.75:
             radius = random.uniform(0.25, 0.5)
@@ -362,6 +389,7 @@ class DegradationPipeline:
     def _near_pixelart_hard_v1(self, img: Image.Image) -> Image.Image:
         draw = random.random()
         if draw < 0.20:
+            self._last_clean_identity = True
             return img
         if draw < 0.50:
             radius = random.uniform(0.45, 0.95)
@@ -379,6 +407,7 @@ class DegradationPipeline:
     def _near_pixelart_v3(self, img: Image.Image) -> Image.Image:
         draw = random.random()
         if draw < 0.12:
+            self._last_clean_identity = True
             return img
         if draw < 0.32:
             radius = random.uniform(0.40, 0.95)
@@ -398,6 +427,7 @@ class DegradationPipeline:
     def _near_pixelart_v4(self, img: Image.Image) -> Image.Image:
         draw = random.random()
         if draw < 0.18:
+            self._last_clean_identity = True
             return img
         if draw < 0.36:
             radius = random.uniform(0.38, 0.95)
@@ -418,6 +448,7 @@ class DegradationPipeline:
     def _pseudo_pixelart_v1(self, img: Image.Image) -> Image.Image:
         draw = random.random()
         if draw < 0.12:
+            self._last_clean_identity = True
             return img
         if draw < 0.22:
             return self._near_pixelart_v4(img)
@@ -439,6 +470,7 @@ class DegradationPipeline:
     def _pseudo_pixelart_v2(self, img: Image.Image) -> Image.Image:
         draw = random.random()
         if draw < 0.14:
+            self._last_clean_identity = True
             return img
         if draw < 0.26:
             return self._near_pixelart_v4(img)
@@ -460,6 +492,7 @@ class DegradationPipeline:
     def _restoration_v1(self, img: Image.Image) -> Image.Image:
         draw = random.random()
         if draw < 0.20:
+            self._last_clean_identity = True
             return img
         if draw < 0.45:
             radius = random.uniform(0.3, 1.0)
@@ -496,6 +529,7 @@ class DegradationPipeline:
     def _pass2_palette_v1(self, img: Image.Image) -> Image.Image:
         p = random.random()
         if p < 0.20:
+            self._last_clean_identity = True
             return img
         rng = np.random.default_rng(random.getrandbits(64))
         if p < 0.45:
@@ -509,6 +543,7 @@ class DegradationPipeline:
     def _pass2_palette_v2(self, img: Image.Image) -> Image.Image:
         p = random.random()
         if p < 0.30:
+            self._last_clean_identity = True
             return img
         rng = np.random.default_rng(random.getrandbits(64))
         if p < 0.65:
@@ -527,6 +562,7 @@ class DegradationPipeline:
         """
         p = random.random()
         if p < 0.28:
+            self._last_clean_identity = True
             return img
         rng = np.random.default_rng(random.getrandbits(64))
         if p < 0.66:
@@ -534,7 +570,6 @@ class DegradationPipeline:
         if p < 0.90:
             return apply_pass2_v2_craft(img, rng, protect_subtle_ramps=True)
         return apply_pass2_v2_mild_ringing(img, rng)
-
 
     def _unified_art_v1(self, img: Image.Image) -> Image.Image:
         """
@@ -546,6 +581,7 @@ class DegradationPipeline:
         """
         p = random.random()
         if p < 0.18:
+            self._last_clean_identity = True
             return img
         if p < 0.42:
             return self._near_pixelart_v4(img)
@@ -586,6 +622,7 @@ class DegradationPipeline:
         """
         p = random.random()
         if p < 0.13:
+            self._last_clean_identity = True
             return img
         if p < 0.77:
             pseudo = apply_pseudo_pixelart_v3_defects(img)
@@ -595,9 +632,7 @@ class DegradationPipeline:
             if tail < 0.80:
                 return _quasi_medoid_v4(pseudo, max_jpeg_quality=95)
             if random.random() < 0.45:
-                pseudo = pseudo.filter(
-                    ImageFilter.GaussianBlur(radius=random.uniform(0.18, 0.42))
-                )
+                pseudo = pseudo.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.18, 0.42)))
             quality = random.randint(76, 95)
             subsampling = 2 if random.random() < 0.70 else 0
             return _jpeg_with_phase(
@@ -614,15 +649,11 @@ class DegradationPipeline:
         """Simulate smooth non-pixel-art 2D illustration (AA curves & soft brush edges) -> 1x."""
         w, h = img.size
         scale = 2 if (max(w, h) >= 384 or random.random() < 0.55) else 3
-        up_method = (
-            Image.Resampling.LANCZOS if random.random() < 0.5 else Image.Resampling.BICUBIC
-        )
+        up_method = Image.Resampling.LANCZOS if random.random() < 0.5 else Image.Resampling.BICUBIC
         hi = img.resize((w * scale, h * scale), resample=up_method)
         radius = random.uniform(0.35, 0.95)
         hi = hi.filter(ImageFilter.GaussianBlur(radius=radius))
-        down_method = (
-            Image.Resampling.BOX if random.random() < 0.55 else Image.Resampling.LANCZOS
-        )
+        down_method = Image.Resampling.BOX if random.random() < 0.55 else Image.Resampling.LANCZOS
         out = hi.resize((w, h), resample=down_method)
         if random.random() < 0.50:
             quality = random.randint(80, 95)
@@ -634,16 +665,17 @@ class DegradationPipeline:
 
     def _unified_art_v3(self, img: Image.Image) -> Image.Image:
         """
-        Stage 9D unified art mix preserving smooth non-pixel-art illustration -> pixel-art
+        Stage 9D/9E unified art mix preserving smooth non-pixel-art illustration -> pixel-art
         conversion alongside quasi-pixel-art craft, moderate JPEG/blur, and clean 1x lock:
-        - 12% clean 1x identity lock
-        - 52% quasi-pixel-art craft (pseudo_pixelart_v3 + quasi-medoid/JPEG)
-        - 14% smooth-brush / AA non-pixel-art round-trip
-        - 15% moderate JPEG 72-95 / light blur 0.20-0.50
-        - 7% Pass-2 subtle palette drift / halo / craft residual
+        - 12% clean 1x identity lock (`refine_mode=0.0`, `is_clean_identity=True`)
+        - 52% quasi-pixel-art craft (`refine_mode=0.0`)
+        - 14% smooth-brush / AA non-pixel-art round-trip (`refine_mode=1.0`)
+        - 15% moderate JPEG 72-95 / light blur 0.20-0.50 (`refine_mode=0.0`)
+        - 7% Pass-2 subtle palette drift / halo / craft residual (`refine_mode=0.0`)
         """
         p = random.random()
         if p < 0.12:
+            self._last_clean_identity = True
             return img
         if p < 0.64:
             pseudo = apply_pseudo_pixelart_v3_defects(img)
@@ -653,15 +685,14 @@ class DegradationPipeline:
             if tail < 0.80:
                 return _quasi_medoid_v4(pseudo, max_jpeg_quality=95)
             if random.random() < 0.45:
-                pseudo = pseudo.filter(
-                    ImageFilter.GaussianBlur(radius=random.uniform(0.18, 0.42))
-                )
+                pseudo = pseudo.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.18, 0.42)))
             quality = random.randint(76, 95)
             subsampling = 2 if random.random() < 0.70 else 0
             return _jpeg_with_phase(
                 pseudo, quality, subsampling=subsampling, phase=_sample_v3_jpeg_phase()
             )
         if p < 0.78:
+            self._last_refine_mode = 1.0
             return self._smooth_illustration_round_trip(img)
         if p < 0.93:
             return self._moderate_jpeg_blur(img)

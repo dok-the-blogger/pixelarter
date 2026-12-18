@@ -1,4 +1,4 @@
-"""Selective corruption of 1px runs, curved arches, and intentional openings on the pixel grid."""
+"""Selective corruption of 1px runs, curved arches, chamfer corners, and openings on the pixel grid."""
 
 from dataclasses import dataclass
 
@@ -37,7 +37,7 @@ class Stroke:
 
 @dataclass(frozen=True)
 class ArcStroke:
-    """A thin 1px curved arch with two intact anchors, an offset apex, and a clear chord."""
+    """A thin 1px curved arch or corner chamfer with intact anchors, offset apex, and clear chord."""
 
     anchor_a: tuple[int, int]
     anchor_b: tuple[int, int]
@@ -473,6 +473,23 @@ def _fade(ink, background, fraction):
     return blended
 
 
+def _stroke_event_fill(
+    event: Stroke, ref_arr: np.ndarray, *, bridge: bool, rng, clean_geometry: bool
+):
+    side = int(rng.integers(2))
+    ink = ref_arr[event.path()[0]]
+    if bridge:
+        return [ink] * event.length
+    fill = [ref_arr[event.sides(k)[side]] for k in range(1, event.length + 1)]
+    if event.kind == "interior" and event.length > 2:
+        fraction = rng.uniform(0.65, 0.85)
+        faded = [_fade(ink, bg, fraction) for bg in fill]
+        if not clean_geometry and any(pixel is None for pixel in faded):
+            return None
+        fill = [px if px is not None else bg for px, bg in zip(faded, fill, strict=True)]
+    return fill
+
+
 def corrupt_strokes(
     truth,
     visible,
@@ -483,10 +500,16 @@ def corrupt_strokes(
     source=None,
     lengths=None,
     grid: StrokeGrid | None = None,
+    clean_geometry: bool = False,
+    occupied: np.ndarray | None = None,
 ):
     """Return a new RGB input and disjoint events. Leave existing damage untouched."""
     out = (truth if source is None else source).copy()
-    available = visible & np.all(out == truth, axis=-1)
+    available = (
+        (visible.copy() if occupied is None else (visible & (~occupied)))
+        if clean_geometry
+        else (visible & np.all(out == truth, axis=-1))
+    )
     pool = list(candidates(truth, visible, bridge=bridge, lengths=lengths, grid=grid))
     if not pool or limit <= 0:
         return out, []
@@ -496,21 +519,20 @@ def corrupt_strokes(
         line = event.path()
         if not all(available[point] for point in line):
             continue
-        side = int(rng.integers(2))
-        ink = truth[line[0]]
-        fill = [ink] * event.length
-        if not bridge:
-            fill = [truth[event.sides(k)[side]] for k in range(1, event.length + 1)]
-            if event.kind == "interior" and event.length > 2:
-                fraction = rng.uniform(0.65, 0.85)
-                fill = [_fade(ink, bg, fraction) for bg in fill]
-                if any(pixel is None for pixel in fill):
-                    continue
+        fill = _stroke_event_fill(
+            event,
+            out if clean_geometry else truth,
+            bridge=bridge,
+            rng=rng,
+            clean_geometry=clean_geometry,
+        )
+        if fill is None:
+            continue
         for point, pixel in zip(line[1:-1], fill, strict=True):
             out[point] = pixel
         selected.append(event)
         for y, x in line:
-            available[y - 1 : y + 2, x - 1 : x + 2] = False
+            available[max(0, y - 1) : y + 2, max(0, x - 1) : x + 2] = False
         if len(selected) >= limit:
             break
     return out, selected
@@ -620,26 +642,91 @@ def _arc_candidates_oriented(
                 )
 
 
+def corner_arc_candidates(
+    rgb: np.ndarray,
+    visible: np.ndarray,
+    *,
+    grid: StrokeGrid | None = None,
+):
+    """Yield 1px diagonal corner-chamfer curve transitions connecting perpendicular contour arms.
+
+    For corner quadrant `(sy, sx)` around chamfer pixel `(yc, xc)` (`degree == 2`):
+    - `anchor_a = (yc + sy, xc - sx)` continued along `(yc + sy, xc - 2*sx)`
+    - `anchor_b = (yc - sy, xc + sx)` continued along `(yc - 2*sy, xc + sx)`
+    - `outer_path = ((yc + sy, xc), (yc, xc + sx))` (outer sharp-corner pixels kept clear)
+    - `chord_path = ((yc, xc - sx), (yc - sy, xc))` (inner concave pixels kept clear)
+    """
+    g = _resolve_grid(rgb, visible, grid, 6)
+    if g.deg2_y.size == 0:
+        return
+    p = g.pad
+    kp, ip = g.keys_pad, g.interior_pad
+    cy, cx = g.deg2_y, g.deg2_x
+    py, px = cy + p, cx + p
+    k0 = kp[py, px]
+    for sy in (-1, 1):
+        for sx in (-1, 1):
+            ay, ax = py + sy, px - sx
+            ay2, ax2 = py + sy, px - 2 * sx
+            by, bx = py - sy, px + sx
+            by2, bx2 = py - 2 * sy, px + sx
+            o1y, o1x = py + sy, px
+            o2y, o2x = py, px + sx
+            c1y, c1x = py, px - sx
+            c2y, c2x = py - sy, px
+            ok = (
+                ip[py, px]
+                & ip[ay, ax]
+                & (kp[ay, ax] == k0)
+                & ip[ay2, ax2]
+                & (kp[ay2, ax2] == k0)
+                & ip[by, bx]
+                & (kp[by, bx] == k0)
+                & ip[by2, bx2]
+                & (kp[by2, bx2] == k0)
+                & ip[o1y, o1x]
+                & (kp[o1y, o1x] != k0)
+                & ip[o2y, o2x]
+                & (kp[o2y, o2x] != k0)
+                & ip[c1y, c1x]
+                & (kp[c1y, c1x] != k0)
+                & ip[c2y, c2x]
+                & (kp[c2y, c2x] != k0)
+            )
+            if np.any(ok):
+                for yi, xi in zip(cy[ok].tolist(), cx[ok].tolist(), strict=True):
+                    yield ArcStroke(
+                        anchor_a=(yi + sy, xi - sx),
+                        anchor_b=(yi - sy, xi + sx),
+                        arc_path=((yi, xi),),
+                        chord_path=((yi, xi - sx), (yi - sy, xi)),
+                        outer_path=((yi + sy, xi), (yi, xi + sx)),
+                        kind="corner_arc",
+                    )
+
+
 def arc_candidates(
     rgb: np.ndarray,
     visible: np.ndarray,
     *,
     lengths=(1, 2, 3),
     grid: StrokeGrid | None = None,
+    include_corners: bool = False,
 ):
-    """Yield 1px curved arches in four orientations (top/bottom/left/right) with clear chords."""
+    """Yield 1px curved arches in four orientations (plus optional 1px corner chamfers)."""
     clean_lengths = tuple(int(n) for n in lengths if n >= 1)
-    if not clean_lengths:
-        return
-    max_len = max(clean_lengths)
+    max_len = max(clean_lengths, default=1)
     g = _resolve_grid(rgb, visible, grid, max_len + 4)
     if g.deg2_y.size == 0:
         return
-    for dy, dx in ((0, 1), (1, 0)):
-        for sign in (-1, 1):
-            yield from _arc_candidates_oriented(
-                g, dy, dx, sign * dx, -sign * dy, clean_lengths, max_len
-            )
+    if clean_lengths:
+        for dy, dx in ((0, 1), (1, 0)):
+            for sign in (-1, 1):
+                yield from _arc_candidates_oriented(
+                    g, dy, dx, sign * dx, -sign * dy, clean_lengths, max_len
+                )
+    if include_corners:
+        yield from corner_arc_candidates(rgb, visible, grid=g)
 
 
 def corrupt_arcs(
@@ -652,27 +739,42 @@ def corrupt_arcs(
     lengths=(1, 2, 3),
     grid: StrokeGrid | None = None,
     candidates_pool: list[ArcStroke] | tuple[ArcStroke, ...] | None = None,
+    include_corners: bool = False,
+    clean_geometry: bool = False,
+    occupied: np.ndarray | None = None,
 ):
-    """Break 1px curved arches at their apex while leaving anchors and chords intact."""
+    """Break 1px curved arches (and optional corner chamfers) while leaving anchors and chords intact."""
     out = (truth if source is None else source).copy()
-    available = visible & np.all(out == truth, axis=-1)
+    if clean_geometry:
+        available = visible.copy() if occupied is None else (visible & (~occupied))
+    else:
+        available = visible & np.all(out == truth, axis=-1)
     pool = (
         list(candidates_pool)
         if candidates_pool is not None
-        else list(arc_candidates(truth, visible, lengths=lengths, grid=grid))
+        else list(
+            arc_candidates(
+                truth,
+                visible,
+                lengths=lengths,
+                grid=grid,
+                include_corners=include_corners,
+            )
+        )
     )
     if not pool or limit <= 0:
         return out, []
     rng.shuffle(pool)
     selected = []
+    ref_arr = out if clean_geometry else truth
     for event in pool:
         check_pts = (*event.all_points(), *event.chord_path, *event.outer_path)
         if not all(available[pt] for pt in check_pts):
             continue
-        ink = truth[event.anchor_a]
+        ink = ref_arr[event.anchor_a]
         use_chord_bg = bool(rng.integers(2) == 0)
         bg_pts = event.chord_path if use_chord_bg else event.outer_path
-        fill = [truth[pt] for pt in bg_pts]
+        fill = [ref_arr[bg_pts[min(i, len(bg_pts) - 1)]] for i in range(event.length)]
         if event.length >= 2 and float(rng.random()) < 0.6:
             fraction = float(rng.uniform(0.65, 0.85))
             faded = [_fade(ink, bg, fraction) for bg in fill]

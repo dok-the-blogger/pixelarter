@@ -74,6 +74,8 @@ class SelectiveTeacherEntry:
     arc_gaps: tuple[ArcStroke, ...] = ()
     clean_arcs: tuple[ArcStroke, ...] = ()
     line_tips: tuple[Stroke, ...] = ()
+    refine_mode: float = 0.0
+    is_clean_source: bool = False
 
 
 def _extract_saved_model_dict(checkpoint: dict) -> tuple[dict | None, dict | None]:
@@ -255,6 +257,9 @@ class Pass1TeacherCache:
         max_protected_openings: int = 24,
         arc_gap_prob: float = 0.0,
         arc_gap_limit: int = 3,
+        arc_lengths: tuple[int, ...] = (1, 2, 3),
+        include_corner_arcs: bool = False,
+        pre_degrade_strokes: bool = False,
         collect_clean_arcs: bool = False,
         max_clean_arcs: int = 24,
         collect_line_tips: bool = False,
@@ -275,6 +280,9 @@ class Pass1TeacherCache:
         self.max_protected_openings = int(max_protected_openings)
         self.arc_gap_prob = float(arc_gap_prob)
         self.arc_gap_limit = int(arc_gap_limit)
+        self.arc_lengths = tuple(int(x) for x in arc_lengths)
+        self.include_corner_arcs = bool(include_corner_arcs)
+        self.pre_degrade_strokes = bool(pre_degrade_strokes)
         self.collect_clean_arcs = bool(collect_clean_arcs)
         self.max_clean_arcs = int(max_clean_arcs)
         self.collect_line_tips = bool(collect_line_tips)
@@ -317,6 +325,8 @@ class Pass1TeacherCache:
         *,
         visible_bool: np.ndarray | None = None,
         grid: StrokeGrid | None = None,
+        clean_geometry: bool = False,
+        occupied: np.ndarray | None = None,
     ) -> tuple[np.ndarray, tuple[Stroke, ...]]:
         if self.stroke_gap_prob <= 0.0 or self._rng.random() >= self.stroke_gap_prob:
             return source_u8, ()
@@ -334,6 +344,8 @@ class Pass1TeacherCache:
             lengths=lengths,
             limit=self._effective_gap_limit(visible_u8),
             grid=grid,
+            clean_geometry=clean_geometry,
+            occupied=occupied,
         )
         if not events:
             return source_u8, ()
@@ -376,6 +388,8 @@ class Pass1TeacherCache:
         visible_bool: np.ndarray | None = None,
         grid: StrokeGrid | None = None,
         arc_pool: list[ArcStroke] | tuple[ArcStroke, ...] | None = None,
+        clean_geometry: bool = False,
+        occupied: np.ndarray | None = None,
     ) -> tuple[np.ndarray, tuple[ArcStroke, ...]]:
         if (
             self.arc_gap_prob <= 0.0
@@ -390,15 +404,22 @@ class Pass1TeacherCache:
             vis,
             rng=self._rng,
             source=source_u8,
+            lengths=self.arc_lengths,
             limit=self.arc_gap_limit,
             grid=grid,
             candidates_pool=arc_pool,
+            include_corners=self.include_corner_arcs,
+            clean_geometry=clean_geometry,
+            occupied=occupied,
         )
         if not events:
             return source_u8, ()
         self._stroke_stats["works_with_arc_gaps"] += 1
         self._stroke_stats["arc_gap_events_total"] += len(events)
         self._stroke_stats["arc_gap_pixels_total"] += sum(ev.length for ev in events)
+        for ev in events:
+            if ev.kind == "corner_arc":
+                self._stroke_stats["corner_arc_gap_events_total"] += 1
         return np.ascontiguousarray(changed, dtype=np.uint8), tuple(events)
 
     def _sample_protected_openings(
@@ -442,7 +463,15 @@ class Pass1TeacherCache:
             pool = list(arc_pool)
         else:
             vis = visible_bool if visible_bool is not None else visible_u8.astype(bool)
-            pool = list(arc_candidates(clean_u8, vis, grid=grid))
+            pool = list(
+                arc_candidates(
+                    clean_u8,
+                    vis,
+                    lengths=self.arc_lengths,
+                    grid=grid,
+                    include_corners=self.include_corner_arcs,
+                )
+            )
         if not pool:
             return ()
         if occupied is not None:
@@ -484,6 +513,91 @@ class Pass1TeacherCache:
         self._stroke_stats["line_tips_total"] += len(selected)
         return selected
 
+    def _render_source_v5(
+        self,
+        clean_u8: np.ndarray,
+        visible_u8: np.ndarray,
+        visible_bool: np.ndarray | None,
+        grid: StrokeGrid | None,
+        arc_pool: tuple[ArcStroke, ...] | None,
+    ) -> tuple[np.ndarray, tuple[Stroke, ...], tuple[ArcStroke, ...], float, bool]:
+        """Stage 9E Ultra 50/50 pre-degradation & clean-geometry post-degradation injection.
+
+        Guarantees multi-color Art canvases degraded by JPEG/blur/smooth-2D are never starved
+        of curved `arc_gaps` while training on both crisp and raster-degraded curve breaks.
+        """
+        if random.random() < self.clean_teacher_prob:
+            source_u8 = clean_u8.copy()
+            self._stroke_stats["clean_works"] += 1
+            # Keep half of clean works completely untouched so clean-identity barrier gets pure 1x art.
+            if bool(self._rng.random() < 0.50):
+                self._stroke_stats["pure_clean_works"] += 1
+                return source_u8, (), (), 0.0, True
+            source_u8, gaps = self._maybe_inject_stroke_gaps(
+                clean_u8, visible_u8, source_u8, visible_bool=visible_bool, grid=grid
+            )
+            source_u8, arc_gaps = self._maybe_inject_arc_gaps(
+                clean_u8,
+                visible_u8,
+                source_u8,
+                visible_bool=visible_bool,
+                grid=grid,
+                arc_pool=arc_pool,
+            )
+            return source_u8, gaps, arc_gaps, 0.0, (not gaps and not arc_gaps)
+
+        self._stroke_stats["degraded_works"] += 1
+        pre_inject = bool(self._rng.random() < 0.50)
+        if pre_inject:
+            pre_u8, gaps = self._maybe_inject_stroke_gaps(
+                clean_u8, visible_u8, clean_u8.copy(), visible_bool=visible_bool, grid=grid
+            )
+            pre_u8, arc_gaps = self._maybe_inject_arc_gaps(
+                clean_u8,
+                visible_u8,
+                pre_u8,
+                visible_bool=visible_bool,
+                grid=grid,
+                arc_pool=arc_pool,
+            )
+            degraded_img, refine_mode, is_clean_id = self.degrader.apply_with_mode(
+                Image.fromarray(pre_u8, mode="RGB")
+            )
+            source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
+        else:
+            degraded_img, refine_mode, is_clean_id = self.degrader.apply_with_mode(
+                Image.fromarray(clean_u8, mode="RGB")
+            )
+            source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
+            source_u8, gaps = self._maybe_inject_stroke_gaps(
+                clean_u8,
+                visible_u8,
+                source_u8,
+                visible_bool=visible_bool,
+                grid=grid,
+                clean_geometry=True,
+            )
+            occ_gaps = self._occupied_gap_mask(visible_u8.shape, gaps, ())
+            source_u8, arc_gaps = self._maybe_inject_arc_gaps(
+                clean_u8,
+                visible_u8,
+                source_u8,
+                visible_bool=visible_bool,
+                grid=grid,
+                arc_pool=arc_pool,
+                clean_geometry=True,
+                occupied=occ_gaps,
+            )
+        if refine_mode >= 0.5:
+            self._stroke_stats["smooth_mode_works"] += 1
+        return (
+            source_u8,
+            gaps,
+            arc_gaps,
+            refine_mode,
+            bool(is_clean_id and not gaps and not arc_gaps),
+        )
+
     def _render_one(
         self,
         path: Path,
@@ -492,13 +606,6 @@ class Pass1TeacherCache:
     ) -> tuple[tuple[np.ndarray, GlobalCanvasPalette], SelectiveTeacherEntry | None]:
         clean_u8, visible_u8, target_pal = _load_clean_work_full(path)
         self._stroke_stats["works_rendered"] += 1
-        if random.random() < self.clean_teacher_prob:
-            source_u8 = clean_u8.copy()
-            self._stroke_stats["clean_works"] += 1
-        else:
-            degraded_img = self.degrader.apply(Image.fromarray(clean_u8, mode="RGB"))
-            source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
-            self._stroke_stats["degraded_works"] += 1
 
         need_grid = (
             self.stroke_gap_prob > 0.0
@@ -510,28 +617,54 @@ class Pass1TeacherCache:
         visible_bool = visible_u8.astype(bool) if need_grid else None
         grid = StrokeGrid(clean_u8, visible_bool) if visible_bool is not None else None
         arc_pool = (
-            tuple(arc_candidates(clean_u8, visible_bool, grid=grid))
+            tuple(
+                arc_candidates(
+                    clean_u8,
+                    visible_bool,
+                    lengths=self.arc_lengths,
+                    grid=grid,
+                    include_corners=self.include_corner_arcs,
+                )
+            )
             if (
                 visible_bool is not None
-                and self.collect_clean_arcs
-                and self.max_clean_arcs > 0
-                and self.arc_gap_prob > 0.0
-                and self.arc_gap_limit > 0
+                and (
+                    (self.collect_clean_arcs and self.max_clean_arcs > 0)
+                    or (self.arc_gap_prob > 0.0 and self.arc_gap_limit > 0)
+                )
             )
             else None
         )
 
-        source_u8, gaps = self._maybe_inject_stroke_gaps(
-            clean_u8, visible_u8, source_u8, visible_bool=visible_bool, grid=grid
-        )
-        source_u8, arc_gaps = self._maybe_inject_arc_gaps(
-            clean_u8,
-            visible_u8,
-            source_u8,
-            visible_bool=visible_bool,
-            grid=grid,
-            arc_pool=arc_pool,
-        )
+        if self.pre_degrade_strokes:
+            source_u8, gaps, arc_gaps, refine_mode, is_clean_source = self._render_source_v5(
+                clean_u8, visible_u8, visible_bool, grid, arc_pool
+            )
+        else:
+            refine_mode = 0.0
+            if random.random() < self.clean_teacher_prob:
+                source_u8 = clean_u8.copy()
+                self._stroke_stats["clean_works"] += 1
+                is_clean_id = True
+            else:
+                degraded_img, refine_mode, is_clean_id = self.degrader.apply_with_mode(
+                    Image.fromarray(clean_u8, mode="RGB")
+                )
+                source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
+                self._stroke_stats["degraded_works"] += 1
+            source_u8, gaps = self._maybe_inject_stroke_gaps(
+                clean_u8, visible_u8, source_u8, visible_bool=visible_bool, grid=grid
+            )
+            source_u8, arc_gaps = self._maybe_inject_arc_gaps(
+                clean_u8,
+                visible_u8,
+                source_u8,
+                visible_bool=visible_bool,
+                grid=grid,
+                arc_pool=arc_pool,
+            )
+            is_clean_source = bool(is_clean_id and not gaps and not arc_gaps)
+
         occupied = self._occupied_gap_mask(visible_u8.shape, gaps, arc_gaps)
         openings = self._sample_protected_openings(
             clean_u8, visible_u8, occupied, visible_bool=visible_bool, grid=grid
@@ -573,6 +706,8 @@ class Pass1TeacherCache:
             arc_gaps=arc_gaps,
             clean_arcs=clean_arcs,
             line_tips=line_tips,
+            refine_mode=refine_mode,
+            is_clean_source=is_clean_source,
         )
         return pair, entry
 

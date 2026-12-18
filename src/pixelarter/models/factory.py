@@ -93,6 +93,8 @@ def build_model(model_config: ModelConfig) -> nn.Module:
             out_channels=model_config.out_channels,
             num_blocks=num_blocks,
             head_type=model_config.head_type,
+            curve_context_blocks=getattr(model_config, "curve_context_blocks", None),
+            film_conditioning=getattr(model_config, "film_conditioning", None),
         )
     return ResidualCNN(
         in_channels=model_config.in_channels,

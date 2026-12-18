@@ -117,6 +117,19 @@ def _sampled_gaps(events: tuple[Stroke, ...], ys: np.ndarray, xs: np.ndarray) ->
     return torch.tensor(counts, dtype=torch.int64)
 
 
+def _sampled_arc_gaps(
+    events: tuple[ArcStroke, ...], ys: np.ndarray, xs: np.ndarray
+) -> torch.Tensor:
+    """Count curved arc gaps whose anchors and arc path fall inside the valid target window."""
+    count = 0
+    if events and ys.size and xs.size:
+        y0, y1, x0, x1 = ys[0], ys[-1], xs[0], xs[-1]
+        for event in events:
+            if all(y0 <= y <= y1 and x0 <= x <= x1 for y, x in event.all_points()):
+                count += 1
+    return torch.tensor(count, dtype=torch.int64)
+
+
 def _mark_window_coords(
     mask: np.ndarray,
     points: Sequence[tuple[int, int]],
@@ -128,7 +141,7 @@ def _mark_window_coords(
             mask[0, py + iy_base, px + ix_base] = 1.0
 
 
-def _build_selective_stroke_masks(
+def _build_selective_stroke_masks_v5(
     gaps: tuple[Stroke, ...],
     openings: tuple[Stroke, ...],
     t_ys: np.ndarray,
@@ -139,13 +152,22 @@ def _build_selective_stroke_masks(
     arc_gaps: tuple[ArcStroke, ...] = (),
     clean_arcs: tuple[ArcStroke, ...] = (),
     line_tips: tuple[Stroke, ...] = (),
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build loss-only `(gap_mask, opening_mask, chord_mask, tip_mask)` on the valid target grid."""
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Build `(gap_mask, opening_mask, chord_mask, tip_mask, arc_gap_mask, clean_arc_mask)`."""
     th, tw = len(t_ys), len(t_xs)
     gap_np = np.zeros((1, th, tw), dtype=np.float32)
     open_np = np.zeros((1, th, tw), dtype=np.float32)
     chord_np = np.zeros((1, th, tw), dtype=np.float32)
     tip_np = np.zeros((1, th, tw), dtype=np.float32)
+    arc_gap_np = np.zeros((1, th, tw), dtype=np.float32)
+    clean_arc_np = np.zeros((1, th, tw), dtype=np.float32)
     if not (gaps or openings or arc_gaps or clean_arcs or line_tips) or not (
         t_y_valid.any() and t_x_valid.any()
     ):
@@ -154,6 +176,8 @@ def _build_selective_stroke_masks(
             torch.from_numpy(open_np),
             torch.from_numpy(chord_np),
             torch.from_numpy(tip_np),
+            torch.from_numpy(arc_gap_np),
+            torch.from_numpy(clean_arc_np),
         )
     vy_idx = np.flatnonzero(t_y_valid)
     vx_idx = np.flatnonzero(t_x_valid)
@@ -171,6 +195,7 @@ def _build_selective_stroke_masks(
 
     for ag in arc_gaps:
         _mark_window_coords(gap_np, ag.arc_path, bounds)
+        _mark_window_coords(arc_gap_np, ag.arc_path, bounds)
         _mark_window_coords(open_np, (ag.anchor_a, ag.anchor_b, *ag.outer_path), bounds)
         _mark_window_coords(chord_np, ag.chord_path, bounds)
 
@@ -179,6 +204,7 @@ def _build_selective_stroke_masks(
 
     for ca in clean_arcs:
         _mark_window_coords(chord_np, ca.chord_path, bounds)
+        _mark_window_coords(clean_arc_np, ca.arc_path, bounds)
 
     for tip in line_tips:
         _mark_window_coords(tip_np, tip.path()[1:-1], bounds)
@@ -187,12 +213,42 @@ def _build_selective_stroke_masks(
     open_np[gap_active] = 0.0
     chord_np[gap_active] = 0.0
     tip_np[gap_active] = 0.0
+    clean_arc_np[gap_active] = 0.0
     return (
         torch.from_numpy(gap_np),
         torch.from_numpy(open_np),
         torch.from_numpy(chord_np),
         torch.from_numpy(tip_np),
+        torch.from_numpy(arc_gap_np),
+        torch.from_numpy(clean_arc_np),
     )
+
+
+def _build_selective_stroke_masks(
+    gaps: tuple[Stroke, ...],
+    openings: tuple[Stroke, ...],
+    t_ys: np.ndarray,
+    t_xs: np.ndarray,
+    t_y_valid: np.ndarray,
+    t_x_valid: np.ndarray,
+    *,
+    arc_gaps: tuple[ArcStroke, ...] = (),
+    clean_arcs: tuple[ArcStroke, ...] = (),
+    line_tips: tuple[Stroke, ...] = (),
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build loss-only `(gap_mask, opening_mask, chord_mask, tip_mask)` on the valid target grid."""
+    gap_m, open_m, chord_m, tip_m, _, _ = _build_selective_stroke_masks_v5(
+        gaps,
+        openings,
+        t_ys,
+        t_xs,
+        t_y_valid,
+        t_x_valid,
+        arc_gaps=arc_gaps,
+        clean_arcs=clean_arcs,
+        line_tips=line_tips,
+    )
+    return gap_m, open_m, chord_m, tip_m
 
 
 def _context_axis(
@@ -438,6 +494,7 @@ class IndexedPixelartDataset(Dataset):
         self._candidate_palette_size = 64
         self._gap_anchor_prob = 0.0
         self._opening_anchor_prob = 0.0
+        self._arc_anchor_share = 0.35
         self._teacher_cache: Any = None
         self._teacher_mix_prob = 0.38
 
@@ -472,12 +529,14 @@ class IndexedPixelartDataset(Dataset):
         *,
         gap_anchor_prob: float = 0.0,
         opening_anchor_prob: float = 0.0,
+        arc_anchor_share: float = 0.35,
     ) -> None:
         self._return_candidate_palette = True
         self._selective_refiner_mode = True
         self._candidate_palette_size = int(palette_size)
         self._gap_anchor_prob = float(gap_anchor_prob)
         self._opening_anchor_prob = float(opening_anchor_prob)
+        self._arc_anchor_share = float(arc_anchor_share)
 
     def set_pass1_teacher_cache(self, cache: Any, *, real_mix_prob: float = 0.38) -> None:
         self._teacher_cache = cache
@@ -490,7 +549,7 @@ class IndexedPixelartDataset(Dataset):
         draw = random()
         arc_gaps = getattr(entry, "arc_gaps", ())
         if (entry.gaps or arc_gaps) and draw < self._gap_anchor_prob:
-            if arc_gaps and (not entry.gaps or random() < 0.35):
+            if arc_gaps and (not entry.gaps or random() < self._arc_anchor_share):
                 ag = choice(arc_gaps)
                 return ag.arc_path[len(ag.arc_path) // 2]
             ev = choice(entry.gaps)
@@ -643,8 +702,10 @@ class IndexedPixelartDataset(Dataset):
         tuple[ArcStroke, ...],
         tuple[ArcStroke, ...],
         tuple[Stroke, ...],
+        float,
+        bool,
     ]:
-        """Return the paired crop, masks, palettes and diagnostic event coordinates."""
+        """Return the paired crop, masks, palettes, diagnostic events, and mode metadata."""
         entry = (
             self._teacher_cache.get_selective_entry(path)
             if (self._teacher_cache is not None and random() < self._teacher_mix_prob)
@@ -671,19 +732,25 @@ class IndexedPixelartDataset(Dataset):
                 getattr(entry, "arc_gaps", ()),
                 getattr(entry, "clean_arcs", ()),
                 getattr(entry, "line_tips", ()),
+                float(getattr(entry, "refine_mode", 0.0)),
+                bool(getattr(entry, "is_clean_source", False)),
             )
 
         full_rgb = work.rgb(work.indices)
+        refine_mode = 0.0
+        is_clean_source = False
         if replacements is not None:
             full_deg = full_rgb.copy()
             for ry, rx, new_rgb in replacements:
                 full_deg[ry, rx] = new_rgb
         elif not self.pipeline.cfg.enabled:
             full_deg = full_rgb
+            is_clean_source = True
         else:
-            full_deg = np.asarray(
-                self.pipeline.apply(Image.fromarray(full_rgb, mode="RGB")), dtype=np.uint8
+            deg_img, refine_mode, is_clean_source = self.pipeline.apply_with_mode(
+                Image.fromarray(full_rgb, mode="RGB")
             )
+            full_deg = np.asarray(deg_img, dtype=np.uint8)
         patch_u8 = full_deg[np.ix_(ys, xs)].copy()
         if work.transparent_index is None:
             vis_full_u8 = np.ones((len(ys), len(xs)), dtype=np.uint8)
@@ -704,7 +771,20 @@ class IndexedPixelartDataset(Dataset):
         )
         target_pal = torch.from_numpy(np.ascontiguousarray(vis_pal)).to(torch.float32).div_(255.0)
         patch_t = _hwc_uint8_to_tensor(patch_u8)
-        return patch_t, patch_t.clone(), vis_full_u8, torch.from_numpy(cand_np), target_pal, (), (), (), (), ()
+        return (
+            patch_t,
+            patch_t.clone(),
+            vis_full_u8,
+            torch.from_numpy(cand_np),
+            target_pal,
+            (),
+            (),
+            (),
+            (),
+            (),
+            float(refine_mode),
+            bool(is_clean_source),
+        )
 
     def _render_input_tensor(
         self,
@@ -780,6 +860,8 @@ class IndexedPixelartDataset(Dataset):
         arc_gaps: tuple[ArcStroke, ...] = ()
         clean_arcs: tuple[ArcStroke, ...] = ()
         line_tips: tuple[Stroke, ...] = ()
+        refine_mode = 0.0
+        is_clean_source = False
         if self._selective_refiner_mode:
             (
                 input_rgb,
@@ -792,6 +874,8 @@ class IndexedPixelartDataset(Dataset):
                 arc_gaps,
                 clean_arcs,
                 line_tips,
+                refine_mode,
+                is_clean_source,
             ) = self._render_selective_refiner_patch(chosen_path, work, ys, xs, replacements)
         elif self._return_candidate_palette:
             input_rgb, cand_palette = self._render_global_conditioned_patch(
@@ -830,7 +914,14 @@ class IndexedPixelartDataset(Dataset):
             t_xs = xs[center]
             t_yv = y_valid[center]
             t_xv = x_valid[center]
-            gap_mask, opening_mask, chord_mask, tip_mask = _build_selective_stroke_masks(
+            (
+                gap_mask,
+                opening_mask,
+                chord_mask,
+                tip_mask,
+                arc_gap_mask,
+                clean_arc_mask,
+            ) = _build_selective_stroke_masks_v5(
                 gaps,
                 openings,
                 t_ys,
@@ -850,7 +941,14 @@ class IndexedPixelartDataset(Dataset):
             result["opening_mask"] = opening_mask
             result["chord_mask"] = chord_mask
             result["tip_mask"] = tip_mask
+            result["arc_gap_mask"] = arc_gap_mask
+            result["clean_arc_mask"] = clean_arc_mask
+            result["refine_mode"] = torch.tensor(float(refine_mode), dtype=torch.float32)
+            result["is_clean_source"] = torch.tensor(
+                1.0 if is_clean_source else 0.0, dtype=torch.float32
+            )
             result["sampled_gaps"] = _sampled_gaps(gaps, t_ys[t_yv], t_xs[t_xv])
+            result["sampled_arc_gaps"] = _sampled_arc_gaps(arc_gaps, t_ys[t_yv], t_xs[t_xv])
         return result
 
 
