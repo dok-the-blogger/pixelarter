@@ -649,3 +649,74 @@ def test_stage9e_mini_overfit_restores_broken_curved_arch_at_h099() -> None:
     )
     assert scored["chord_shortcut"] == 0
     assert np.array_equal(proj_u8[22, 15:19], truth_u8[22, 15:19])
+
+
+def test_stage9e_gradient_checkpointing_vram_and_exact_grads() -> None:
+    legacy = SelectiveMultiScaleRefinerCNN(base_channels=32, num_blocks=16)
+    assert legacy.gradient_checkpointing is False
+
+    torch.manual_seed(4242)
+    m_ckpt = SelectiveMultiScaleRefinerCNN(base_channels=64, num_blocks=24)
+    assert m_ckpt.gradient_checkpointing is True
+
+    m_eager = SelectiveMultiScaleRefinerCNN(
+        base_channels=64, num_blocks=24, gradient_checkpointing=False
+    )
+    assert m_eager.gradient_checkpointing is False
+    assert list(m_ckpt.state_dict().keys()) == list(m_eager.state_dict().keys())
+    m_eager.load_state_dict(m_ckpt.state_dict(), strict=True)
+
+    f_raw_1 = torch.rand((2, 3, 32, 32), requires_grad=True)
+    f_raw_2 = f_raw_1.detach().clone().requires_grad_(True)
+    src_rgb = torch.rand((2, 3, 32, 32))
+    vis = torch.ones((2, 1, 32, 32))
+    pal = torch.rand((2, 64, 3))
+    modes = torch.tensor([0.0, 1.0])
+
+    def _measure_unique_non_param_bytes(model: SelectiveMultiScaleRefinerCNN, f_in: torch.Tensor):
+        p_ptrs = {p.untyped_storage().data_ptr() for p in model.parameters()} | {
+            b.untyped_storage().data_ptr() for b in model.buffers()
+        }
+        seen: dict[int, int] = {}
+
+        def _pack(t: torch.Tensor) -> torch.Tensor:
+            ptr = t.untyped_storage().data_ptr()
+            if ptr not in p_ptrs and ptr not in seen:
+                seen[ptr] = t.untyped_storage().nbytes()
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
+            outputs = model.forward_train_aux(
+                f_in,
+                source_rgb=src_rgb,
+                visible_mask=vis,
+                polish_strength=1.0,
+                refine_mode=modes,
+                palette=pal,
+                hard_gate=False,
+                return_coarse=True,
+            )
+        return outputs, sum(seen.values())
+
+    m_ckpt.train()
+    m_eager.train()
+    (c1, l1, p1, cr1), bytes_ckpt = _measure_unique_non_param_bytes(m_ckpt, f_raw_1)
+    (c2, l2, p2, cr2), bytes_eager = _measure_unique_non_param_bytes(m_eager, f_raw_2)
+
+    assert bytes_ckpt * 5 < bytes_eager, (
+        f"Expected >5x autograd memory reduction, got ckpt={bytes_ckpt} vs eager={bytes_eager}"
+    )
+    assert torch.equal(c1, c2) and torch.equal(l1, l2)
+    assert torch.equal(p1, p2) and torch.equal(cr1, cr2)
+
+    (c1.sum() + l1.sum() + p1.sum() + cr1.sum()).backward()
+    (c2.sum() + l2.sum() + p2.sum() + cr2.sum()).backward()
+    assert f_raw_1.grad is not None and f_raw_2.grad is not None
+    assert torch.equal(f_raw_1.grad, f_raw_2.grad)
+    for (n1, par1), (n2, par2) in zip(
+        m_ckpt.named_parameters(), m_eager.named_parameters(), strict=True
+    ):
+        assert n1 == n2
+        assert (par1.grad is None) == (par2.grad is None)
+        if par1.grad is not None and par2.grad is not None:
+            assert torch.equal(par1.grad, par2.grad), f"Gradient mismatch on {n1}"
