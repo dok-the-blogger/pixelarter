@@ -61,6 +61,8 @@ class ModelConfig:
     head_type: str = "rgb"
     base_channels: int = 32
     num_blocks: int = 6
+    curve_context_blocks: int | None = None
+    film_conditioning: bool | None = None
 
     def __post_init__(self):
         if self.name not in (
@@ -79,6 +81,17 @@ class ModelConfig:
             raise ValueError(f"base_channels must be >= 1, got {self.base_channels!r}")
         if self.num_blocks < 1:
             raise ValueError(f"num_blocks must be >= 1, got {self.num_blocks!r}")
+        if self.curve_context_blocks is not None and (
+            type(self.curve_context_blocks) is not int or self.curve_context_blocks < 0
+        ):
+            raise ValueError(
+                "model.curve_context_blocks must be a non-negative int or None, "
+                f"got {self.curve_context_blocks!r}"
+            )
+        if self.film_conditioning is not None and type(self.film_conditioning) is not bool:
+            raise ValueError(
+                f"model.film_conditioning must be a bool or None, got {self.film_conditioning!r}"
+            )
 
 
 def _validate_cosine_schedule(training: "TrainingConfig") -> None:
@@ -161,6 +174,7 @@ class TrainingConfig:
         "selective_refiner_v2",
         "selective_refiner_v3",
         "selective_refiner_v4",
+        "selective_refiner_v5",
     ] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
@@ -179,6 +193,9 @@ class TrainingConfig:
     stroke_loss_weight: float = 0.0
     stroke_protect_weight: float = 0.0
     stroke_sampling: StrokeSampling | None = None
+    checkpoint_optimizer: Literal["full", "bf16", "param_groups_only", "final_weights_only"] = (
+        "full"
+    )
 
     def __post_init__(self):
         if self.lr_schedule not in ("constant", "cosine"):
@@ -203,6 +220,7 @@ class TrainingConfig:
             "selective_refiner_v2",
             "selective_refiner_v3",
             "selective_refiner_v4",
+            "selective_refiner_v5",
         ):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
@@ -232,6 +250,15 @@ class TrainingConfig:
         self._validate_unified_options()
 
     def _validate_unified_options(self) -> None:
+        if self.checkpoint_optimizer not in (
+            "full",
+            "bf16",
+            "param_groups_only",
+            "final_weights_only",
+        ):
+            raise ValueError(
+                f"Unknown training.checkpoint_optimizer mode: {self.checkpoint_optimizer!r}"
+            )
         if self.stem_lr_mult is not None and (
             isinstance(self.stem_lr_mult, bool)
             or not isinstance(self.stem_lr_mult, (int, float))
@@ -403,7 +430,7 @@ class Config:
             raise ValueError("Select a known arm and a positive training.preservation_weight")
         output = Path(self.training.save_dir)
         training = replace(
-            self,
+            self.training,
             preservation_weight=0.0 if arm == "control" else self.training.preservation_weight,
             preservation_ring_mult=PRESERVATION_ARMS[arm],
             save_dir=str(output.with_name(f"{output.name}_{arm}")),

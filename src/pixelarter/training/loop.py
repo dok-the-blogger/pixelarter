@@ -43,6 +43,7 @@ SELF_REFINE_EVERY_N_STEPS = 4
 SELF_REFINE_IDEMPOTENCY_WEIGHT = 0.15
 EXACT_SETTLED_PRESERVATION_WEIGHT = 0.25
 TEACHER_REFRESH_EVERY_N_EPOCHS = 4
+TEACHER_V5_REFRESH_EVERY_N_EPOCHS = 6
 UNIFIED_STEM_AUX_WEIGHT = 0.15
 UNIFIED_CONTOUR_AUX_WEIGHT = 0.02
 SELECTIVE_STROKE_GAP_PROB = 0.35
@@ -51,6 +52,12 @@ SELECTIVE_V2_STROKE_LONG_PROB = 0.65
 SELECTIVE_V2_STROKE_GAP_LIMIT = 12
 SELECTIVE_V2_GAP_ANCHOR_PROB = 0.40
 SELECTIVE_V2_OPENING_ANCHOR_PROB = 0.15
+SELECTIVE_V5_STROKE_GAP_PROB = 0.70
+SELECTIVE_V5_ARC_GAP_PROB = 0.80
+SELECTIVE_V5_ARC_GAP_LIMIT = 10
+SELECTIVE_V5_GAP_ANCHOR_PROB = 0.52
+SELECTIVE_V5_OPENING_ANCHOR_PROB = 0.18
+SELECTIVE_V5_ARC_ANCHOR_SHARE = 0.50
 
 
 def cosine_lr(training: TrainingConfig, epoch: int) -> float:
@@ -170,6 +177,28 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
         _replace_with_retry(staged_path, path)
 
 
+def _format_optimizer_state(optimizer: torch.optim.Optimizer, mode: str) -> dict:
+    raw = optimizer.state_dict()
+    if mode == "param_groups_only":
+        return {"state": {}, "param_groups": raw.get("param_groups", [])}
+    if mode == "bf16":
+        bf16_state = {}
+        for k, entry in raw.get("state", {}).items():
+            if isinstance(entry, dict):
+                bf16_state[k] = {
+                    sk: (
+                        sv.detach().cpu().to(torch.bfloat16)
+                        if isinstance(sv, torch.Tensor) and sv.is_floating_point() and sv.ndim > 0
+                        else (sv.detach().cpu() if isinstance(sv, torch.Tensor) else sv)
+                    )
+                    for sk, sv in entry.items()
+                }
+            else:
+                bf16_state[k] = entry
+        return {"state": bf16_state, "param_groups": raw.get("param_groups", [])}
+    return raw
+
+
 def _save_checkpoint(
     checkpoint_path: Path,
     epoch: int,
@@ -180,23 +209,43 @@ def _save_checkpoint(
     device: torch.device,
     timing: dict | None = None,
     scaler: torch.amp.GradScaler | None = None,
+    *,
+    checkpoint_optimizer: str = "full",
+    is_final_epoch: bool = False,
 ) -> None:
-    rng_state = {"python": random.getstate(), "torch": torch.get_rng_state()}
-    if device.type == "cuda":
-        rng_state["cuda"] = torch.cuda.get_rng_state(device)
-    checkpoint = {
-        "epoch": epoch,
-        "model_state_dict": model.state_dict(),
-        "optimizer_state_dict": optimizer.state_dict(),
-        "loss": avg_loss,
-        "last_lr": optimizer.param_groups[0]["lr"],
-        "config": run_config,
-        "rng_state": rng_state,
-    }
-    if scaler is not None and scaler.is_enabled():
-        checkpoint["scaler_state_dict"] = scaler.state_dict()
-    if timing is not None:
-        checkpoint["timing"] = timing
+    if checkpoint_optimizer == "final_weights_only" and is_final_epoch:
+        fp32_state = {
+            k: (v.detach().cpu().to(torch.float32) if v.is_floating_point() else v.detach().cpu())
+            for k, v in model.state_dict().items()
+        }
+        checkpoint: dict = {
+            "epoch": epoch,
+            "model_state_dict": fp32_state,
+            "loss": avg_loss,
+            "last_lr": optimizer.param_groups[0]["lr"],
+            "config": run_config,
+        }
+        if timing is not None:
+            checkpoint["timing"] = timing
+    else:
+        rng_state = {"python": random.getstate(), "torch": torch.get_rng_state()}
+        if device.type == "cuda":
+            rng_state["cuda"] = torch.cuda.get_rng_state(device)
+        opt_mode = "full" if checkpoint_optimizer == "final_weights_only" else checkpoint_optimizer
+        checkpoint = {
+            "epoch": epoch,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": _format_optimizer_state(optimizer, opt_mode),
+            "loss": avg_loss,
+            "last_lr": optimizer.param_groups[0]["lr"],
+            "config": run_config,
+            "rng_state": rng_state,
+        }
+        if scaler is not None and scaler.is_enabled():
+            checkpoint["scaler_state_dict"] = scaler.state_dict()
+        if timing is not None:
+            checkpoint["timing"] = timing
+
     with TemporaryDirectory(dir=checkpoint_path.parent, ignore_cleanup_errors=True) as staging_dir:
         staged_path = Path(staging_dir) / checkpoint_path.name
         torch.save(checkpoint, staged_path)
@@ -293,6 +342,28 @@ def _apply_tail_init_weights(model: nn.Module, tail_init_path: str | Path) -> No
     load_tail(state)
 
 
+def _upgrade_bf16_optimizer_state(opt_state: dict) -> dict:
+    raw_state = opt_state.get("state")
+    if not isinstance(raw_state, dict):
+        return opt_state
+    upgraded = {
+        k: (
+            {
+                sk: (
+                    sv.to(torch.float32)
+                    if isinstance(sv, torch.Tensor) and sv.dtype == torch.bfloat16
+                    else sv
+                )
+                for sk, sv in entry.items()
+            }
+            if isinstance(entry, dict)
+            else entry
+        )
+        for k, entry in raw_state.items()
+    }
+    return {"state": upgraded, "param_groups": opt_state.get("param_groups", [])}
+
+
 def _restore_training_state(
     path: str | Path,
     model: nn.Module,
@@ -328,7 +399,7 @@ def _restore_training_state(
         for g in checkpoint["optimizer_state_dict"].get("param_groups", [])
     ):
         model.freeze_base()
-    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    optimizer.load_state_dict(_upgrade_bf16_optimizer_state(checkpoint["optimizer_state_dict"]))
     if prior_timing_out is not None and isinstance(checkpoint.get("timing"), dict):
         prior_timing_out.update(checkpoint["timing"])
     if saved_training_out is not None and isinstance(saved_training, dict):
@@ -367,6 +438,8 @@ def _build_criterion(
         return SelectiveRefinerLoss.v3().to(device), None
     if config.training.loss == "selective_refiner_v4":
         return SelectiveRefinerLoss.v4().to(device), None
+    if config.training.loss == "selective_refiner_v5":
+        return SelectiveRefinerLoss.v5().to(device), None
     return nn.L1Loss() if config.training.loss == "l1" else nn.MSELoss(), None
 
 
@@ -393,7 +466,6 @@ class _EpochGradients:
 
 
 def _scaled_step_skipped(scaler: torch.amp.GradScaler, optimizer: torch.optim.Optimizer) -> bool:
-    # Adam returns None even on success. Observe whether GradScaler actually called step.
     skipped = True
 
     def on_step(*_):
@@ -431,7 +503,6 @@ def _backward_and_step(
     if max_grad_norm is not None:
         norm = nn.utils.clip_grad_norm_(trainable_params, max_grad_norm).item()
     else:
-        # Measuring with clipping disabled must never write back to gradients.
         norms = [torch.linalg.vector_norm(p.grad) for p in trainable_params if p.grad is not None]
         norm = torch.linalg.vector_norm(torch.stack(norms)).item() if norms else 0.0
 
@@ -458,7 +529,6 @@ def _sample_batch_polish_strength(
     is_clean = (center_in == targets).all(dim=(1, 2, 3))
     s = torch.ones((inputs.shape[0], 1, 1, 1), device=inputs.device, dtype=torch.float32)
     if fixed_draws:
-        # Keep the RNG stream identical when an edit changes clean membership.
         return torch.where(is_clean[:, None, None, None], torch.rand_like(s), s)
     if is_clean.any():
         rand_s = torch.rand((int(is_clean.sum().item()), 1, 1, 1), device=inputs.device)
@@ -677,9 +747,7 @@ def _run_selective_refiner_step(
     cand_pal = batch["candidate_palette"].to(device, non_blocking=non_blocking)
     target_pal = batch["target_palette"].to(device, non_blocking=non_blocking)
     gap_mask = (
-        batch["gap_mask"].to(device, non_blocking=non_blocking)
-        if "gap_mask" in batch
-        else None
+        batch["gap_mask"].to(device, non_blocking=non_blocking) if "gap_mask" in batch else None
     )
     opening_mask = (
         batch["opening_mask"].to(device, non_blocking=non_blocking)
@@ -687,13 +755,29 @@ def _run_selective_refiner_step(
         else None
     )
     chord_mask = (
-        batch["chord_mask"].to(device, non_blocking=non_blocking)
-        if "chord_mask" in batch
-        else None
+        batch["chord_mask"].to(device, non_blocking=non_blocking) if "chord_mask" in batch else None
     )
     tip_mask = (
-        batch["tip_mask"].to(device, non_blocking=non_blocking)
-        if "tip_mask" in batch
+        batch["tip_mask"].to(device, non_blocking=non_blocking) if "tip_mask" in batch else None
+    )
+    arc_gap_mask = (
+        batch["arc_gap_mask"].to(device, non_blocking=non_blocking)
+        if "arc_gap_mask" in batch
+        else None
+    )
+    clean_arc_mask = (
+        batch["clean_arc_mask"].to(device, non_blocking=non_blocking)
+        if "clean_arc_mask" in batch
+        else None
+    )
+    refine_mode = (
+        batch["refine_mode"].to(device, non_blocking=non_blocking)
+        if "refine_mode" in batch
+        else None
+    )
+    is_clean_source = (
+        batch["is_clean_source"].to(device, non_blocking=non_blocking)
+        if "is_clean_source" in batch
         else None
     )
     th, tw = targets.shape[-2:]
@@ -707,6 +791,7 @@ def _run_selective_refiner_step(
             source_rgb=source_rgb,
             visible_mask=visible_full,
             polish_strength=1.0,
+            refine_mode=refine_mode,
             palette=cand_pal,
             hard_gate=False,
             return_coarse=True,
@@ -729,6 +814,10 @@ def _run_selective_refiner_step(
         opening_mask=opening_mask,
         chord_mask=chord_mask,
         tip_mask=tip_mask,
+        arc_gap_mask=arc_gap_mask,
+        clean_arc_mask=clean_arc_mask,
+        refine_mode=refine_mode,
+        is_clean_source=is_clean_source,
     )
     for k, v in batch_comps.items():
         comp_sums[k] = comp_sums.get(k, 0.0) + v
@@ -762,11 +851,17 @@ def _run_selective_refiner_epoch(
     gap_counts = torch.zeros(5, dtype=torch.int64)
     patches_with_long = 0
     patches_with_opening = 0
+    patches_with_arc = 0
+    sampled_arc_events = 0
     for i, batch in enumerate(progress_bar):
         if "sampled_gaps" in batch:
             counts = batch["sampled_gaps"]
             gap_counts += counts.sum(0)
             patches_with_long += int((counts[:, 2:].sum(1) > 0).sum())
+        if "sampled_arc_gaps" in batch:
+            sampled_arc_events += int(batch["sampled_arc_gaps"].sum())
+        if "arc_gap_mask" in batch:
+            patches_with_arc += int((batch["arc_gap_mask"].flatten(1).sum(1) > 0).sum())
         if "opening_mask" in batch:
             patches_with_opening += int((batch["opening_mask"].flatten(1).sum(1) > 0).sum())
         batch_loss, norm, skipped = _run_selective_refiner_step(
@@ -797,6 +892,9 @@ def _run_selective_refiner_epoch(
     exposures["patches_with_long"] = patches_with_long
     if getattr(criterion, "opening_protect_weight", 0.0) > 0.0:
         exposures["patches_with_opening"] = patches_with_opening
+    if getattr(criterion, "arc_proposal_weight", 0.0) > 0.0:
+        exposures["patches_with_arc"] = patches_with_arc
+        exposures["arc_gap_events"] = sampled_arc_events
     return avg_loss, avg_comps, gradients, exposures
 
 
@@ -860,8 +958,6 @@ def _run_epoch(
             if run_self_step
             else inputs
         )
-        # Keep the global-conditioned candidate palette on self-refine steps too so g(g(x))
-        # tests idempotency under the same full-canvas palette prior as Wild f(f(x)).
         active_palettes = palettes
 
         optimizer.zero_grad(set_to_none=True)
@@ -892,8 +988,6 @@ def _run_epoch(
                 loss = loss + _settled_idempotency_penalty(cropped, crop_in, targets)
             elif uses_exact_settled:
                 loss = loss + _exact_settled_penalty(cropped, crop_in, targets)
-            # The synthetic damage mask is only known on the original input.
-            # Self-refinement keeps its existing settled-pixel penalty instead.
             if stem_aux_criterion is not None and rgb_mid is not None and active_inputs is inputs:
                 mid_cropped = rgb_mid[:, :, h_start : h_start + th, w_start : w_start + tw].float()
                 loss = loss + _unified_rgb_auxiliary(
@@ -1134,27 +1228,39 @@ def _build_selective_teacher_cache(
         "selective_refiner_v2",
         "selective_refiner_v3",
         "selective_refiner_v4",
+        "selective_refiner_v5",
     )
     is_v4 = is_selective and config.training.loss == "selective_refiner_v4"
+    is_v5 = is_selective and config.training.loss == "selective_refiner_v5"
     return Pass1TeacherCache(
         teacher,
         [],
         window=t_win,
         target=t_tgt,
+        clean_teacher_prob=0.20 if is_v5 else 0.16,
         degradation_config=config.degradation if is_selective else None,
         include_source=is_selective,
         stroke_gap_prob=(
-            SELECTIVE_V2_STROKE_GAP_PROB
-            if is_v2
-            else (SELECTIVE_STROKE_GAP_PROB if is_selective else 0.0)
+            SELECTIVE_V5_STROKE_GAP_PROB
+            if is_v5
+            else (
+                SELECTIVE_V2_STROKE_GAP_PROB
+                if is_v2
+                else (SELECTIVE_STROKE_GAP_PROB if is_selective else 0.0)
+            )
         ),
         stroke_long_prob=SELECTIVE_V2_STROKE_LONG_PROB if is_v2 else 0.5,
         stroke_gap_limit=SELECTIVE_V2_STROKE_GAP_LIMIT if is_v2 else 3,
         collect_protected_openings=is_v2,
-        arc_gap_prob=0.40 if is_v4 else 0.0,
-        arc_gap_limit=4 if is_v4 else 0,
-        collect_clean_arcs=is_v4,
-        collect_line_tips=is_v4,
+        arc_gap_prob=SELECTIVE_V5_ARC_GAP_PROB if is_v5 else (0.40 if is_v4 else 0.0),
+        arc_gap_limit=SELECTIVE_V5_ARC_GAP_LIMIT if is_v5 else (4 if is_v4 else 0),
+        arc_lengths=(1, 2, 3, 4) if is_v5 else (1, 2, 3),
+        include_corner_arcs=is_v5,
+        pre_degrade_strokes=is_v5,
+        collect_clean_arcs=(is_v4 or is_v5),
+        max_clean_arcs=32 if is_v5 else 24,
+        collect_line_tips=(is_v4 or is_v5),
+        max_line_tips=40 if is_v5 else 32,
         seed=config.training.seed,
     )
 
@@ -1224,7 +1330,9 @@ def _attach_teacher_cache_to_dataset(
         "selective_refiner_v2",
         "selective_refiner_v3",
         "selective_refiner_v4",
+        "selective_refiner_v5",
     )
+    is_v5 = is_selective and config.training.loss == "selective_refiner_v5"
     if teacher_cache is None and teacher_from is not None:
         teacher, t_win, t_tgt = load_pass1_teacher(
             teacher_from,
@@ -1235,8 +1343,17 @@ def _attach_teacher_cache_to_dataset(
     if is_selective:
         dataset.enable_selective_refiner(
             palette_size=int(getattr(model, "palette_size", 64)),
-            gap_anchor_prob=SELECTIVE_V2_GAP_ANCHOR_PROB if is_v2 else 0.0,
-            opening_anchor_prob=SELECTIVE_V2_OPENING_ANCHOR_PROB if is_v2 else 0.0,
+            gap_anchor_prob=(
+                SELECTIVE_V5_GAP_ANCHOR_PROB
+                if is_v5
+                else (SELECTIVE_V2_GAP_ANCHOR_PROB if is_v2 else 0.0)
+            ),
+            opening_anchor_prob=(
+                SELECTIVE_V5_OPENING_ANCHOR_PROB
+                if is_v5
+                else (SELECTIVE_V2_OPENING_ANCHOR_PROB if is_v2 else 0.0)
+            ),
+            arc_anchor_share=SELECTIVE_V5_ARC_ANCHOR_SHARE if is_v5 else 0.35,
         )
     elif getattr(model, "uses_global_canvas_palette", False):
         dataset.enable_candidate_palette(palette_size=int(getattr(model, "palette_size", 64)))
@@ -1341,15 +1458,17 @@ def train_loop(
     gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else None
     non_blocking = device.type == "cuda" and pin_memory
     max_grad_norm = getattr(config.training, "max_grad_norm", 1.0)
+    ckpt_opt_mode = getattr(config.training, "checkpoint_optimizer", "full")
+    refresh_every = (
+        TEACHER_V5_REFRESH_EVERY_N_EPOCHS
+        if config.training.loss == "selective_refiner_v5"
+        else TEACHER_REFRESH_EVERY_N_EPOCHS
+    )
     session_seconds = 0.0
 
     print(f"Starting training on {device} (amp={amp_dtype or 'float32'})...")
     for epoch in range(start_epoch, config.training.epochs):
-        if (
-            teacher_cache is not None
-            and epoch > start_epoch
-            and epoch % TEACHER_REFRESH_EVERY_N_EPOCHS == 0
-        ):
+        if teacher_cache is not None and epoch > start_epoch and epoch % refresh_every == 0:
             cache_start = time.perf_counter()
             refreshed = teacher_cache.refresh_shard(device, fraction=0.25, amp_dtype=amp_dtype)
             cache_seconds += time.perf_counter() - cache_start
@@ -1456,6 +1575,8 @@ def train_loop(
             device,
             timing=timing,
             scaler=scaler,
+            checkpoint_optimizer=ckpt_opt_mode,
+            is_final_epoch=(epoch == config.training.epochs - 1),
         )
     print(
         f"Training complete. Session: {session_seconds:.2f}s, "
