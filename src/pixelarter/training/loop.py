@@ -1,11 +1,20 @@
+import hashlib
 import json
 import math
+import os
 import random
+import shutil
+import signal
+import struct
+import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -38,7 +47,15 @@ from .teacher_cache import (
 )
 
 LATEST_CHECKPOINT = "latest_model.pth"
+LATEST_RESUME_STATE = "latest_resume.pt"
 TRAINING_METRICS_FILE = "training_metrics.json"
+STOP_STATE_FILE = "stop_state.json"
+STOP_SENTINEL_FILE = ".pixelarter-stop"
+EPOCH_ACK_DIR_ENV = "PIXELARTER_EPOCH_ACK_DIR"
+RESUME_SCHEMA_VERSION = 1
+RECEIPT_SCHEMA_VERSION = 1
+STOP_STATE_SCHEMA_VERSION = 1
+LOCAL_GENERATIONS_RETENTION = 2
 SELF_REFINE_EVERY_N_STEPS = 4
 SELF_REFINE_IDEMPOTENCY_WEIGHT = 0.15
 EXACT_SETTLED_PRESERVATION_WEIGHT = 0.25
@@ -79,9 +96,65 @@ def cosine_lr(training: TrainingConfig, epoch: int) -> float:
 
 def _seed_rng(seed: int, device: torch.device) -> None:
     random.seed(seed)
+    np.random.seed(seed & 0xFFFFFFFF)
     torch.manual_seed(seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(seed)
+
+
+def _seed_dataloader_worker(_worker_id: int) -> None:
+    worker_seed = int(torch.initial_seed())
+    random.seed(worker_seed)
+    np.random.seed(worker_seed & 0xFFFFFFFF)
+
+
+def _capture_rng_state(device: torch.device) -> dict:
+    np_st = np.random.get_state()
+    rng_state: dict = {
+        "python": random.getstate(),
+        "numpy": (
+            torch.from_numpy(np_st[1].astype(np.int64)),
+            int(np_st[2]),
+            int(np_st[3]),
+            float(np_st[4]),
+        ),
+        "torch": torch.get_rng_state(),
+    }
+    if device.type == "cuda":
+        rng_state["cuda"] = torch.cuda.get_rng_state(device)
+    return rng_state
+
+
+def _restore_rng_state(checkpoint: dict, device: torch.device) -> None:
+    if "rng_state" not in checkpoint or not isinstance(checkpoint["rng_state"], dict):
+        return
+    rng = checkpoint["rng_state"]
+    random.setstate(rng["python"])
+    np_st = rng.get("numpy")
+    if np_st is not None:
+        if len(np_st) == 5:
+            np.random.set_state(
+                (
+                    str(np_st[0]),
+                    np.asarray(np_st[1], dtype=np.uint32),
+                    int(np_st[2]),
+                    int(np_st[3]),
+                    float(np_st[4]),
+                )
+            )
+        else:
+            keys_t, pos, has_gauss, cached_gaussian = np_st
+            keys_u32 = (
+                keys_t.detach().cpu().numpy().astype(np.uint32)
+                if isinstance(keys_t, torch.Tensor)
+                else np.asarray(keys_t, dtype=np.uint32)
+            )
+            np.random.set_state(
+                ("MT19937", keys_u32, int(pos), int(has_gauss), float(cached_gaussian))
+            )
+    torch.set_rng_state(rng["torch"])
+    if device.type == "cuda" and "cuda" in rng:
+        torch.cuda.set_rng_state(rng["cuda"], device)
 
 
 def _synchronize_if_cuda(device: torch.device) -> None:
@@ -143,6 +216,7 @@ def _build_dataloader(
         persistent_workers=persistent,
         prefetch_factor=prefetch,
         collate_fn=collate_fn,
+        worker_init_fn=_seed_dataloader_worker if use_workers else None,
     )
     return loader, pin_memory
 
@@ -170,11 +244,68 @@ def _replace_with_retry(
 
 
 def _write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     with TemporaryDirectory(dir=path.parent, ignore_cleanup_errors=True) as staging_dir:
         staged_path = Path(staging_dir) / path.name
         staged_path.write_text(text, encoding="utf-8")
         _replace_with_retry(staged_path, path)
+
+
+def _save_torch_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent, ignore_cleanup_errors=True) as staging_dir:
+        staged_path = Path(staging_dir) / path.name
+        torch.save(payload, staged_path)
+        _replace_with_retry(staged_path, path)
+
+
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dst.parent, ignore_cleanup_errors=True) as staging_dir:
+        staged_path = Path(staging_dir) / dst.name
+        shutil.copyfile(src, staged_path)
+        _replace_with_retry(staged_path, dst)
+
+
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _compute_weights_sha256(state_dict: dict[str, torch.Tensor]) -> str:
+    """Compute a canonical, device-independent 64-hex SHA-256 over FP32 model tensors."""
+    hasher = hashlib.sha256()
+    for key in sorted(state_dict.keys()):
+        tensor = state_dict[key].detach().cpu()
+        if tensor.is_floating_point():
+            tensor = tensor.to(torch.float32)
+        contig = tensor.contiguous()
+        header = f"{key}|{contig.dtype}|{tuple(contig.shape)}|".encode()
+        hasher.update(header)
+        raw_bytes = (
+            contig.reshape(-1).view(torch.uint8).numpy().tobytes() if contig.numel() > 0 else b""
+        )
+        hasher.update(struct.pack("<Q", len(raw_bytes)))
+        hasher.update(raw_bytes)
+    return hasher.hexdigest()
+
+
+def _cpu_optimizer_state(optimizer: torch.optim.Optimizer) -> dict:
+    raw = optimizer.state_dict()
+    cpu_state = {}
+    for k, entry in raw.get("state", {}).items():
+        if isinstance(entry, dict):
+            cpu_state[k] = {
+                sk: (sv.detach().cpu().clone() if isinstance(sv, torch.Tensor) else sv)
+                for sk, sv in entry.items()
+            }
+        else:
+            cpu_state[k] = entry
+    return {"state": cpu_state, "param_groups": raw.get("param_groups", [])}
 
 
 def _format_optimizer_state(optimizer: torch.optim.Optimizer, mode: str) -> dict:
@@ -199,6 +330,123 @@ def _format_optimizer_state(optimizer: torch.optim.Optimizer, mode: str) -> dict
     return raw
 
 
+def _prune_old_local_generations(generations_dir: Path, keep_from_epoch_1b: int) -> None:
+    if keep_from_epoch_1b <= 1 or not generations_dir.is_dir():
+        return
+    for old_e in range(1, keep_from_epoch_1b):
+        for suffix in ("_model.pth", "_resume.pt"):
+            old_path = generations_dir / f"epoch_{old_e:04d}{suffix}"
+            if old_path.exists():
+                old_path.unlink(missing_ok=True)
+
+
+def _save_final_weights_only_generation(
+    *,
+    checkpoint_path: Path,
+    epoch: int,
+    epochs_completed: int,
+    total_target: int,
+    is_final_epoch: bool,
+    is_milestone: bool,
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    avg_loss: float,
+    run_config: dict,
+    device: torch.device,
+    timing: dict | None,
+    scaler: torch.amp.GradScaler | None,
+    teacher_cache: Pass1TeacherCache | None,
+) -> dict:
+    save_dir = checkpoint_path.parent
+    generations_dir = save_dir / "generations"
+    generations_dir.mkdir(parents=True, exist_ok=True)
+    fp32_state = {
+        k: (
+            v.detach().cpu().to(torch.float32)
+            if v.is_floating_point()
+            else v.detach().cpu().clone()
+        )
+        for k, v in model.state_dict().items()
+    }
+    weights_sha256 = _compute_weights_sha256(fp32_state)
+    model_payload: dict = {
+        "epoch": epoch,
+        "model_state_dict": fp32_state,
+        "loss": avg_loss,
+        "last_lr": optimizer.param_groups[0]["lr"],
+        "config": run_config,
+    }
+    if timing is not None:
+        model_payload["timing"] = timing
+
+    gen_model_rel = f"generations/epoch_{epochs_completed:04d}_model.pth"
+    gen_model_path = save_dir / gen_model_rel
+    _save_torch_atomic(gen_model_path, model_payload)
+    model_bytes = int(gen_model_path.stat().st_size)
+    model_file_sha256 = _sha256_file(gen_model_path)
+    _copy_file_atomic(gen_model_path, checkpoint_path)
+    if is_milestone:
+        milestone_path = save_dir / "milestones" / f"epoch_{epochs_completed:04d}_model.pth"
+        _copy_file_atomic(gen_model_path, milestone_path)
+
+    latest_resume_path = save_dir / LATEST_RESUME_STATE
+    if not is_final_epoch:
+        resume_payload: dict = {
+            "schema_version": RESUME_SCHEMA_VERSION,
+            "epoch": epoch,
+            "epochs_completed": epochs_completed,
+            "weights_sha256": weights_sha256,
+            "optimizer_state_dict": _cpu_optimizer_state(optimizer),
+            "loss": avg_loss,
+            "last_lr": optimizer.param_groups[0]["lr"],
+            "config": run_config,
+            "rng_state": _capture_rng_state(device),
+            "teacher_cache_state": (
+                teacher_cache.export_state() if teacher_cache is not None else None
+            ),
+        }
+        if scaler is not None and scaler.is_enabled():
+            resume_payload["scaler_state_dict"] = scaler.state_dict()
+        if timing is not None:
+            resume_payload["timing"] = timing
+
+        gen_resume_rel: str | None = f"generations/epoch_{epochs_completed:04d}_resume.pt"
+        gen_resume_path = save_dir / gen_resume_rel
+        _save_torch_atomic(gen_resume_path, resume_payload)
+        resume_bytes = int(gen_resume_path.stat().st_size)
+        resume_file_sha256: str | None = _sha256_file(gen_resume_path)
+        _copy_file_atomic(gen_resume_path, latest_resume_path)
+    else:
+        if latest_resume_path.exists():
+            latest_resume_path.unlink(missing_ok=True)
+        gen_resume_rel = None
+        resume_bytes = 0
+        resume_file_sha256 = None
+
+    receipt = {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "epoch": epoch,
+        "epochs_completed": epochs_completed,
+        "epochs_target": total_target,
+        "is_final_epoch": bool(is_final_epoch),
+        "is_milestone": is_milestone,
+        "model_file": gen_model_rel,
+        "model_bytes": model_bytes,
+        "model_file_sha256": model_file_sha256,
+        "weights_sha256": weights_sha256,
+        "resume_file": gen_resume_rel,
+        "resume_bytes": resume_bytes,
+        "resume_file_sha256": resume_file_sha256,
+    }
+    _write_json_atomic(generations_dir / f"epoch_{epochs_completed:04d}_receipt.json", receipt)
+    _prune_old_local_generations(
+        generations_dir, epochs_completed - LOCAL_GENERATIONS_RETENTION + 1
+    )
+    if timing is not None:
+        _write_json_atomic(save_dir / TRAINING_METRICS_FILE, timing)
+    return receipt
+
+
 def _save_checkpoint(
     checkpoint_path: Path,
     epoch: int,
@@ -212,46 +460,173 @@ def _save_checkpoint(
     *,
     checkpoint_optimizer: str = "full",
     is_final_epoch: bool = False,
-) -> None:
-    if checkpoint_optimizer == "final_weights_only" and is_final_epoch:
-        fp32_state = {
-            k: (v.detach().cpu().to(torch.float32) if v.is_floating_point() else v.detach().cpu())
-            for k, v in model.state_dict().items()
-        }
-        checkpoint: dict = {
-            "epoch": epoch,
-            "model_state_dict": fp32_state,
-            "loss": avg_loss,
-            "last_lr": optimizer.param_groups[0]["lr"],
-            "config": run_config,
-        }
-        if timing is not None:
-            checkpoint["timing"] = timing
-    else:
-        rng_state = {"python": random.getstate(), "torch": torch.get_rng_state()}
-        if device.type == "cuda":
-            rng_state["cuda"] = torch.cuda.get_rng_state(device)
-        opt_mode = "full" if checkpoint_optimizer == "final_weights_only" else checkpoint_optimizer
-        checkpoint = {
-            "epoch": epoch,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": _format_optimizer_state(optimizer, opt_mode),
-            "loss": avg_loss,
-            "last_lr": optimizer.param_groups[0]["lr"],
-            "config": run_config,
-            "rng_state": rng_state,
-        }
-        if scaler is not None and scaler.is_enabled():
-            checkpoint["scaler_state_dict"] = scaler.state_dict()
-        if timing is not None:
-            checkpoint["timing"] = timing
+    epochs_target: int | None = None,
+    checkpoint_every_epochs: int | None = None,
+    teacher_cache: Pass1TeacherCache | None = None,
+) -> dict:
+    save_dir = checkpoint_path.parent
+    save_dir.mkdir(parents=True, exist_ok=True)
+    stop_state_path = save_dir / STOP_STATE_FILE
+    if stop_state_path.exists():
+        stop_state_path.unlink(missing_ok=True)
 
-    with TemporaryDirectory(dir=checkpoint_path.parent, ignore_cleanup_errors=True) as staging_dir:
-        staged_path = Path(staging_dir) / checkpoint_path.name
-        torch.save(checkpoint, staged_path)
-        _replace_with_retry(staged_path, checkpoint_path)
+    epochs_completed = epoch + 1
+    total_target = int(epochs_target) if epochs_target is not None else epochs_completed
+    is_milestone = bool(
+        is_final_epoch
+        or (checkpoint_every_epochs is not None and epochs_completed % checkpoint_every_epochs == 0)
+    )
+
+    if checkpoint_optimizer == "final_weights_only":
+        return _save_final_weights_only_generation(
+            checkpoint_path=checkpoint_path,
+            epoch=epoch,
+            epochs_completed=epochs_completed,
+            total_target=total_target,
+            is_final_epoch=is_final_epoch,
+            is_milestone=is_milestone,
+            model=model,
+            optimizer=optimizer,
+            avg_loss=avg_loss,
+            run_config=run_config,
+            device=device,
+            timing=timing,
+            scaler=scaler,
+            teacher_cache=teacher_cache,
+        )
+
+    checkpoint: dict = {
+        "epoch": epoch,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": _format_optimizer_state(optimizer, checkpoint_optimizer),
+        "loss": avg_loss,
+        "last_lr": optimizer.param_groups[0]["lr"],
+        "config": run_config,
+        "rng_state": _capture_rng_state(device),
+    }
+    if teacher_cache is not None:
+        checkpoint["teacher_cache_state"] = teacher_cache.export_state()
+    if scaler is not None and scaler.is_enabled():
+        checkpoint["scaler_state_dict"] = scaler.state_dict()
     if timing is not None:
-        _write_json_atomic(checkpoint_path.parent / TRAINING_METRICS_FILE, timing)
+        checkpoint["timing"] = timing
+
+    _save_torch_atomic(checkpoint_path, checkpoint)
+    if is_milestone and checkpoint_every_epochs is not None:
+        milestone_path = save_dir / "milestones" / f"epoch_{epochs_completed:04d}_model.pth"
+        _copy_file_atomic(checkpoint_path, milestone_path)
+    if timing is not None:
+        _write_json_atomic(save_dir / TRAINING_METRICS_FILE, timing)
+    return {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "epoch": epoch,
+        "epochs_completed": epochs_completed,
+        "epochs_target": total_target,
+        "is_final_epoch": bool(is_final_epoch),
+        "is_milestone": is_milestone,
+        "model_file": checkpoint_path.name,
+        "model_bytes": int(checkpoint_path.stat().st_size),
+        "model_file_sha256": _sha256_file(checkpoint_path),
+        "weights_sha256": _compute_weights_sha256(checkpoint["model_state_dict"]),
+        "resume_file": None,
+        "resume_bytes": 0,
+        "resume_file_sha256": None,
+    }
+
+
+def _read_json_file_with_retry(path: Path, label: str) -> dict:
+    data = None
+    for attempt in range(3):
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+            if not raw and attempt < 2:
+                time.sleep(0.02)
+                continue
+            data = json.loads(raw)
+            break
+        except (OSError, json.JSONDecodeError) as exc:
+            if attempt < 2:
+                time.sleep(0.02)
+                continue
+            raise ValueError(f"Invalid {label} {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid {label} {path}: expected JSON object")
+    return data
+
+
+def _read_external_stop_json(ack_dir: Path | None) -> str | None:
+    if ack_dir is None:
+        return None
+    stop_path = ack_dir / "stop.json"
+    if not stop_path.is_file():
+        return None
+    data = _read_json_file_with_retry(stop_path, "stop.json")
+    if data.get("stop") is True:
+        raw_reason = data.get("reason")
+        if isinstance(raw_reason, str) and raw_reason.strip():
+            return raw_reason.strip()[:64]
+        return "external_stop"
+    return None
+
+
+def _detect_stop_reason(
+    *,
+    save_dir: Path,
+    ack_dir: Path | None,
+    sigterm_received: Callable[[], bool],
+    max_train_seconds: float | None = None,
+    elapsed_seconds: float = 0.0,
+    estimated_next_epoch_seconds: float = 0.0,
+) -> str | None:
+    if sigterm_received():
+        return "sigterm"
+    ext_reason = _read_external_stop_json(ack_dir)
+    if ext_reason is not None:
+        return ext_reason
+    if (save_dir / STOP_SENTINEL_FILE).exists() or (Path.cwd() / STOP_SENTINEL_FILE).exists():
+        return "sentinel_file"
+    if max_train_seconds is not None and (
+        elapsed_seconds >= max_train_seconds
+        or (
+            estimated_next_epoch_seconds > 0.0
+            and elapsed_seconds + estimated_next_epoch_seconds > max_train_seconds
+        )
+    ):
+        return "max_train_seconds"
+    return None
+
+
+def _wait_for_epoch_ack(
+    *,
+    ack_dir: Path,
+    save_dir: Path,
+    epochs_completed: int,
+    expected_model_sha256: str,
+    sigterm_received: Callable[[], bool],
+) -> None:
+    ack_path = ack_dir / f"epoch_{epochs_completed:04d}.ack"
+    while True:
+        if (
+            _detect_stop_reason(
+                save_dir=save_dir,
+                ack_dir=ack_dir,
+                sigterm_received=sigterm_received,
+            )
+            is not None
+        ):
+            return
+        if ack_path.is_file():
+            data = _read_json_file_with_retry(ack_path, "epoch ack file")
+            if (
+                data.get("epochs_completed") != epochs_completed
+                or data.get("model_file_sha256") != expected_model_sha256
+            ):
+                raise ValueError(
+                    f"Epoch ack mismatch in {ack_path}: expected epochs_completed={epochs_completed} "
+                    f"and model_file_sha256={expected_model_sha256}, got {data!r}"
+                )
+            return
+        time.sleep(0.05)
 
 
 def _extract_saved_sections(saved_config: object, config: Config) -> tuple[str, str, dict]:
@@ -298,16 +673,6 @@ def _validate_resume_schedule(
             raise ValueError("Cannot change a running cosine schedule on resume")
     elif training.lr_schedule == "cosine" and next_epoch_1b > training.lr_decay_start_epoch:
         raise ValueError("Cannot start cosine decay retroactively from a constant-rate checkpoint")
-
-
-def _restore_rng_state(checkpoint: dict, device: torch.device) -> None:
-    if "rng_state" not in checkpoint:
-        return
-    rng = checkpoint["rng_state"]
-    random.setstate(rng["python"])
-    torch.set_rng_state(rng["torch"])
-    if device.type == "cuda" and "cuda" in rng:
-        torch.cuda.set_rng_state(rng["cuda"], device)
 
 
 def _extract_model_state(checkpoint: dict, path: str | Path) -> dict[str, torch.Tensor]:
@@ -364,6 +729,116 @@ def _upgrade_bf16_optimizer_state(opt_state: dict) -> dict:
     return {"state": upgraded, "param_groups": opt_state.get("param_groups", [])}
 
 
+def _discover_sidecar_resume_path(resume_path: Path) -> Path | None:
+    if resume_path.name == LATEST_CHECKPOINT:
+        candidate = resume_path.parent / LATEST_RESUME_STATE
+        return candidate if candidate.is_file() else None
+    if resume_path.name.endswith("_model.pth"):
+        prefix = resume_path.name.removesuffix("_model.pth")
+        candidate = resume_path.with_name(f"{prefix}_resume.pt")
+        return candidate if candidate.is_file() else None
+    return None
+
+
+def _validate_and_load_resume_sidecar(
+    sidecar_path: str | Path,
+    *,
+    checkpoint_path: str | Path,
+    expected_epoch: int,
+    model_state_dict: dict[str, torch.Tensor],
+) -> dict:
+    sidecar = load_checkpoint(sidecar_path)
+    if sidecar.get("schema_version") != RESUME_SCHEMA_VERSION:
+        raise ValueError(
+            f"Cannot resume {checkpoint_path} with {sidecar_path}: unsupported "
+            f"schema_version {sidecar.get('schema_version')!r}"
+        )
+    if sidecar.get("epoch") != expected_epoch or sidecar.get("epochs_completed") != (
+        expected_epoch + 1
+    ):
+        raise ValueError(
+            f"Cannot resume {checkpoint_path} with {sidecar_path}: epoch mismatch "
+            f"(model epoch={expected_epoch}, resume epoch={sidecar.get('epoch')!r}, "
+            f"epochs_completed={sidecar.get('epochs_completed')!r})"
+        )
+    saved_sha = sidecar.get("weights_sha256")
+    if not isinstance(saved_sha, str) or len(saved_sha) != 64:
+        raise ValueError(
+            f"Cannot resume {checkpoint_path} with {sidecar_path}: missing valid weights_sha256"
+        )
+    actual_sha = _compute_weights_sha256(model_state_dict)
+    if actual_sha != saved_sha:
+        raise ValueError(
+            f"Cannot resume {checkpoint_path} with {sidecar_path}: weights_sha256 mismatch "
+            f"(model={actual_sha}, resume_state={saved_sha})"
+        )
+    opt_state = sidecar.get("optimizer_state_dict")
+    if not isinstance(opt_state, dict) or not opt_state:
+        raise ValueError(
+            f"Cannot resume {checkpoint_path} with {sidecar_path}: missing optimizer_state_dict"
+        )
+    return sidecar
+
+
+def _is_completed_final_weights_only(checkpoint: dict, epoch: int, config: Config) -> bool:
+    model_state = checkpoint.get("model_state_dict")
+    if not isinstance(model_state, dict) or not model_state:
+        return False
+    _, _, saved_training = _extract_saved_sections(checkpoint.get("config", {}), config)
+    return (
+        isinstance(saved_training, dict)
+        and saved_training.get("checkpoint_optimizer") == "final_weights_only"
+        and epoch + 1 >= config.training.epochs
+    )
+
+
+def _resolve_resume_state_source(
+    checkpoint: dict,
+    path: str | Path,
+    resume_state_from: str | Path | None,
+    config: Config,
+) -> dict | None:
+    missing_base = {"epoch", "model_state_dict"} - checkpoint.keys()
+    if missing_base:
+        raise ValueError(f"Cannot resume {path}: missing {', '.join(sorted(missing_base))}")
+    epoch = checkpoint["epoch"]
+    if type(epoch) is not int or epoch < 0:
+        raise ValueError(f"Cannot resume {path}: invalid completed epoch {epoch!r}")
+    model_state = checkpoint["model_state_dict"]
+    if not isinstance(model_state, dict):
+        raise ValueError(f"Cannot resume {path}: invalid model_state_dict")
+
+    if resume_state_from is not None:
+        return _validate_and_load_resume_sidecar(
+            resume_state_from,
+            checkpoint_path=path,
+            expected_epoch=epoch,
+            model_state_dict=model_state,
+        )
+    if "optimizer_state_dict" in checkpoint:
+        return checkpoint
+
+    sidecar_candidate = _discover_sidecar_resume_path(Path(path))
+    if sidecar_candidate is not None:
+        return _validate_and_load_resume_sidecar(
+            sidecar_candidate,
+            checkpoint_path=path,
+            expected_epoch=epoch,
+            model_state_dict=model_state,
+        )
+    if _is_completed_final_weights_only(checkpoint, epoch, config):
+        return None
+    raise ValueError(
+        f"Cannot resume {path}: missing optimizer_state_dict "
+        "(pass --resume-state <epoch_XXXX_resume.pt>)"
+    )
+
+
+def _copy_dict_if_present(value: object, target: dict | None) -> None:
+    if target is not None and isinstance(value, dict):
+        target.update(value)
+
+
 def _restore_training_state(
     path: str | Path,
     model: nn.Module,
@@ -371,21 +846,21 @@ def _restore_training_state(
     optimizer: torch.optim.Adam,
     device: torch.device,
     *,
+    resume_state_from: str | Path | None = None,
     prior_timing_out: dict | None = None,
     saved_training_out: dict | None = None,
     scaler_state_out: dict | None = None,
+    rng_state_out: dict | None = None,
+    teacher_cache_state_out: dict | None = None,
 ) -> int:
     """Restore the last completed epoch and return the next zero-based epoch."""
     checkpoint = load_checkpoint(path)
-    missing = {"epoch", "model_state_dict", "optimizer_state_dict"} - checkpoint.keys()
-    if missing:
-        raise ValueError(f"Cannot resume {path}: missing {', '.join(sorted(missing))}")
+    state_source = _resolve_resume_state_source(checkpoint, path, resume_state_from, config)
     epoch = checkpoint["epoch"]
-    if type(epoch) is not int or epoch < 0:
-        raise ValueError(f"Cannot resume {path}: invalid completed epoch {epoch!r}")
+    meta_source = state_source if state_source is not None else checkpoint
 
     saved_head, saved_name, saved_training = _extract_saved_sections(
-        checkpoint.get("config", {}), config
+        checkpoint.get("config", meta_source.get("config", {})), config
     )
     if saved_head != config.model.head_type:
         raise ValueError(f"Cannot resume {path}: model head_type differs from the checkpoint")
@@ -394,19 +869,26 @@ def _restore_training_state(
     _validate_resume_schedule(saved_training, config.training, epoch + 1)
 
     model.load_state_dict(checkpoint["model_state_dict"])
+    timing_obj = (
+        checkpoint.get("timing")
+        if isinstance(checkpoint.get("timing"), dict)
+        else meta_source.get("timing")
+    )
+    _copy_dict_if_present(timing_obj, prior_timing_out)
+    _copy_dict_if_present(saved_training, saved_training_out)
+    if state_source is None:
+        return epoch + 1
+
     if hasattr(model, "freeze_base") and any(
         len(g.get("params", [])) < sum(1 for _ in model.parameters())
-        for g in checkpoint["optimizer_state_dict"].get("param_groups", [])
+        for g in state_source["optimizer_state_dict"].get("param_groups", [])
     ):
         model.freeze_base()
-    optimizer.load_state_dict(_upgrade_bf16_optimizer_state(checkpoint["optimizer_state_dict"]))
-    if prior_timing_out is not None and isinstance(checkpoint.get("timing"), dict):
-        prior_timing_out.update(checkpoint["timing"])
-    if saved_training_out is not None and isinstance(saved_training, dict):
-        saved_training_out.update(saved_training)
-    if scaler_state_out is not None and isinstance(checkpoint.get("scaler_state_dict"), dict):
-        scaler_state_out.update(checkpoint["scaler_state_dict"])
-    _restore_rng_state(checkpoint, device)
+    optimizer.load_state_dict(_upgrade_bf16_optimizer_state(state_source["optimizer_state_dict"]))
+    _copy_dict_if_present(state_source.get("scaler_state_dict"), scaler_state_out)
+    _copy_dict_if_present(state_source.get("rng_state"), rng_state_out)
+    _copy_dict_if_present(state_source.get("teacher_cache_state"), teacher_cache_state_out)
+    _restore_rng_state(state_source, device)
     return epoch + 1
 
 
@@ -1138,40 +1620,66 @@ def _build_timing_summary(
 
 def _prepare_resume(
     resume_from: str | Path | None,
+    resume_state_from: str | Path | None,
     checkpoint_path: Path,
     model: nn.Module,
     config: Config,
     optimizer: torch.optim.Adam,
     device: torch.device,
-) -> tuple[int | None, dict, dict, dict]:
+) -> tuple[int | None, dict, dict, dict, dict | None, dict | None]:
     prior_timing: dict = {}
     saved_training: dict = {}
     scaler_state: dict = {}
+    rng_state: dict = {}
+    teacher_cache_state: dict = {}
     if resume_from is None:
-        return 0, prior_timing, saved_training, scaler_state
+        if resume_state_from is not None:
+            raise ValueError("resume_state_from requires resume_from")
+        return 0, prior_timing, saved_training, scaler_state, None, None
     start_epoch = _restore_training_state(
         resume_from,
         model,
         config,
         optimizer,
         device,
+        resume_state_from=resume_state_from,
         prior_timing_out=prior_timing,
         saved_training_out=saved_training,
         scaler_state_out=scaler_state,
+        rng_state_out=rng_state,
+        teacher_cache_state_out=teacher_cache_state,
     )
     if start_epoch >= config.training.epochs:
         print(
             f"Checkpoint has completed {start_epoch} epoch(s), "
             f"target is {config.training.epochs}. Nothing to train."
         )
-        return None, prior_timing, saved_training, scaler_state
-    if checkpoint_path.exists() and not checkpoint_path.samefile(resume_from):
+        return (
+            None,
+            prior_timing,
+            saved_training,
+            scaler_state,
+            rng_state or None,
+            teacher_cache_state or None,
+        )
+    if (
+        checkpoint_path.exists()
+        and not checkpoint_path.samefile(resume_from)
+        and _sha256_file(checkpoint_path) != _sha256_file(Path(resume_from))
+    ):
         raise ValueError(
             f"{checkpoint_path} already contains a different checkpoint. "
             "Use --resume without a path to continue that run, or choose another training.save_dir."
         )
     print(f"Resuming from {resume_from} at epoch {start_epoch + 1}/{config.training.epochs}")
-    return start_epoch, prior_timing, saved_training, scaler_state
+    return (
+        start_epoch,
+        prior_timing,
+        saved_training,
+        scaler_state,
+        rng_state or None,
+        teacher_cache_state or None,
+    )
 
 
 def _init_amp(
@@ -1265,11 +1773,32 @@ def _build_selective_teacher_cache(
     )
 
 
+def _freeze_resumed_adapter_base_if_needed(
+    model: nn.Module,
+    resume_from: str | Path,
+    resume_state_from: str | Path | None,
+) -> None:
+    peek = load_checkpoint(resume_from)
+    opt_source = peek
+    if "optimizer_state_dict" not in peek:
+        sidecar_path = (
+            Path(resume_state_from)
+            if resume_state_from is not None
+            else _discover_sidecar_resume_path(Path(resume_from))
+        )
+        if sidecar_path is not None and sidecar_path.is_file():
+            opt_source = load_checkpoint(sidecar_path)
+    opt_groups = opt_source.get("optimizer_state_dict", {}).get("param_groups", [])
+    if opt_groups and len(opt_groups[0].get("params", [])) < sum(1 for _ in model.parameters()):
+        model.freeze_base()
+
+
 def _prepare_model_and_params(
     config: Config,
     device: torch.device,
     seed: int | None,
     resume_from: str | Path | None,
+    resume_state_from: str | Path | None,
     resolved_init: str | Path | None,
     resolved_tail_init: str | Path | None = None,
 ) -> tuple[nn.Module, list[nn.Parameter], Pass1TeacherCache | None]:
@@ -1298,11 +1827,7 @@ def _prepare_model_and_params(
             del peek_init
             _apply_init_weights(model, resolved_init)
     elif hasattr(model, "freeze_base") and resume_from is not None:
-        peek = load_checkpoint(resume_from)
-        opt_groups = peek.get("optimizer_state_dict", {}).get("param_groups", [])
-        if opt_groups and len(opt_groups[0].get("params", [])) < sum(1 for _ in model.parameters()):
-            model.freeze_base()
-        del peek
+        _freeze_resumed_adapter_base_if_needed(model, resume_from, resume_state_from)
 
     if resolved_tail_init is not None:
         _apply_tail_init_weights(model, resolved_tail_init)
@@ -1324,6 +1849,8 @@ def _attach_teacher_cache_to_dataset(
     config: Config,
     device: torch.device,
     amp_dtype: torch.dtype | None,
+    *,
+    saved_teacher_cache_state: dict | None = None,
 ) -> Pass1TeacherCache | None:
     is_selective = canonical_model_name(config.model.name) == "selective_multiscale_refiner_cnn"
     is_v2 = is_selective and config.training.loss in (
@@ -1340,6 +1867,10 @@ def _attach_teacher_cache_to_dataset(
             default_target_size=config.dataset.target_size,
         )
         teacher_cache = _build_selective_teacher_cache(teacher, t_win, t_tgt, config, is_selective)
+    if saved_teacher_cache_state is not None and teacher_cache is None:
+        raise ValueError(
+            "Cannot resume Pass-2 teacher-cached training without --teacher-weights (teacher_from)"
+        )
     if is_selective:
         dataset.enable_selective_refiner(
             palette_size=int(getattr(model, "palette_size", 64)),
@@ -1359,9 +1890,17 @@ def _attach_teacher_cache_to_dataset(
         dataset.enable_candidate_palette(palette_size=int(getattr(model, "palette_size", 64)))
     if teacher_cache is not None:
         teacher_cache.image_paths = list(dataset.image_paths)
-        print(f"Populating Pass-1 teacher cache across {len(teacher_cache.image_paths)} work(s)...")
         t_cache0 = time.perf_counter()
-        teacher_cache.populate_all(device, amp_dtype=amp_dtype)
+        if saved_teacher_cache_state is not None:
+            print(
+                f"Restoring Pass-1 teacher cache across {len(teacher_cache.image_paths)} work(s)..."
+            )
+            teacher_cache.restore_from_state(saved_teacher_cache_state, device, amp_dtype=amp_dtype)
+        else:
+            print(
+                f"Populating Pass-1 teacher cache across {len(teacher_cache.image_paths)} work(s)..."
+            )
+            teacher_cache.populate_all(device, amp_dtype=amp_dtype)
         mix_prob = 1.0 if is_selective else 0.38
         dataset.set_pass1_teacher_cache(teacher_cache, real_mix_prob=mix_prob)
         print(
@@ -1385,93 +1924,130 @@ def _training_dataset(config, resume_from, resolved_init, resolved_tail_init, te
     return dataset
 
 
-def train_loop(
-    config: Config,
-    *,
-    resume_from: str | Path | None = None,
-    init_from: str | Path | None = None,
-    teacher_from: str | Path | None = None,
-    tail_init_from: str | Path | None = None,
-):
-    resolved_init = (
-        init_from if init_from is not None else getattr(config.training, "init_weights", None)
-    )
-    resolved_tail_init = (
-        tail_init_from
-        if tail_init_from is not None
-        else getattr(config.training, "tail_init_weights", None)
-    )
-    if resume_from is not None and (resolved_init is not None or resolved_tail_init is not None):
-        raise ValueError("Cannot specify both resume_from and init_from / tail_init_from")
+def _resolve_ack_dir() -> Path | None:
+    raw_ack_dir = os.environ.get(EPOCH_ACK_DIR_ENV)
+    if raw_ack_dir is not None and raw_ack_dir.strip():
+        ack_dir = Path(raw_ack_dir.strip())
+        ack_dir.mkdir(parents=True, exist_ok=True)
+        return ack_dir
+    return None
 
-    device = torch.device(config.training.device if torch.cuda.is_available() else "cpu")
-    _configure_cuda_backends(device)
-    seed = config.training.seed if resume_from is None else None
-    if seed is not None:
-        _seed_rng(seed, device)
 
-    stroke_arm = config.training.stroke_arm
-    dataset = _training_dataset(
-        config, resume_from, resolved_init, resolved_tail_init, teacher_from
-    )
-    model, trainable_params, teacher_cache = _prepare_model_and_params(
-        config, device, seed, resume_from, resolved_init, resolved_tail_init
-    )
-    optimizer = _build_optimizer(
-        model,
-        trainable_params,
-        config.training.lr,
-        stem_lr_mult=getattr(config.training, "stem_lr_mult", None),
-    )
-    criterion, structural_criterion = _build_criterion(config, device)
-    checkpoint_path = Path(config.training.save_dir) / LATEST_CHECKPOINT
-    start_epoch, prior_timing, saved_training, scaler_state = _prepare_resume(
-        resume_from, checkpoint_path, model, config, optimizer, device
-    )
-    if start_epoch is None:
+@contextmanager
+def _sigterm_guard() -> Iterator[Callable[[], bool]]:
+    sigterm_flag = False
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGTERM"):
+        yield lambda: sigterm_flag
         return
 
-    amp_dtype, scaler = _init_amp(config, device, resume_from, saved_training, scaler_state)
-    cache_start = time.perf_counter()
-    teacher_cache = _attach_teacher_cache_to_dataset(
-        dataset, model, teacher_cache, teacher_from, config, device, amp_dtype
+    def _handle_sigterm(_signum, _frame):
+        nonlocal sigterm_flag
+        sigterm_flag = True
+
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        yield lambda: sigterm_flag
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
+
+
+def _validate_max_train_seconds(max_train_seconds: float | None) -> None:
+    if max_train_seconds is not None and (
+        isinstance(max_train_seconds, bool)
+        or not isinstance(max_train_seconds, (int, float))
+        or not math.isfinite(max_train_seconds)
+        or max_train_seconds <= 0
+    ):
+        raise ValueError(
+            f"max_train_seconds must be a finite positive number or None, got {max_train_seconds!r}"
+        )
+
+
+def _write_boundary_stop_state(save_dir: Path, reason: str, epoch: int, target: int) -> None:
+    stop_payload = {
+        "schema_version": STOP_STATE_SCHEMA_VERSION,
+        "stopped_early": True,
+        "reason": reason,
+        "epochs_completed": int(epoch),
+        "epochs_target": int(target),
+    }
+    _write_json_atomic(save_dir / STOP_STATE_FILE, stop_payload)
+    print(
+        f"Clean boundary stop before epoch {epoch + 1}/{target} "
+        f"(reason={reason}, epochs_completed={epoch})."
     )
 
-    cache_seconds = time.perf_counter() - cache_start
-    setup_peak_mib = _peak_allocated_mib(device)
-    dataloader, pin_memory = _build_dataloader(
-        dataset,
-        config.dataloader,
-        device,
-        has_refreshing_teacher=(teacher_cache is not None),
-    )
 
-    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    run_config = _finalize_run_config(
-        config, optimizer, amp_dtype, resume_from, resolved_init, resolved_tail_init
-    )
-
-    base_cumulative = float(prior_timing.get("cumulative_train_seconds", 0.0) or 0.0)
-    epoch_history = _extract_prior_history(prior_timing, start_epoch)
-    if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device)
-    gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else None
-    non_blocking = device.type == "cuda" and pin_memory
+def _run_training_epochs(
+    *,
+    config: Config,
+    device: torch.device,
+    gpu_name: str | None,
+    amp_dtype: torch.dtype | None,
+    scaler: torch.amp.GradScaler | None,
+    dataset: PixelartDataset,
+    dataloader: DataLoader,
+    non_blocking: bool,
+    model: nn.Module,
+    trainable_params: list[nn.Parameter],
+    optimizer: torch.optim.Optimizer,
+    criterion: nn.Module,
+    structural_criterion: StructuralPixelartLoss | None,
+    teacher_cache: Pass1TeacherCache | None,
+    checkpoint_path: Path,
+    ack_dir: Path | None,
+    run_config: dict,
+    start_epoch: int,
+    base_cumulative: float,
+    epoch_history: list[dict],
+    cache_seconds: float,
+    setup_peak_mib: float | None,
+    loop_wall_t0: float,
+    max_train_seconds: float | None,
+    sigterm_received: Callable[[], bool],
+) -> None:
+    save_dir = checkpoint_path.parent
+    stroke_arm = config.training.stroke_arm
     max_grad_norm = getattr(config.training, "max_grad_norm", 1.0)
     ckpt_opt_mode = getattr(config.training, "checkpoint_optimizer", "full")
+    ckpt_every_epochs = getattr(config.training, "checkpoint_every_epochs", None)
     refresh_every = (
         TEACHER_V5_REFRESH_EVERY_N_EPOCHS
         if config.training.loss == "selective_refiner_v5"
         else TEACHER_REFRESH_EVERY_N_EPOCHS
     )
     session_seconds = 0.0
+    last_epoch_wall_sec = 0.0
+    last_refresh_sec = 0.0
 
     print(f"Starting training on {device} (amp={amp_dtype or 'float32'})...")
     for epoch in range(start_epoch, config.training.epochs):
-        if teacher_cache is not None and epoch > start_epoch and epoch % refresh_every == 0:
-            cache_start = time.perf_counter()
+        epochs_ran = epoch - start_epoch
+        due_refresh = teacher_cache is not None and epoch > 0 and epoch % refresh_every == 0
+        est_next = (
+            max(last_epoch_wall_sec, session_seconds / epochs_ran)
+            + (last_refresh_sec if due_refresh else 0.0)
+            if epochs_ran > 0
+            else 0.0
+        )
+        stop_reason = _detect_stop_reason(
+            save_dir=save_dir,
+            ack_dir=ack_dir,
+            sigterm_received=sigterm_received,
+            max_train_seconds=max_train_seconds,
+            elapsed_seconds=time.perf_counter() - loop_wall_t0,
+            estimated_next_epoch_seconds=est_next,
+        )
+        if stop_reason is not None:
+            _write_boundary_stop_state(save_dir, stop_reason, epoch, config.training.epochs)
+            return
+
+        if due_refresh:
+            refresh_t0 = time.perf_counter()
             refreshed = teacher_cache.refresh_shard(device, fraction=0.25, amp_dtype=amp_dtype)
-            cache_seconds += time.perf_counter() - cache_start
+            last_refresh_sec = time.perf_counter() - refresh_t0
+            cache_seconds += last_refresh_sec
             print(f"Refreshed Pass-1 teacher shard ({refreshed} work(s)) before epoch {epoch + 1}.")
 
         _synchronize_if_cuda(device)
@@ -1565,7 +2141,9 @@ def train_loop(
             f"{epoch_sec:.2f}s ({timing['samples_per_second']:.1f} samples/s, "
             f"cumulative={cumulative_seconds:.2f}s)"
         )
-        _save_checkpoint(
+        is_final = epoch == config.training.epochs - 1
+        save_t0 = time.perf_counter()
+        receipt = _save_checkpoint(
             checkpoint_path,
             epoch,
             model,
@@ -1576,9 +2154,154 @@ def train_loop(
             timing=timing,
             scaler=scaler,
             checkpoint_optimizer=ckpt_opt_mode,
-            is_final_epoch=(epoch == config.training.epochs - 1),
+            is_final_epoch=is_final,
+            epochs_target=config.training.epochs,
+            checkpoint_every_epochs=ckpt_every_epochs,
+            teacher_cache=teacher_cache,
         )
+        last_epoch_wall_sec = epoch_sec + max(0.0, time.perf_counter() - save_t0)
+        if ack_dir is not None and not is_final:
+            _wait_for_epoch_ack(
+                ack_dir=ack_dir,
+                save_dir=save_dir,
+                epochs_completed=epoch + 1,
+                expected_model_sha256=receipt["model_file_sha256"],
+                sigterm_received=sigterm_received,
+            )
     print(
         f"Training complete. Session: {session_seconds:.2f}s, "
         f"Cumulative: {base_cumulative + session_seconds:.2f}s."
     )
+
+
+def train_loop(
+    config: Config,
+    *,
+    resume_from: str | Path | None = None,
+    resume_state_from: str | Path | None = None,
+    init_from: str | Path | None = None,
+    teacher_from: str | Path | None = None,
+    tail_init_from: str | Path | None = None,
+    max_train_seconds: float | None = None,
+):
+    _validate_max_train_seconds(max_train_seconds)
+    resolved_init = (
+        init_from if init_from is not None else getattr(config.training, "init_weights", None)
+    )
+    resolved_tail_init = (
+        tail_init_from
+        if tail_init_from is not None
+        else getattr(config.training, "tail_init_weights", None)
+    )
+    if resume_from is not None and (resolved_init is not None or resolved_tail_init is not None):
+        raise ValueError("Cannot specify both resume_from and init_from / tail_init_from")
+
+    loop_wall_t0 = time.perf_counter()
+    device = torch.device(config.training.device if torch.cuda.is_available() else "cpu")
+    _configure_cuda_backends(device)
+    seed = config.training.seed if resume_from is None else None
+    if seed is not None:
+        _seed_rng(seed, device)
+
+    dataset = _training_dataset(
+        config, resume_from, resolved_init, resolved_tail_init, teacher_from
+    )
+    model, trainable_params, teacher_cache = _prepare_model_and_params(
+        config,
+        device,
+        seed,
+        resume_from,
+        resume_state_from,
+        resolved_init,
+        resolved_tail_init,
+    )
+    optimizer = _build_optimizer(
+        model,
+        trainable_params,
+        config.training.lr,
+        stem_lr_mult=getattr(config.training, "stem_lr_mult", None),
+    )
+    criterion, structural_criterion = _build_criterion(config, device)
+    checkpoint_path = Path(config.training.save_dir) / LATEST_CHECKPOINT
+    (
+        start_epoch,
+        prior_timing,
+        saved_training,
+        scaler_state,
+        saved_rng_state,
+        saved_teacher_cache_state,
+    ) = _prepare_resume(
+        resume_from,
+        resume_state_from,
+        checkpoint_path,
+        model,
+        config,
+        optimizer,
+        device,
+    )
+    if start_epoch is None:
+        return
+
+    amp_dtype, scaler = _init_amp(config, device, resume_from, saved_training, scaler_state)
+    cache_start = time.perf_counter()
+    teacher_cache = _attach_teacher_cache_to_dataset(
+        dataset,
+        model,
+        teacher_cache,
+        teacher_from,
+        config,
+        device,
+        amp_dtype,
+        saved_teacher_cache_state=saved_teacher_cache_state,
+    )
+
+    cache_seconds = time.perf_counter() - cache_start
+    setup_peak_mib = _peak_allocated_mib(device)
+    dataloader, pin_memory = _build_dataloader(
+        dataset,
+        config.dataloader,
+        device,
+        has_refreshing_teacher=(teacher_cache is not None),
+    )
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    ack_dir = _resolve_ack_dir()
+    run_config = _finalize_run_config(
+        config, optimizer, amp_dtype, resume_from, resolved_init, resolved_tail_init
+    )
+    base_cumulative = float(prior_timing.get("cumulative_train_seconds", 0.0) or 0.0)
+    epoch_history = _extract_prior_history(prior_timing, start_epoch)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else None
+
+    if saved_rng_state is not None:
+        _restore_rng_state({"rng_state": saved_rng_state}, device)
+
+    with _sigterm_guard() as sigterm_received:
+        _run_training_epochs(
+            config=config,
+            device=device,
+            gpu_name=gpu_name,
+            amp_dtype=amp_dtype,
+            scaler=scaler,
+            dataset=dataset,
+            dataloader=dataloader,
+            non_blocking=(device.type == "cuda" and pin_memory),
+            model=model,
+            trainable_params=trainable_params,
+            optimizer=optimizer,
+            criterion=criterion,
+            structural_criterion=structural_criterion,
+            teacher_cache=teacher_cache,
+            checkpoint_path=checkpoint_path,
+            ack_dir=ack_dir,
+            run_config=run_config,
+            start_epoch=start_epoch,
+            base_cumulative=base_cumulative,
+            epoch_history=epoch_history,
+            cache_seconds=cache_seconds,
+            setup_peak_mib=setup_peak_mib,
+            loop_wall_t0=loop_wall_t0,
+            max_train_seconds=max_train_seconds,
+            sigterm_received=sigterm_received,
+        )

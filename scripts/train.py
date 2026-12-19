@@ -1,4 +1,5 @@
 import argparse
+import math
 import os
 import sys
 from pathlib import Path
@@ -38,6 +39,20 @@ def main():
         type=Path,
         metavar="CHECKPOINT",
         help="Continue training. With --resume alone, use latest_model.pth in training.save_dir.",
+    )
+    parser.add_argument(
+        "--resume-state",
+        type=Path,
+        default=None,
+        metavar="RESUME_PT",
+        help="Explicit continuation state sidecar (epoch_XXXX_resume.pt or latest_resume.pt) paired with --resume.",
+    )
+    parser.add_argument(
+        "--max-train-seconds",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Cleanly stop at an epoch boundary before exceeding this training wall-clock budget.",
     )
     parser.add_argument(
         "--init-weights",
@@ -93,6 +108,13 @@ def main():
 
     args = parser.parse_args()
 
+    if args.resume_state is not None and not args.resume:
+        parser.error("--resume-state requires --resume")
+    if args.max_train_seconds is not None and (
+        not math.isfinite(args.max_train_seconds) or args.max_train_seconds <= 0
+    ):
+        parser.error("--max-train-seconds must be a finite positive number")
+
     if not os.path.exists(args.config):
         print(f"Error: Config file not found at {args.config}")
         sys.exit(1)
@@ -107,9 +129,11 @@ def main():
         train_loop(
             config,
             resume_from=resume_from,
+            resume_state_from=args.resume_state,
             init_from=args.init_weights,
             teacher_from=args.teacher_weights,
             tail_init_from=args.tail_init_weights,
+            max_train_seconds=args.max_train_seconds,
         )
     except (FileNotFoundError, ValueError) as error:
         parser.exit(1, f"Error: {error}\n")

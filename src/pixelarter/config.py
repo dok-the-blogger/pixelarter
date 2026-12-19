@@ -196,6 +196,7 @@ class TrainingConfig:
     checkpoint_optimizer: Literal["full", "bf16", "param_groups_only", "final_weights_only"] = (
         "full"
     )
+    checkpoint_every_epochs: int | None = None
 
     def __post_init__(self):
         if self.lr_schedule not in ("constant", "cosine"):
@@ -258,6 +259,13 @@ class TrainingConfig:
         ):
             raise ValueError(
                 f"Unknown training.checkpoint_optimizer mode: {self.checkpoint_optimizer!r}"
+            )
+        if self.checkpoint_every_epochs is not None and (
+            type(self.checkpoint_every_epochs) is not int or self.checkpoint_every_epochs < 1
+        ):
+            raise ValueError(
+                "training.checkpoint_every_epochs must be an integer >= 1 or None, "
+                f"got {self.checkpoint_every_epochs!r}"
             )
         if self.stem_lr_mult is not None and (
             isinstance(self.stem_lr_mult, bool)
