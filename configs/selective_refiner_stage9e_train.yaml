@@ -7,7 +7,7 @@
 # - `selective_refiner_v5`: dedicated `arc_gap_mask` proposal & focal gate + helpful-seed logit
 #   margin (`logits -> 5.0` for `h0.99`), active `8.7 F` defect repair, and non-saturating
 #   logit-space false-gate margin (`relu(logits + 2.0)^2`), with `final_weights_only` FP32 export
-#   (`< 160 MB` RunPod contract).
+#   (`< 160 MB` RunPod contract) and scheduled 6-epoch milestone weights.
 dataset:
   data_dir: "pixelarter/datasets/merged/stage87_fonts05.jsonl"
   input_size: 160
@@ -50,6 +50,7 @@ training:
   amp: "bf16"
   max_grad_norm: 1.0
   checkpoint_optimizer: "final_weights_only"
+  checkpoint_every_epochs: 6
 
 degradation:
   enabled: true

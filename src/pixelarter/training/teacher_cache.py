@@ -14,8 +14,12 @@ In-memory full-canvas Pass-1 teacher cache for Pass-2 distillation and Stage 9 s
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import random
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 
@@ -42,6 +46,8 @@ from ..models.factory import build_model, canonical_model_name
 from ..models.palette_refiner import GlobalCanvasPalette, extract_global_canvas_palette
 from .progress import report_progress
 
+TEACHER_CACHE_STATE_SCHEMA_VERSION = 1
+
 PASS1_TEACHER_ARCHS = frozenset(
     {
         "residual_cnn",
@@ -58,6 +64,129 @@ PASS2_STUDENT_ARCHS = frozenset(
         "selective_multiscale_refiner_cnn",
     }
 )
+
+
+def _is_bit_generator_state(value: object) -> bool:
+    return isinstance(value, dict) and {"bit_generator", "state"} <= value.keys()
+
+
+def _derive_isolated_seed(bit_state: dict) -> int:
+    inner = bit_state.get("state", {})
+    payload = (
+        f"{bit_state.get('bit_generator')}|"
+        f"{inner.get('state') if isinstance(inner, dict) else inner}|"
+        f"{inner.get('inc') if isinstance(inner, dict) else ''}|"
+        f"{bit_state.get('has_uint32')}|{bit_state.get('uinteger')}"
+    ).encode()
+    return int.from_bytes(hashlib.sha256(payload).digest()[:8], "little") & 0x3FFFFFFFFFFFFFFF
+
+
+@contextmanager
+def _isolated_render_rng(
+    render_seed: int,
+    device: torch.device,
+    *,
+    work_bit_state: dict | None = None,
+) -> Iterator[np.random.Generator]:
+    """Isolate per-work teacher rendering so cache fills/refreshes never mutate training RNG."""
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    torch_state = torch.get_rng_state()
+    cuda_state = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+    try:
+        seed64 = int(render_seed) & 0x7FFFFFFFFFFFFFFF
+        random.seed(seed64)
+        np.random.seed(seed64 & 0xFFFFFFFF)
+        torch.manual_seed(seed64)
+        if device.type == "cuda":
+            torch.cuda.manual_seed(seed64)
+        work_rng = np.random.default_rng(seed64)
+        if work_bit_state is not None:
+            work_rng.bit_generator.state = copy.deepcopy(work_bit_state)
+        yield work_rng
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        torch.set_rng_state(torch_state)
+        if cuda_state is not None:
+            torch.cuda.set_rng_state(cuda_state, device)
+
+
+def _is_int_list(values: object, expected_len: int, min_val: int) -> bool:
+    return (
+        isinstance(values, list)
+        and len(values) == expected_len
+        and all(type(v) is int and v >= min_val for v in values)
+    )
+
+
+def _validate_teacher_cache_meta(state: object, n_total: int, expected_fp: str) -> dict:
+    if not isinstance(state, dict):
+        raise ValueError("Invalid teacher_cache_state: expected a dictionary")
+    if state.get("schema_version") != TEACHER_CACHE_STATE_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported teacher_cache_state schema_version: {state.get('schema_version')!r}"
+        )
+    if state.get("works_count") != n_total:
+        raise ValueError(
+            f"teacher_cache_state works_count mismatch: saved {state.get('works_count')!r}, "
+            f"current dataset has {n_total}"
+        )
+    if state.get("works_fingerprint") != expected_fp:
+        raise ValueError(
+            "teacher_cache_state works_fingerprint mismatch: dataset works differ from checkpoint"
+        )
+    return state
+
+
+def _validate_work_bit_states(raw_states: object, n_total: int) -> list[dict] | None:
+    if raw_states is None:
+        return None
+    if (
+        not isinstance(raw_states, list)
+        or len(raw_states) != n_total
+        or not all(_is_bit_generator_state(item) for item in raw_states)
+    ):
+        raise ValueError("teacher_cache_state work_rng_states must be a list of BitGenerator dicts")
+    return [copy.deepcopy(item) for item in raw_states]
+
+
+def _validate_teacher_cache_state(
+    state: object, n_total: int, expected_fp: str
+) -> tuple[list[int], list[dict] | None, list[int], int, int, dict, dict[str, int]]:
+    checked = _validate_teacher_cache_meta(state, n_total, expected_fp)
+    work_seeds = checked.get("work_seeds")
+    work_generations = checked.get("work_generations")
+    if not _is_int_list(work_seeds, n_total, 0):
+        raise ValueError("teacher_cache_state work_seeds must be a list of non-negative ints")
+    if not _is_int_list(work_generations, n_total, 1):
+        raise ValueError("teacher_cache_state work_generations must be a list of ints >= 1")
+    work_bit_states = _validate_work_bit_states(checked.get("work_rng_states"), n_total)
+
+    shard_cursor = checked.get("shard_cursor")
+    refresh_count = checked.get("refresh_count")
+    if type(shard_cursor) is not int or not (0 <= shard_cursor <= max(0, n_total - 1)):
+        raise ValueError(f"Invalid teacher_cache_state shard_cursor: {shard_cursor!r}")
+    if type(refresh_count) is not int or refresh_count < 0:
+        raise ValueError(f"Invalid teacher_cache_state refresh_count: {refresh_count!r}")
+
+    bit_state = checked.get("rng_bit_generator_state")
+    if not _is_bit_generator_state(bit_state):
+        raise ValueError("Invalid teacher_cache_state rng_bit_generator_state")
+    stroke_stats = checked.get("stroke_stats")
+    if not isinstance(stroke_stats, dict) or not all(
+        isinstance(k, str) and type(v) is int and v >= 0 for k, v in stroke_stats.items()
+    ):
+        raise ValueError("Invalid teacher_cache_state stroke_stats")
+    return (
+        [int(s) for s in work_seeds],
+        work_bit_states,
+        [int(g) for g in work_generations],
+        int(shard_cursor),
+        int(refresh_count),
+        bit_state,
+        {str(k): int(v) for k, v in stroke_stats.items()},
+    )
 
 
 @dataclass(slots=True)
@@ -211,8 +340,6 @@ def _load_clean_work_full(path: Path) -> tuple[np.ndarray, np.ndarray, torch.Ten
             visible_u8 = np.ones(work.indices.shape, dtype=np.uint8)
         else:
             visible_u8 = (work.indices != work.transparent_index).astype(np.uint8)
-        # Match Lab: only visible slots actually used, in slot order; duplicates
-        # are equivalent and their first occurrence determines tie-breaking.
         used = np.unique(work.indices[visible_u8 != 0])
         vis_pal = work.palette[used] if len(used) else work.palette[:1]
         _, first = np.unique(vis_pal, axis=0, return_index=True)
@@ -297,6 +424,10 @@ class Pass1TeacherCache:
         self._selective_entries: dict[Path, SelectiveTeacherEntry] = {}
         self._stroke_stats: Counter[str] = Counter()
         self._shard_cursor = 0
+        self._refresh_count = 0
+        self._work_seeds: list[int] = []
+        self._work_rng_states: list[dict] = []
+        self._work_generations: list[int] = []
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -310,6 +441,97 @@ class Pass1TeacherCache:
     def stroke_report(self) -> dict[str, int]:
         """Return cumulative event-normalized stroke-gap statistics across rendered works."""
         return {k: int(v) for k, v in sorted(self._stroke_stats.items())}
+
+    def works_fingerprint(self) -> str:
+        """Return a directory-independent SHA-256 fingerprint over work order, names, and sizes."""
+        hasher = hashlib.sha256()
+        for idx, path in enumerate(self.image_paths):
+            st = path.stat()
+            hasher.update(f"{idx}:{path.name}:{st.st_size}\n".encode())
+        return hasher.hexdigest()
+
+    def export_state(self) -> dict:
+        """Export lightweight per-work RNG snapshots and cursor state for exact continuation."""
+        n_total = len(self.image_paths)
+        if n_total > 0 and (
+            len(self._work_seeds) != n_total
+            or len(self._work_rng_states) != n_total
+            or len(self._work_generations) != n_total
+            or len(self._entries) != n_total
+        ):
+            raise ValueError(
+                "Pass1TeacherCache cannot export state before all works are populated "
+                f"(expected {n_total}, have {len(self._entries)} entries)"
+            )
+        return {
+            "schema_version": TEACHER_CACHE_STATE_SCHEMA_VERSION,
+            "works_count": n_total,
+            "works_fingerprint": self.works_fingerprint(),
+            "work_seeds": [int(s) for s in self._work_seeds],
+            "work_rng_states": [copy.deepcopy(st) for st in self._work_rng_states],
+            "work_generations": [int(g) for g in self._work_generations],
+            "shard_cursor": int(self._shard_cursor),
+            "refresh_count": int(self._refresh_count),
+            "rng_bit_generator_state": copy.deepcopy(self._rng.bit_generator.state),
+            "stroke_stats": self.stroke_report(),
+        }
+
+    def restore_from_state(
+        self,
+        state: dict,
+        device: torch.device,
+        *,
+        amp_dtype: torch.dtype | None = None,
+    ) -> None:
+        """Reconstruct exact Pass-1 cached works, shard cursor, RNG, and cumulative stroke stats."""
+        n_total = len(self.image_paths)
+        (
+            work_seeds,
+            work_bit_states,
+            work_generations,
+            shard_cursor,
+            refresh_count,
+            bit_state,
+            stroke_stats,
+        ) = _validate_teacher_cache_state(state, n_total, self.works_fingerprint())
+
+        self._entries.clear()
+        self._selective_entries.clear()
+        self._stroke_stats.clear()
+        restored_bit_states: list[dict] = []
+        if n_total > 0:
+            self.teacher.to(device).eval()
+            try:
+                for idx, path in enumerate(self.image_paths):
+                    w_seed = work_seeds[idx]
+                    w_bit = work_bit_states[idx] if work_bit_states is not None else None
+                    if w_bit is None:
+                        w_bit = copy.deepcopy(np.random.default_rng(w_seed).bit_generator.state)
+                    restored_bit_states.append(copy.deepcopy(w_bit))
+                    pair, entry = self._render_one(
+                        path,
+                        device,
+                        amp_dtype,
+                        render_seed=w_seed,
+                        work_bit_state=w_bit,
+                        advance_self_rng=False,
+                    )
+                    self._entries[path] = pair
+                    if entry is not None:
+                        self._selective_entries[path] = entry
+                    report_progress("cache", idx + 1, n_total)
+            finally:
+                self.teacher.to("cpu")
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+
+        self._work_seeds = work_seeds
+        self._work_rng_states = restored_bit_states
+        self._work_generations = work_generations
+        self._shard_cursor = shard_cursor
+        self._refresh_count = refresh_count
+        self._rng.bit_generator.state = copy.deepcopy(bit_state)
+        self._stroke_stats = Counter(stroke_stats)
 
     def _effective_gap_limit(self, visible_u8: np.ndarray) -> int:
         if self.stroke_gap_limit <= 3:
@@ -327,10 +549,12 @@ class Pass1TeacherCache:
         grid: StrokeGrid | None = None,
         clean_geometry: bool = False,
         occupied: np.ndarray | None = None,
+        work_rng: np.random.Generator | None = None,
     ) -> tuple[np.ndarray, tuple[Stroke, ...]]:
-        if self.stroke_gap_prob <= 0.0 or self._rng.random() >= self.stroke_gap_prob:
+        rng = work_rng if work_rng is not None else self._rng
+        if self.stroke_gap_prob <= 0.0 or rng.random() >= self.stroke_gap_prob:
             return source_u8, ()
-        is_long = bool(self._rng.random() < self.stroke_long_prob)
+        is_long = bool(rng.random() < self.stroke_long_prob)
         lengths = (3, 4, 5) if is_long else (1, 2)
         self._stroke_stats["gap_attempts"] += 1
         self._stroke_stats["long_gap_attempts" if is_long else "short_gap_attempts"] += 1
@@ -339,7 +563,7 @@ class Pass1TeacherCache:
             clean_u8,
             vis,
             bridge=False,
-            rng=self._rng,
+            rng=rng,
             source=source_u8,
             lengths=lengths,
             limit=self._effective_gap_limit(visible_u8),
@@ -390,19 +614,17 @@ class Pass1TeacherCache:
         arc_pool: list[ArcStroke] | tuple[ArcStroke, ...] | None = None,
         clean_geometry: bool = False,
         occupied: np.ndarray | None = None,
+        work_rng: np.random.Generator | None = None,
     ) -> tuple[np.ndarray, tuple[ArcStroke, ...]]:
-        if (
-            self.arc_gap_prob <= 0.0
-            or self.arc_gap_limit <= 0
-            or self._rng.random() >= self.arc_gap_prob
-        ):
+        rng = work_rng if work_rng is not None else self._rng
+        if self.arc_gap_prob <= 0.0 or self.arc_gap_limit <= 0 or rng.random() >= self.arc_gap_prob:
             return source_u8, ()
         self._stroke_stats["arc_gap_attempts"] += 1
         vis = visible_bool if visible_bool is not None else visible_u8.astype(bool)
         changed, events = corrupt_arcs(
             clean_u8,
             vis,
-            rng=self._rng,
+            rng=rng,
             source=source_u8,
             lengths=self.arc_lengths,
             limit=self.arc_gap_limit,
@@ -430,9 +652,11 @@ class Pass1TeacherCache:
         *,
         visible_bool: np.ndarray | None = None,
         grid: StrokeGrid | None = None,
+        work_rng: np.random.Generator | None = None,
     ) -> tuple[Stroke, ...]:
         if not self.collect_protected_openings or self.max_protected_openings <= 0:
             return ()
+        rng = work_rng if work_rng is not None else self._rng
         vis = visible_bool if visible_bool is not None else visible_u8.astype(bool)
         pool = list(protected_openings(clean_u8, vis, grid=grid))
         if not pool:
@@ -441,7 +665,7 @@ class Pass1TeacherCache:
             pool = [op for op in pool if not any(occupied[p] for p in op.path())]
             if not pool:
                 return ()
-        self._rng.shuffle(pool)
+        rng.shuffle(pool)
         selected = tuple(pool[: self.max_protected_openings])
         self._stroke_stats["works_with_openings"] += 1
         self._stroke_stats["protected_openings_total"] += len(selected)
@@ -456,9 +680,11 @@ class Pass1TeacherCache:
         visible_bool: np.ndarray | None = None,
         grid: StrokeGrid | None = None,
         arc_pool: list[ArcStroke] | tuple[ArcStroke, ...] | None = None,
+        work_rng: np.random.Generator | None = None,
     ) -> tuple[ArcStroke, ...]:
         if not self.collect_clean_arcs or self.max_clean_arcs <= 0:
             return ()
+        rng = work_rng if work_rng is not None else self._rng
         if arc_pool is not None:
             pool = list(arc_pool)
         else:
@@ -482,7 +708,7 @@ class Pass1TeacherCache:
             ]
             if not pool:
                 return ()
-        self._rng.shuffle(pool)
+        rng.shuffle(pool)
         selected = tuple(pool[: self.max_clean_arcs])
         self._stroke_stats["works_with_clean_arcs"] += 1
         self._stroke_stats["clean_arcs_total"] += len(selected)
@@ -496,9 +722,11 @@ class Pass1TeacherCache:
         *,
         visible_bool: np.ndarray | None = None,
         grid: StrokeGrid | None = None,
+        work_rng: np.random.Generator | None = None,
     ) -> tuple[Stroke, ...]:
         if not self.collect_line_tips or self.max_line_tips <= 0:
             return ()
+        rng = work_rng if work_rng is not None else self._rng
         vis = visible_bool if visible_bool is not None else visible_u8.astype(bool)
         pool = list(protected_line_tips(clean_u8, vis, grid=grid))
         if not pool:
@@ -507,7 +735,7 @@ class Pass1TeacherCache:
             pool = [tip for tip in pool if not any(occupied[p] for p in tip.path())]
             if not pool:
                 return ()
-        self._rng.shuffle(pool)
+        rng.shuffle(pool)
         selected = tuple(pool[: self.max_line_tips])
         self._stroke_stats["works_with_line_tips"] += 1
         self._stroke_stats["line_tips_total"] += len(selected)
@@ -520,21 +748,24 @@ class Pass1TeacherCache:
         visible_bool: np.ndarray | None,
         grid: StrokeGrid | None,
         arc_pool: tuple[ArcStroke, ...] | None,
+        *,
+        work_rng: np.random.Generator | None = None,
     ) -> tuple[np.ndarray, tuple[Stroke, ...], tuple[ArcStroke, ...], float, bool]:
-        """Stage 9E Ultra 50/50 pre-degradation & clean-geometry post-degradation injection.
-
-        Guarantees multi-color Art canvases degraded by JPEG/blur/smooth-2D are never starved
-        of curved `arc_gaps` while training on both crisp and raster-degraded curve breaks.
-        """
+        """Stage 9E Ultra 50/50 pre-degradation & clean-geometry post-degradation injection."""
+        rng = work_rng if work_rng is not None else self._rng
         if random.random() < self.clean_teacher_prob:
             source_u8 = clean_u8.copy()
             self._stroke_stats["clean_works"] += 1
-            # Keep half of clean works completely untouched so clean-identity barrier gets pure 1x art.
-            if bool(self._rng.random() < 0.50):
+            if bool(rng.random() < 0.50):
                 self._stroke_stats["pure_clean_works"] += 1
                 return source_u8, (), (), 0.0, True
             source_u8, gaps = self._maybe_inject_stroke_gaps(
-                clean_u8, visible_u8, source_u8, visible_bool=visible_bool, grid=grid
+                clean_u8,
+                visible_u8,
+                source_u8,
+                visible_bool=visible_bool,
+                grid=grid,
+                work_rng=rng,
             )
             source_u8, arc_gaps = self._maybe_inject_arc_gaps(
                 clean_u8,
@@ -543,14 +774,20 @@ class Pass1TeacherCache:
                 visible_bool=visible_bool,
                 grid=grid,
                 arc_pool=arc_pool,
+                work_rng=rng,
             )
             return source_u8, gaps, arc_gaps, 0.0, (not gaps and not arc_gaps)
 
         self._stroke_stats["degraded_works"] += 1
-        pre_inject = bool(self._rng.random() < 0.50)
+        pre_inject = bool(rng.random() < 0.50)
         if pre_inject:
             pre_u8, gaps = self._maybe_inject_stroke_gaps(
-                clean_u8, visible_u8, clean_u8.copy(), visible_bool=visible_bool, grid=grid
+                clean_u8,
+                visible_u8,
+                clean_u8.copy(),
+                visible_bool=visible_bool,
+                grid=grid,
+                work_rng=rng,
             )
             pre_u8, arc_gaps = self._maybe_inject_arc_gaps(
                 clean_u8,
@@ -559,6 +796,7 @@ class Pass1TeacherCache:
                 visible_bool=visible_bool,
                 grid=grid,
                 arc_pool=arc_pool,
+                work_rng=rng,
             )
             degraded_img, refine_mode, is_clean_id = self.degrader.apply_with_mode(
                 Image.fromarray(pre_u8, mode="RGB")
@@ -576,6 +814,7 @@ class Pass1TeacherCache:
                 visible_bool=visible_bool,
                 grid=grid,
                 clean_geometry=True,
+                work_rng=rng,
             )
             occ_gaps = self._occupied_gap_mask(visible_u8.shape, gaps, ())
             source_u8, arc_gaps = self._maybe_inject_arc_gaps(
@@ -587,6 +826,7 @@ class Pass1TeacherCache:
                 arc_pool=arc_pool,
                 clean_geometry=True,
                 occupied=occ_gaps,
+                work_rng=rng,
             )
         if refine_mode >= 0.5:
             self._stroke_stats["smooth_mode_works"] += 1
@@ -603,113 +843,150 @@ class Pass1TeacherCache:
         path: Path,
         device: torch.device,
         amp_dtype: torch.dtype | None,
+        *,
+        render_seed: int | None = None,
+        work_bit_state: dict | None = None,
+        advance_self_rng: bool = True,
     ) -> tuple[tuple[np.ndarray, GlobalCanvasPalette], SelectiveTeacherEntry | None]:
-        clean_u8, visible_u8, target_pal = _load_clean_work_full(path)
-        self._stroke_stats["works_rendered"] += 1
-
-        need_grid = (
-            self.stroke_gap_prob > 0.0
-            or (self.arc_gap_prob > 0.0 and self.arc_gap_limit > 0)
-            or (self.collect_protected_openings and self.max_protected_openings > 0)
-            or (self.collect_clean_arcs and self.max_clean_arcs > 0)
-            or (self.collect_line_tips and self.max_line_tips > 0)
+        bit_snapshot = (
+            copy.deepcopy(self._rng.bit_generator.state)
+            if work_bit_state is None
+            else copy.deepcopy(work_bit_state)
         )
-        visible_bool = visible_u8.astype(bool) if need_grid else None
-        grid = StrokeGrid(clean_u8, visible_bool) if visible_bool is not None else None
-        arc_pool = (
-            tuple(
-                arc_candidates(
+        seed_to_use = (
+            _derive_isolated_seed(bit_snapshot) if render_seed is None else int(render_seed)
+        )
+        with _isolated_render_rng(seed_to_use, device, work_bit_state=bit_snapshot) as work_rng:
+            clean_u8, visible_u8, target_pal = _load_clean_work_full(path)
+            self._stroke_stats["works_rendered"] += 1
+
+            need_grid = (
+                self.stroke_gap_prob > 0.0
+                or (self.arc_gap_prob > 0.0 and self.arc_gap_limit > 0)
+                or (self.collect_protected_openings and self.max_protected_openings > 0)
+                or (self.collect_clean_arcs and self.max_clean_arcs > 0)
+                or (self.collect_line_tips and self.max_line_tips > 0)
+            )
+            visible_bool = visible_u8.astype(bool) if need_grid else None
+            grid = StrokeGrid(clean_u8, visible_bool) if visible_bool is not None else None
+            arc_pool = (
+                tuple(
+                    arc_candidates(
+                        clean_u8,
+                        visible_bool,
+                        lengths=self.arc_lengths,
+                        grid=grid,
+                        include_corners=self.include_corner_arcs,
+                    )
+                )
+                if (
+                    visible_bool is not None
+                    and (
+                        (self.collect_clean_arcs and self.max_clean_arcs > 0)
+                        or (self.arc_gap_prob > 0.0 and self.arc_gap_limit > 0)
+                    )
+                )
+                else None
+            )
+
+            if self.pre_degrade_strokes:
+                source_u8, gaps, arc_gaps, refine_mode, is_clean_source = self._render_source_v5(
                     clean_u8,
+                    visible_u8,
                     visible_bool,
-                    lengths=self.arc_lengths,
-                    grid=grid,
-                    include_corners=self.include_corner_arcs,
+                    grid,
+                    arc_pool,
+                    work_rng=work_rng,
                 )
-            )
-            if (
-                visible_bool is not None
-                and (
-                    (self.collect_clean_arcs and self.max_clean_arcs > 0)
-                    or (self.arc_gap_prob > 0.0 and self.arc_gap_limit > 0)
-                )
-            )
-            else None
-        )
-
-        if self.pre_degrade_strokes:
-            source_u8, gaps, arc_gaps, refine_mode, is_clean_source = self._render_source_v5(
-                clean_u8, visible_u8, visible_bool, grid, arc_pool
-            )
-        else:
-            refine_mode = 0.0
-            if random.random() < self.clean_teacher_prob:
-                source_u8 = clean_u8.copy()
-                self._stroke_stats["clean_works"] += 1
-                is_clean_id = True
             else:
-                degraded_img, refine_mode, is_clean_id = self.degrader.apply_with_mode(
-                    Image.fromarray(clean_u8, mode="RGB")
+                refine_mode = 0.0
+                if random.random() < self.clean_teacher_prob:
+                    source_u8 = clean_u8.copy()
+                    self._stroke_stats["clean_works"] += 1
+                    is_clean_id = True
+                else:
+                    degraded_img, refine_mode, is_clean_id = self.degrader.apply_with_mode(
+                        Image.fromarray(clean_u8, mode="RGB")
+                    )
+                    source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
+                    self._stroke_stats["degraded_works"] += 1
+                source_u8, gaps = self._maybe_inject_stroke_gaps(
+                    clean_u8,
+                    visible_u8,
+                    source_u8,
+                    visible_bool=visible_bool,
+                    grid=grid,
+                    work_rng=work_rng,
                 )
-                source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
-                self._stroke_stats["degraded_works"] += 1
-            source_u8, gaps = self._maybe_inject_stroke_gaps(
-                clean_u8, visible_u8, source_u8, visible_bool=visible_bool, grid=grid
-            )
-            source_u8, arc_gaps = self._maybe_inject_arc_gaps(
+                source_u8, arc_gaps = self._maybe_inject_arc_gaps(
+                    clean_u8,
+                    visible_u8,
+                    source_u8,
+                    visible_bool=visible_bool,
+                    grid=grid,
+                    arc_pool=arc_pool,
+                    work_rng=work_rng,
+                )
+                is_clean_source = bool(is_clean_id and not gaps and not arc_gaps)
+
+            occupied = self._occupied_gap_mask(visible_u8.shape, gaps, arc_gaps)
+            openings = self._sample_protected_openings(
                 clean_u8,
                 visible_u8,
-                source_u8,
+                occupied,
+                visible_bool=visible_bool,
+                grid=grid,
+                work_rng=work_rng,
+            )
+            clean_arcs = self._sample_clean_arcs(
+                clean_u8,
+                visible_u8,
+                occupied,
                 visible_bool=visible_bool,
                 grid=grid,
                 arc_pool=arc_pool,
+                work_rng=work_rng,
             )
-            is_clean_source = bool(is_clean_id and not gaps and not arc_gaps)
+            line_tips = self._sample_line_tips(
+                clean_u8,
+                visible_u8,
+                occupied,
+                visible_bool=visible_bool,
+                grid=grid,
+                work_rng=work_rng,
+            )
 
-        occupied = self._occupied_gap_mask(visible_u8.shape, gaps, arc_gaps)
-        openings = self._sample_protected_openings(
-            clean_u8, visible_u8, occupied, visible_bool=visible_bool, grid=grid
-        )
-        clean_arcs = self._sample_clean_arcs(
-            clean_u8,
-            visible_u8,
-            occupied,
-            visible_bool=visible_bool,
-            grid=grid,
-            arc_pool=arc_pool,
-        )
-        line_tips = self._sample_line_tips(
-            clean_u8, visible_u8, occupied, visible_bool=visible_bool, grid=grid
-        )
+            if advance_self_rng:
+                self._rng.bit_generator.state = copy.deepcopy(work_rng.bit_generator.state)
 
-        pass1_u8 = infer_pass1_canvas_u8(
-            self.teacher,
-            source_u8,
-            window=self.window,
-            target=self.target,
-            device=device,
-            batch_size=self.tile_batch_size,
-            amp_dtype=amp_dtype,
-        )
-        # Candidate global palette is extracted strictly from F_raw (`pass1_u8`), never target.
-        global_pal = extract_global_canvas_palette(pass1_u8)
-        pair = (pass1_u8, global_pal)
-        if not self.include_source:
-            return pair, None
-        entry = SelectiveTeacherEntry(
-            source_u8=source_u8,
-            pass1_u8=pass1_u8,
-            global_palette=global_pal,
-            visible_u8=visible_u8,
-            target_palette_f32=target_pal,
-            gaps=gaps,
-            openings=openings,
-            arc_gaps=arc_gaps,
-            clean_arcs=clean_arcs,
-            line_tips=line_tips,
-            refine_mode=refine_mode,
-            is_clean_source=is_clean_source,
-        )
-        return pair, entry
+            pass1_u8 = infer_pass1_canvas_u8(
+                self.teacher,
+                source_u8,
+                window=self.window,
+                target=self.target,
+                device=device,
+                batch_size=self.tile_batch_size,
+                amp_dtype=amp_dtype,
+            )
+            global_pal = extract_global_canvas_palette(pass1_u8)
+            pair = (pass1_u8, global_pal)
+            if not self.include_source:
+                return pair, None
+            entry = SelectiveTeacherEntry(
+                source_u8=source_u8,
+                pass1_u8=pass1_u8,
+                global_palette=global_pal,
+                visible_u8=visible_u8,
+                target_palette_f32=target_pal,
+                gaps=gaps,
+                openings=openings,
+                arc_gaps=arc_gaps,
+                clean_arcs=clean_arcs,
+                line_tips=line_tips,
+                refine_mode=refine_mode,
+                is_clean_source=is_clean_source,
+            )
+            return pair, entry
 
     def populate_all(
         self,
@@ -718,16 +995,38 @@ class Pass1TeacherCache:
         amp_dtype: torch.dtype | None = None,
     ) -> None:
         """Populate full-canvas Pass-1 outputs for all training works, then offload teacher."""
-        if not self.image_paths:
+        n_total = len(self.image_paths)
+        if n_total == 0:
             return
+        self._entries.clear()
+        self._selective_entries.clear()
+        self._stroke_stats.clear()
+        self._shard_cursor = 0
+        self._refresh_count = 0
+        self._work_seeds = [0] * n_total
+        self._work_rng_states = [{} for _ in range(n_total)]
+        self._work_generations = [0] * n_total
+
         self.teacher.to(device).eval()
         try:
-            for done, path in enumerate(self.image_paths, 1):
-                pair, entry = self._render_one(path, device, amp_dtype)
+            for idx, path in enumerate(self.image_paths):
+                bit_before = copy.deepcopy(self._rng.bit_generator.state)
+                w_seed = _derive_isolated_seed(bit_before)
+                pair, entry = self._render_one(
+                    path,
+                    device,
+                    amp_dtype,
+                    render_seed=w_seed,
+                    work_bit_state=bit_before,
+                    advance_self_rng=True,
+                )
                 self._entries[path] = pair
                 if entry is not None:
                     self._selective_entries[path] = entry
-                report_progress("cache", done, len(self.image_paths))
+                self._work_seeds[idx] = w_seed
+                self._work_rng_states[idx] = bit_before
+                self._work_generations[idx] = 1
+                report_progress("cache", idx + 1, n_total)
         finally:
             self.teacher.to("cpu")
             if device.type == "cuda":
@@ -744,18 +1043,35 @@ class Pass1TeacherCache:
         n_total = len(self.image_paths)
         if n_total == 0 or fraction <= 0.0:
             return 0
+        if len(self._work_seeds) != n_total or len(self._work_rng_states) != n_total:
+            self._work_seeds = [0] * n_total
+            self._work_rng_states = [{} for _ in range(n_total)]
+            self._work_generations = [0] * n_total
         count = max(1, min(n_total, int(round(n_total * fraction))))
         indices = [(self._shard_cursor + offset) % n_total for offset in range(count)]
         self._shard_cursor = (self._shard_cursor + count) % n_total
+        self._refresh_count += 1
 
         self.teacher.to(device).eval()
         try:
             for done, idx in enumerate(indices, 1):
                 path = self.image_paths[idx]
-                pair, entry = self._render_one(path, device, amp_dtype)
+                bit_before = copy.deepcopy(self._rng.bit_generator.state)
+                w_seed = _derive_isolated_seed(bit_before)
+                pair, entry = self._render_one(
+                    path,
+                    device,
+                    amp_dtype,
+                    render_seed=w_seed,
+                    work_bit_state=bit_before,
+                    advance_self_rng=True,
+                )
                 self._entries[path] = pair
                 if entry is not None:
                     self._selective_entries[path] = entry
+                self._work_seeds[idx] = w_seed
+                self._work_rng_states[idx] = bit_before
+                self._work_generations[idx] = int(self._work_generations[idx]) + 1
                 report_progress("refresh", done, count)
         finally:
             self.teacher.to("cpu")
