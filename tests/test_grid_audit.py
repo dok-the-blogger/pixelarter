@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from pixelarter.data.corpus import load_manifest_paths, merge_corpora
 from pixelarter.data.grid_audit import audit_corpus_paths, audit_native_1x_grid
@@ -39,14 +40,23 @@ def _fractional_nn_upscale(src: np.ndarray, dst_h: int, dst_w: int) -> np.ndarra
     return src[np.ix_(ys, xs)]
 
 
-def _save_grid(path: Path, grid: np.ndarray, palette: list[str] = PALETTE_6) -> Path:
+def _binary_icon() -> np.ndarray:
+    grid = np.zeros((32, 32), dtype=np.int32)
+    grid[6:26, 12:15] = 1
+    grid[12:15, 6:26] = 1
+    return grid
+
+
+def _save_grid(
+    path: Path, grid: np.ndarray, palette: list[str] = PALETTE_6, *, palette_id: str | None = None
+) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     img = PixelArtImage(
         width=int(grid.shape[1]),
         height=int(grid.shape[0]),
-        palette_mode="embedded",
-        palette_id=None,
-        palette=palette,
+        palette_mode="builtin" if palette_id else "embedded",
+        palette_id=palette_id,
+        palette=None if palette_id else palette,
         transparent_index=None,
         indices=grid,
     )
@@ -61,12 +71,27 @@ def test_audit_allows_native_1x_pixelart_and_binary_icons() -> None:
     assert res.reasons == ()
 
     # Binary 2-color icon with thick 3px strokes must not be falsely flagged
-    binary = np.zeros((32, 32), dtype=np.int32)
-    binary[6:26, 12:15] = 1
-    binary[12:15, 6:26] = 1
-    res_bin = audit_native_1x_grid(binary, palette_size=2)
-    assert res_bin.is_native_1x is True
-    assert res_bin.reasons == ()
+    for palette_size in (2, 6):
+        res_bin = audit_native_1x_grid(_binary_icon(), palette_size)
+        assert res_bin.is_native_1x is True
+        assert res_bin.reasons == ()
+        assert res_bin.palette_size == palette_size
+
+
+def test_low_color_art_with_transparency() -> None:
+    icon = _binary_icon()
+    icon[6:12, 12:15] = 2
+    icon[15:26, 12:15] = 3
+    result = audit_native_1x_grid(icon, palette_size=16, transparent_index=0)
+    assert result.is_native_1x
+    assert result.reasons == ()
+
+    enlarged = icon.repeat(9, axis=0).repeat(9, axis=1)
+    result = audit_native_1x_grid(enlarged, palette_size=16, transparent_index=0)
+    assert "exact_9x_upscale" in result.reasons
+
+    solid = np.zeros((36, 36), dtype=np.int32)
+    assert audit_native_1x_grid(solid, palette_size=16).is_native_1x
 
 
 def test_audit_rejects_fractional_nearest_neighbor_upscale() -> None:
@@ -85,6 +110,23 @@ def test_audit_rejects_exact_2x_integer_upscale() -> None:
     res = audit_native_1x_grid(upscaled, len(PALETTE_6))
     assert res.is_native_1x is False
     assert "exact_2x_upscale" in res.reasons
+
+
+@pytest.mark.parametrize("scale", [3, 9, 17])
+def test_audit_recognizes_exact_integer_blocks_of_any_size(scale: int) -> None:
+    source = np.indices((16, 19)).sum(axis=0) % 4
+    result = audit_native_1x_grid(source.repeat(scale, 0).repeat(scale, 1), palette_size=4)
+    assert not result.is_native_1x
+    assert f"exact_{scale}x_upscale" in result.reasons
+    assert "non_integer_upscale" not in result.reasons
+
+
+def test_one_off_grid_pixel_breaks_exact_integer_blocks() -> None:
+    source = np.indices((16, 16)).sum(axis=0) % 4
+    grid = source.repeat(9, 0).repeat(9, 1)
+    grid[1, 1] = 1
+    result = audit_native_1x_grid(grid, palette_size=4)
+    assert not any(reason.startswith("exact_") for reason in result.reasons)
 
 
 def test_audit_rejects_scanline_doubled_1x2_even_with_1x_hud_overlay() -> None:
@@ -158,3 +200,16 @@ def test_cli_corpus_audit_strict_exit_codes_and_json(tmp_path: Path) -> None:
     # Also verify audit_corpus_paths directly
     direct = audit_corpus_paths([good_dir, bad_dir])
     assert direct["flagged_count"] == 1
+
+
+def test_corpus_filter_keeps_builtin_icon_and_drops_9x_upscale(tmp_path: Path) -> None:
+    icon = _save_grid(tmp_path / "icon.pixelart", _binary_icon(), palette_id="pxa-16-v1")
+    source = np.indices((16, 16)).sum(axis=0) % 4
+    enlarged = _save_grid(tmp_path / "enlarged.pixelart", source.repeat(9, 0).repeat(9, 1))
+    audit = audit_corpus_paths([icon, enlarged])
+    assert [work["work_id"] for work in audit["flagged"]] == ["enlarged"]
+
+    manifest = tmp_path / "clean.jsonl"
+    report = merge_corpora(include_paths=[icon, enlarged], output_manifest=manifest, filter_non_1x=True)
+    assert load_manifest_paths(manifest) == [icon]
+    assert [work["work_id"] for work in report.dropped_non_1x_works] == ["enlarged"]
