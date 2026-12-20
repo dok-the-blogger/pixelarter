@@ -63,6 +63,7 @@ class ModelConfig:
     num_blocks: int = 6
     curve_context_blocks: int | None = None
     film_conditioning: bool | None = None
+    gradient_checkpointing: bool | Literal["partial"] | None = None
 
     def __post_init__(self):
         if self.name not in (
@@ -92,6 +93,16 @@ class ModelConfig:
             raise ValueError(
                 f"model.film_conditioning must be a bool or None, got {self.film_conditioning!r}"
             )
+        if self.gradient_checkpointing is not None:
+            if self.name != "selective_multiscale_refiner_cnn":
+                raise ValueError("model.gradient_checkpointing requires a selective refiner")
+            if (
+                type(self.gradient_checkpointing) is not bool
+                and self.gradient_checkpointing != "partial"
+            ):
+                raise ValueError(
+                    "model.gradient_checkpointing must be true, false, partial or null"
+                )
 
 
 def _validate_cosine_schedule(training: "TrainingConfig") -> None:

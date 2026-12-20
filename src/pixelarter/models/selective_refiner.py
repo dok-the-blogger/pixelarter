@@ -23,6 +23,7 @@ and optional `visible_mask` — never ground truth or target palette — and app
 from __future__ import annotations
 
 from collections import deque
+from typing import Literal
 
 import numpy as np
 import torch
@@ -316,7 +317,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         curve_context_blocks: int | None = None,
         film_conditioning: bool | None = None,
         default_refine_mode: float = 0.0,
-        gradient_checkpointing: bool | None = None,
+        gradient_checkpointing: bool | Literal["partial"] | None = None,
     ):
         super().__init__()
         if num_blocks < 2:
@@ -347,6 +348,13 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         self.palette_size = palette_size
         self.curve_context_blocks = resolved_curve_blocks
         self.uses_film_conditioning = resolved_film
+        if (
+            gradient_checkpointing is not None
+            and type(gradient_checkpointing) is not bool
+            and gradient_checkpointing != "partial"
+        ):
+            raise ValueError("gradient_checkpointing must be True, False, 'partial' or None")
+        self.partial_checkpointing = gradient_checkpointing == "partial"
         self.gradient_checkpointing = (
             (num_blocks >= 24) if gradient_checkpointing is None else bool(gradient_checkpointing)
         )
@@ -565,7 +573,14 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                         out = curve_blocks[hook_map[b_pos]](out)
                 return out
 
-            feat = checkpoint(_chunk_fn, feat, use_reentrant=False) if use_ckpt else _chunk_fn(feat)
+            # Keep ordinary trunk chunks eager in partial mode. The high-memory curve
+            # chunks, axial context and multi-scale pyramid still recompute in backward.
+            recompute = use_ckpt and (
+                not self.partial_checkpointing or any(start < pos <= end for pos in hook_map)
+            )
+            feat = (
+                checkpoint(_chunk_fn, feat, use_reentrant=False) if recompute else _chunk_fn(feat)
+            )
         return feat
 
     def _run_multiscale_pyramid(self, feat: torch.Tensor) -> torch.Tensor:
