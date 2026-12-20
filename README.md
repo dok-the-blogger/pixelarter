@@ -18,6 +18,10 @@
 
 [Curator in Pixelarter Lab](docs/curator.md) can collect new pixel art daily, check duplicates and protected sets, compare restoration opportunities across sources and present 24 candidates for review. Approved works with documented provenance can enter the training draft even if the artist is unknown. Independent evaluation requires verified authorship. It runs locally on CPU.
 
+## Training hardware
+
+The [offline GPU planner](docs/gpu-planner.md) compares Stage 9 configurations against memory, time and cost limits using previous runs and a local model graph.
+
 ## Project Setup
 
 The project uses a standard `pyproject.toml` setup.

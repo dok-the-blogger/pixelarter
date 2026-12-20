@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Pixelarter · Выбор GPU</title>
+<style>{{style.css}}</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
+    <path fill="currentColor" fill-rule="evenodd" d="M0 0H24V6H30V18H24V24H12V30H0ZM12 6V18H18V6Z"/>
+  </svg>Pixelarter <span>Lab</span></div>
+  <div class="stamp">RunPod Secure <span id="stamp"></span></div>
+</header>
+<main>
+  <div class="title"><h1>Выбор GPU для обучения</h1><button id="reset">Сбросить</button></div>
+  <section class="control">
+    <div class="inputs">
+      <label>Архитектура<select id="profile"></select></label>
+      <label>Эпохи<input id="epochs" type="number" min="1" max="10000"></label>
+      <label>Срок, ч<input id="deadline" type="number" min="0.01" step="any"></label>
+      <label>Бюджет, $<input id="budget" type="number" min="0.01" step="any"></label>
+      <label>Приоритет<select id="goal"><option value="cost">Дешевле</option><option value="speed">Быстрее</option></select></label>
+    </div>
+    <div class="sub" id="shape"></div>
+    <details id="settings">
+      <summary>Параметры расчёта и тарифы</summary>
+      <div class="inputs more">
+        <label>Пересчёт<select id="mode"><option value="auto">Автовыбор</option><option value="full">Полный</option><option value="partial">Частичный</option><option value="off">Отключён</option></select></label>
+        <label>Сверх тензоров, ГиБ<input id="extraGiB" type="number" min="0" step="any" value="10"></label>
+        <label>Разовые затраты, с<input id="fixedSeconds" type="number" min="0" step="any"></label>
+        <label>Доп. время на эпоху, с<input id="overhead" type="number" min="0" step="any"></label>
+        <label>Диск, $/ч<input id="disk" type="number" min="0" step="any"></label>
+        <label>Фикс. резерв, $<input id="fixedUSD" type="number" min="0" step="any"></label>
+      </div>
+      <div class="inputs more" id="manual">
+        <label>Базовая карта<select id="baseGpu"></select></label>
+        <label>Базовый пересчёт<select id="baseMode"><option value="full">Полный</option><option value="partial">Частичный</option><option value="off">Отключён</option></select></label>
+        <label>Вычисления, с/эпоху<input id="epochSeconds" type="number" min="0.001" step="any" placeholder="Введите время"></label>
+      </div>
+      <p id="evidence" class="sub"></p>
+      <details>
+        <summary>Добавить архитектуру</summary>
+        <p class="sub">Загрузите JSON из profile_refiner.py. Если у новой модели нет истории, расчёт возьмёт ближайший по объёму работы профиль Stage 9. Проверьте дополнительные затраты и лимиты. Сброс удалит добавленные профили.</p>
+        <input type="file" id="newProfile" accept="application/json,.json" aria-label="Профиль архитектуры">
+      </details>
+      <details>
+        <summary>Изменить цены или загрузить снимок предложений</summary>
+        <p class="sub">Введите стоимость GPU в долларах за час. Пустое поле исключает карту. Можно загрузить JSON из compute_offers для RunPod Secure. Файл читается только на этом устройстве.</p>
+        <input type="file" id="quotes" accept="application/json,.json" aria-label="Снимок предложений">
+        <div class="inputs more" id="rates"></div>
+      </details>
+    </details>
+  </section>
+  <div class="tools">
+    <label class="check"><input type="checkbox" id="supportedOnly">Только GPU контроллера DOK</label>
+    <label class="inline">Запас по времени<select id="slowdown"><option value="0">Без поправки</option><option value="10">На 10% дольше</option><option value="20">На 20% дольше</option><option value="40">На 40% дольше</option></select></label>
+  </div>
+  <div id="error" role="alert" hidden></div>
+  <div id="results">
+    <section id="summary" aria-live="polite"></section>
+    <div class="section-title"><h2>Сравнение карт</h2>
+      <label class="check"><input type="checkbox" id="allModes">Все режимы</label>
+      <label class="check"><input type="checkbox" id="fitsOnly">В пределах лимитов</label>
+    </div>
+    <div class="table">
+      <table>
+        <thead><tr><th>GPU · ГБ</th><th>Пересчёт</th><th>$/ч</th><th>Срок</th><th>План, $</th><th>с/шаг</th><th>Порог¹</th><th>Условия</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p class="sub" id="caption"></p>
+    <section id="detail"></section>
+  </div>
+  <details class="method">
+    <summary>Как читать расчёт</summary>
+    <p>Выбирается одна карта для нового прогона. Срок отсчитывается от начала аренды и включает подготовку, обучение, дополнительные затраты на эпоху и закрытие. Очередь до аренды и передача готовой копии на выключенный ПК в него не входят.</p>
+    <p>Столбец «План» включает стоимость GPU за всё время аренды, ставку диска и фиксированный резерв. Сумма округлена вверх до цента. Фактическое списание зависит от длительности и тарифа при запуске. Порог — время вычислений на шаг, при котором весь запуск стоит столько же, сколько базовый.</p>
+    <p>В режиме «Полный» тренер повторяет вычисления всех сегментов основного пути. В режиме «Частичный» пересчитывает только сегменты с блоками кривых, осевой контекст и пирамиду. Режим «Отключён» хранит промежуточные значения. Сохранение весов на диск работает независимо.</p>
+    <p>Объём сохранённых тензоров рассчитан по графу BF16 в PyTorch. Добавленный запас покрывает параметры, градиенты, Adam, временные буферы и фрагментацию лишь приблизительно. Реальный пик CUDA зависит от карты и версии библиотек.</p>
+    <p>Для каждой операции берётся большее из двух времён — арифметика при пиковой плотной BF16 и передача логических байтов при паспортной пропускной способности памяти. Отношение таких сумм масштабирует длительность базовой эпохи. Это сценарий с одинаковой эффективностью. Кэш GPU, загрузчик, функции потерь, оптимизатор, лимиты мощности и особенности CUDA могут заметно сдвинуть результат. Поправка на замедление действует только на прогнозируемые вычисления.</p>
+    <p>Цены относятся к снимку рынка. Список DOK проверяет только модель карты. Новая конфигурация требует отдельного манифеста и подтверждения. Подборщик не арендует оборудование, не изменяет обучение и не отправляет данные.</p>
+    <p id="sources"></p>
+  </details>
+</main>
+<script type="application/json" id="data">{{data}}</script>
+<script>{{planner.js}}</script>
+<script>{{ui.js}}</script>
+</body>
+</html>
