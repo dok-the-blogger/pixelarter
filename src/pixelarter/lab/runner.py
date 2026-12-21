@@ -106,11 +106,17 @@ def _load_torch_model(entry: ModelEntry, device: str) -> torch.nn.Module:
         if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint
         else checkpoint
     )
+    has_region_ctx = (
+        entry.architecture == "selective_multiscale_refiner_cnn"
+        and isinstance(state, dict)
+        and any(k.startswith("region_attn.") for k in state)
+    )
     network = build_model(
         ModelConfig(
             name=entry.architecture,
             base_channels=entry.base_channels,
             num_blocks=entry.num_blocks,
+            region_aware_context=True if has_region_ctx else None,
         )
     )
     network.load_state_dict(state, strict=True)
