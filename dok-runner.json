@@ -1,0 +1,89 @@
+{
+  "schema_version": "dok_model_runner/v1",
+  "project": "pixelarter",
+  "entrypoint": ["python", "-m", "pixelarter.dok_runner"],
+  "actions": {
+    "preflight": {
+      "args": ["preflight"],
+      "description": "Deterministic CPU/CUDA dry-run measuring parameter count, FP32 weights_only bytes, VRAM/step profile, and optional bit-exact resume check.",
+      "requires_gpu": false
+    },
+    "train": {
+      "args": ["train"],
+      "description": "Execute Stage 9E/10 training from DOK_JOB_SPEC_FILE with fail-closed config/input SHA-256 verification and lockstep DOK_JOB_CONTROL_DIR support.",
+      "requires_gpu": true
+    },
+    "eval": {
+      "args": ["eval"],
+      "description": "Produce compact eval_scorecard.json across calib43, quasi, art, strokes-v1, and wild slices with reproducibility metadata and report_bundle manifest.",
+      "requires_gpu": false
+    },
+    "export_split_manifest": {
+      "args": ["export_split_manifest"],
+      "description": "Export Curator or dataset directory items into split_manifest.json ready for DOK Models models_dataset_register.",
+      "requires_gpu": false
+    }
+  },
+  "input_slots": {
+    "train_dataset": {
+      "kind": "dataset",
+      "required": false,
+      "description": "Training dataset directory or manifest path."
+    },
+    "eval_dataset": {
+      "kind": "dataset",
+      "required": false,
+      "description": "Evaluation suite or Lab directory."
+    },
+    "teacher": {
+      "kind": "weights",
+      "required": false,
+      "description": "Frozen Pass-1 teacher checkpoint (.pth)."
+    },
+    "init": {
+      "kind": "weights",
+      "required": false,
+      "description": "Warm-start initialization weights (.pth)."
+    },
+    "resume_state": {
+      "kind": "resume_state",
+      "required": false,
+      "description": "Continuation optimizer/scheduler/RNG state sidecar (.pt)."
+    }
+  },
+  "output_artifacts": {
+    "preflight_receipt": {
+      "path": "preflight_receipt.json",
+      "kind": "json",
+      "schema": "dok_preflight_receipt/v1",
+      "description": "Dry-run measurements and resume verification receipt."
+    },
+    "eval_scorecard": {
+      "path": "eval_scorecard.json",
+      "kind": "json",
+      "schema": "dok_eval_scorecard/v1",
+      "description": "Compact evaluation metrics, declarative gates, and reproducibility metadata."
+    },
+    "generations": {
+      "path": "generations/",
+      "kind": "directory",
+      "description": "Per-epoch weights, resume sidecars, and epoch_XXXX_receipt.json files."
+    },
+    "milestones": {
+      "path": "milestones/",
+      "kind": "directory",
+      "description": "Milestone checkpoint snapshots."
+    },
+    "report_bundle": {
+      "path": "report_bundle/",
+      "kind": "directory",
+      "description": "Optional full visual Lab HTML/digest assets referenced by eval_scorecard.json."
+    }
+  },
+  "env_contract": {
+    "job_spec_file": "DOK_JOB_SPEC_FILE",
+    "control_dir": "DOK_JOB_CONTROL_DIR",
+    "out_dir": "DOK_JOB_OUT_DIR",
+    "legacy_ack_dir": "PIXELARTER_EPOCH_ACK_DIR"
+  }
+}

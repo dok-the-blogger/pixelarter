@@ -1,0 +1,326 @@
+"""Unit and integration CPU tests for Pixelarter's dok_model_runner/v1 adapter."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from pixelarter.dok_runner import (
+    CONTROL_DIR_ENV,
+    JOB_SPEC_ENV,
+    OUT_DIR_ENV,
+    build_eval_scorecard,
+    export_split_manifest,
+    main,
+    run_preflight,
+    run_train_from_job_spec,
+    sha256_file,
+    validate_job_spec_files,
+)
+from pixelarter.training.loop import _resolve_ack_dir, _wait_for_epoch_ack
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _write_tiny_config(path: Path, save_dir: Path) -> Path:
+    cfg = {
+        "model": {
+            "name": "residual_cnn",
+            "in_channels": 3,
+            "out_channels": 3,
+            "base_channels": 8,
+            "num_blocks": 1,
+            "head_type": "rgb",
+        },
+        "dataset": {
+            "data_dir": str(save_dir / "data"),
+            "input_size": 16,
+            "target_size": 16,
+        },
+        "dataloader": {
+            "batch_size": 2,
+            "num_workers": 0,
+        },
+        "training": {
+            "epochs": 2,
+            "lr": 1e-4,
+            "save_dir": str(save_dir),
+            "device": "cpu",
+        },
+    }
+    path.write_text(yaml.safe_dump(cfg, sort_keys=True), encoding="utf-8")
+    return path
+
+
+def test_dok_runner_manifest_contract() -> None:
+    manifest_path = REPO_ROOT / "dok-runner.json"
+    assert manifest_path.is_file()
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert data["schema_version"] == "dok_model_runner/v1"
+    assert data["project"] == "pixelarter"
+    assert data["entrypoint"] == ["python", "-m", "pixelarter.dok_runner"]
+    assert set(data["actions"].keys()) == {"preflight", "train", "eval", "export_split_manifest"}
+    assert {"train_dataset", "eval_dataset", "teacher", "init", "resume_state"}.issubset(
+        data["input_slots"].keys()
+    )
+    assert {
+        "preflight_receipt",
+        "eval_scorecard",
+        "generations",
+        "milestones",
+        "report_bundle",
+    }.issubset(data["output_artifacts"].keys())
+
+
+def test_preflight_writes_valid_receipt_and_verifies_resume(tmp_path: Path) -> None:
+    cfg_path = _write_tiny_config(tmp_path / "tiny.yaml", tmp_path / "run")
+    out_dir = tmp_path / "out"
+    receipt = run_preflight(config_path=cfg_path, out_dir=out_dir, device="cpu", verify_resume=True)
+
+    receipt_file = out_dir / "preflight_receipt.json"
+    assert receipt_file.is_file()
+    assert receipt["schema_version"] == "dok_preflight_receipt/v1"
+    assert receipt["config_sha256"] == sha256_file(cfg_path)
+    assert receipt["parameter_count"] > 0
+    assert receipt["expected_artifact_bytes"] > 0
+    assert receipt["resume_verified"] is True
+    assert receipt["resume_max_abs_diff"] == 0.0
+    assert receipt["gpu_profile"]["vram_peak_mib"] == 0.0
+    assert receipt["gpu_profile"]["unit_seconds"] >= 0.0
+
+
+def test_job_spec_allow_and_deny_sha256_verification(tmp_path: Path) -> None:
+    cfg_path = _write_tiny_config(tmp_path / "stage10.yaml", tmp_path / "run")
+    teacher_path = tmp_path / "teacher.pth"
+    teacher_path.write_bytes(b"fake-teacher-weights")
+    init_path = tmp_path / "init.pth"
+    init_path.write_bytes(b"fake-init-weights")
+
+    good_spec = {
+        "schema_version": "dok_job_spec/v1",
+        "preflight_id": "pf-001",
+        "project": "pixelarter",
+        "action": "train",
+        "code_repo": "dok-the-blogger/pixelarter",
+        "code_sha": "0c4bcdb3",
+        "config_path": str(cfg_path),
+        "config_sha256": sha256_file(cfg_path),
+        "max_train_seconds": 120.0,
+        "inputs": {
+            "teacher": {
+                "kind": "model",
+                "ref_id": "m-teacher",
+                "path": str(teacher_path),
+                "sha256": sha256_file(teacher_path),
+            },
+            "init": {
+                "kind": "model",
+                "ref_id": "m-init",
+                "path": str(init_path),
+                "sha256": sha256_file(init_path),
+            },
+        },
+    }
+
+    # ALLOW: matching config_sha256 & input sha256
+    assert validate_job_spec_files(good_spec) == cfg_path
+
+    # DENY: mismatched config_sha256
+    bad_cfg_spec = {**good_spec, "config_sha256": "0" * 64}
+    with pytest.raises(ValueError, match="config_sha256 mismatch"):
+        validate_job_spec_files(bad_cfg_spec)
+
+    # DENY: mismatched input slot sha256
+    bad_input_spec = {
+        **good_spec,
+        "inputs": {
+            **good_spec["inputs"],
+            "teacher": {**good_spec["inputs"]["teacher"], "sha256": "f" * 64},
+        },
+    }
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        validate_job_spec_files(bad_input_spec)
+
+
+def test_train_from_job_spec_env_and_control_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_path = _write_tiny_config(tmp_path / "stage10.yaml", tmp_path / "orig_run")
+    teacher_path = tmp_path / "teacher.pth"
+    teacher_path.write_bytes(b"teacher-bytes")
+    out_dir = tmp_path / "dok_out"
+    control_dir = tmp_path / "dok_ctrl"
+
+    spec = {
+        "schema_version": "dok_job_spec/v1",
+        "preflight_id": "pf-train-1",
+        "project": "pixelarter",
+        "action": "train",
+        "code_repo": "dok-the-blogger/pixelarter",
+        "code_sha": "0c4bcdb3",
+        "config_path": str(cfg_path),
+        "config_sha256": sha256_file(cfg_path),
+        "max_train_seconds": 300.0,
+        "inputs": {
+            "teacher": {
+                "kind": "model",
+                "ref_id": "m-teacher",
+                "path": str(teacher_path),
+                "sha256": sha256_file(teacher_path),
+            }
+        },
+    }
+    spec_file = tmp_path / "job_spec.json"
+    spec_file.write_text(json.dumps(spec), encoding="utf-8")
+
+    captured: dict = {}
+
+    def fake_train(config, **kwargs):
+        captured["save_dir"] = config.training.save_dir
+        captured["teacher_from"] = kwargs.get("teacher_from")
+        captured["max_train_seconds"] = kwargs.get("max_train_seconds")
+        captured["resolved_ack_dir"] = _resolve_ack_dir()
+
+    monkeypatch.delenv("PIXELARTER_EPOCH_ACK_DIR", raising=False)
+    monkeypatch.setenv(JOB_SPEC_ENV, str(spec_file))
+    monkeypatch.setenv(OUT_DIR_ENV, str(out_dir))
+    monkeypatch.setenv(CONTROL_DIR_ENV, str(control_dir))
+
+    res = run_train_from_job_spec(
+        job_spec_path=spec_file,
+        out_dir=out_dir,
+        control_dir=control_dir,
+        train_fn=fake_train,
+    )
+    assert res["status"] == "completed"
+    assert Path(captured["save_dir"]) == out_dir
+    assert captured["teacher_from"] == teacher_path
+    assert captured["max_train_seconds"] == 300.0
+    assert captured["resolved_ack_dir"] == control_dir
+
+    # Verify universal ack_XXXX.json lockstep file works in _wait_for_epoch_ack
+    (control_dir / "ack_0001.json").write_text(
+        json.dumps({"epochs_completed": 1, "model_file_sha256": "abc123"}),
+        encoding="utf-8",
+    )
+    _wait_for_epoch_ack(
+        ack_dir=control_dir,
+        save_dir=out_dir,
+        epochs_completed=1,
+        expected_model_sha256="abc123",
+        sigterm_received=lambda: False,
+    )
+
+    # Verify stop.json also unblocks _wait_for_epoch_ack cleanly
+    (control_dir / "stop.json").write_text(
+        json.dumps({"stop": True, "reason": "budget_reached"}),
+        encoding="utf-8",
+    )
+    _wait_for_epoch_ack(
+        ack_dir=control_dir,
+        save_dir=out_dir,
+        epochs_completed=2,
+        expected_model_sha256="never-acked",
+        sigterm_received=lambda: False,
+    )
+
+
+def test_eval_scorecard_compact_excludes_lab_data_js(tmp_path: Path) -> None:
+    lab_dir = tmp_path / "lab"
+    lab_dir.mkdir()
+    (lab_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    (lab_dir / "lab-data.js").write_text("window.LAB_DATA={};", encoding="utf-8")
+    (lab_dir / "ai_digest.json").write_text(
+        json.dumps(
+            {
+                "calib43": {"restoration": 0.91, "preservation": 0.98},
+                "quasi": {"restoration": 0.87},
+                "art": {"boundary_f1": 0.93},
+                "strokes-v1": {"join_rate": 0.02},
+                "wild": {"idempotency_l1": 0.004},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "eval_out"
+    scorecard = build_eval_scorecard(
+        out_dir=out_dir,
+        model_id="m-stage10",
+        model_alias="stage10-e24",
+        eval_dataset_id="ds-calib43",
+        lab_dir=lab_dir,
+        gates_spec=[
+            {"metric": "calib43.restoration", "op": ">=", "threshold": 0.85},
+            {"metric": "strokes-v1.join_rate", "op": "<=", "threshold": 0.05},
+        ],
+        device="cpu",
+        batch_size=16,
+        precision="fp32",
+        code_sha="0c4bcdb3",
+    )
+    assert (out_dir / "eval_scorecard.json").is_file()
+    assert scorecard["schema_version"] == "dok_eval_scorecard/v1"
+    assert "lab-data.js" not in scorecard["report_bundle_files"]
+    assert "index.html" in scorecard["report_bundle_files"]
+    assert all(g["passed"] for g in scorecard["gates"])
+    assert scorecard["reproducibility"]["code_sha"] == "0c4bcdb3"
+    assert scorecard["metrics"]["calib43.restoration"] == pytest.approx(0.91)
+
+
+def test_export_split_manifest_from_curator_jsonl_and_cli(tmp_path: Path) -> None:
+    art_dir = tmp_path / "works"
+    art_dir.mkdir()
+    img_a = art_dir / "hero.pixelart"
+    img_a.write_bytes(b"pixelart-binary-a")
+    jsonl = art_dir / "manifest.jsonl"
+    jsonl.write_text(
+        json.dumps(
+            {
+                "path": "hero.pixelart",
+                "artist": "crasher",
+                "source_group": "game:turrican",
+                "dhash": "ff00aa11",
+                "pool": "train_v5",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    out_file = tmp_path / "split_manifest.json"
+    manifest = export_split_manifest(
+        source=jsonl,
+        name="train-v5",
+        split_role="train",
+        out_path=out_file,
+    )
+    assert out_file.is_file()
+    assert manifest["schema_version"] == "dok_split_manifest/v1"
+    assert len(manifest["items"]) == 1
+    item = manifest["items"][0]
+    assert item["item_hash"] == sha256_file(img_a)
+    assert item["author_id"] == "crasher"
+    assert item["group_id"] == "game:turrican"
+    assert item["perceptual_hash"] == "ff00aa11"
+    assert item["source_dataset"] == "train_v5"
+
+    # Also test CLI entrypoint
+    cli_out = tmp_path / "cli_split.json"
+    rc = main(
+        [
+            "export_split_manifest",
+            "--source",
+            str(jsonl),
+            "--name",
+            "blind-9b",
+            "--split-role",
+            "blind_reserve",
+            "--out",
+            str(cli_out),
+        ]
+    )
+    assert rc == 0
+    cli_data = json.loads(cli_out.read_text(encoding="utf-8"))
+    assert cli_data["isolation_mode"] == "blind_locked"
