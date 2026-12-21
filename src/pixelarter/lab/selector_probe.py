@@ -49,7 +49,7 @@ from pixelarter.lab.stage9_diagnostics import LENGTHS as LONG_GAP_LENGTHS
 from pixelarter.lab.stage9_diagnostics import openings, score_gaps, score_openings
 from pixelarter.lab.strokes import VERSION as STROKES_VERSION
 from pixelarter.lab.strokes import fingerprinted_inputs
-from pixelarter.models.selective_refiner import hysteresis_gate_mask
+from pixelarter.models.selective_refiner import filter_unbacked_bridges, hysteresis_gate_mask
 
 DEFAULT_THRESHOLDS = (0.0, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5)
 _PROB_BUCKETS = (
@@ -78,6 +78,7 @@ class _HysteresisSpec:
     low: float
     connectivity: int = 8
     max_component_pixels: int | None = None
+    bridge_guard_delta: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -88,7 +89,38 @@ class _HysteresisSpec:
         }
         if self.max_component_pixels is not None:
             payload["max_component_pixels"] = self.max_component_pixels
+        if self.bridge_guard_delta is not None:
+            payload["bridge_guard_delta"] = self.bridge_guard_delta
         return payload
+
+
+def _apply_hysteresis_spec(
+    spec: _HysteresisSpec,
+    prob: np.ndarray,
+    vis: np.ndarray,
+    f_raw: np.ndarray,
+    prop: np.ndarray,
+    source_rgb: np.ndarray,
+) -> np.ndarray:
+    active = hysteresis_gate_mask(
+        prob,
+        vis,
+        spec.low,
+        spec.high,
+        connectivity=spec.connectivity,
+        max_component_pixels=spec.max_component_pixels,
+    )
+    if spec.bridge_guard_delta is not None and spec.bridge_guard_delta > 0.0 and np.any(active):
+        active = filter_unbacked_bridges(
+            active,
+            f_raw,
+            prop,
+            source_rgb,
+            vis,
+            min_evidence_delta=spec.bridge_guard_delta,
+            connectivity=spec.connectivity,
+        )
+    return active
 
 
 def _parse_hysteresis_grid(raw_grid: list[dict[str, Any]] | None) -> list[_HysteresisSpec]:
@@ -108,7 +140,13 @@ def _parse_hysteresis_grid(raw_grid: list[dict[str, Any]] | None) -> list[_Hyste
         cap = None if raw_cap is None else int(raw_cap)
         if cap is not None and cap < 1:
             raise ValueError(f"Hysteresis max_component_pixels must be >= 1, got {cap!r}")
+        raw_bg = item.get("bridge_guard_delta")
+        bg = None if raw_bg is None else float(raw_bg)
+        if bg is not None and bg < 0.0:
+            raise ValueError(f"Hysteresis bridge_guard_delta must be >= 0, got {bg!r}")
         default_name = f"h{high:g}_l{low:g}_c{cap}" if cap is not None else f"h{high:g}_l{low:g}"
+        if bg is not None and bg > 0.0:
+            default_name = f"{default_name}_bg{bg:g}"
         name = str(item.get("name") or default_name)
         if name in seen:
             raise ValueError(f"Duplicate hysteresis_grid entry name: {name!r}")
@@ -120,6 +158,7 @@ def _parse_hysteresis_grid(raw_grid: list[dict[str, Any]] | None) -> list[_Hyste
                 low=low,
                 connectivity=conn,
                 max_component_pixels=cap,
+                bridge_guard_delta=bg,
             )
         )
     return specs
@@ -421,14 +460,7 @@ def _probe_clean_case(
     for t in acc.thresholds:
         _record_clean(acc.sweep[f"{t:g}"], (prob >= t) & vis)
     for spec in acc.hysteresis_specs:
-        active = hysteresis_gate_mask(
-            prob,
-            vis,
-            spec.low,
-            spec.high,
-            connectivity=spec.connectivity,
-            max_component_pixels=spec.max_component_pixels,
-        )
+        active = _apply_hysteresis_spec(spec, prob, vis, f_raw, prop, truth_rgb)
         _record_clean(acc.hysteresis_sweep[spec.name], active)
 
 
@@ -508,14 +540,7 @@ def _probe_gap_case(
     for t in acc.thresholds:
         _record_gap(acc.sweep[f"{t:g}"], (prob >= t) & vis)
     for spec in acc.hysteresis_specs:
-        active = hysteresis_gate_mask(
-            prob,
-            vis,
-            spec.low,
-            spec.high,
-            connectivity=spec.connectivity,
-            max_component_pixels=spec.max_component_pixels,
-        )
+        active = _apply_hysteresis_spec(spec, prob, vis, f_raw, prop, gap_rgb)
         _record_gap(acc.hysteresis_sweep[spec.name], active)
 
 
@@ -572,14 +597,7 @@ def _probe_arc_gap_case(
     for t in acc.thresholds:
         _record_arc_gap(acc.sweep[f"{t:g}"], (prob >= t) & vis)
     for spec in acc.hysteresis_specs:
-        active = hysteresis_gate_mask(
-            prob,
-            vis,
-            spec.low,
-            spec.high,
-            connectivity=spec.connectivity,
-            max_component_pixels=spec.max_component_pixels,
-        )
+        active = _apply_hysteresis_spec(spec, prob, vis, f_raw, prop, arc_rgb)
         _record_arc_gap(acc.hysteresis_sweep[spec.name], active)
 
 
@@ -656,14 +674,7 @@ def _probe_jpeg_cases(
                 f_auth,
             )
         for spec in acc.hysteresis_specs:
-            active = hysteresis_gate_mask(
-                prob,
-                vis,
-                spec.low,
-                spec.high,
-                connectivity=spec.connectivity,
-                max_component_pixels=spec.max_component_pixels,
-            )
+            active = _apply_hysteresis_spec(spec, prob, vis, f_raw, prop, case_rgb)
             _record_jpeg_mask(
                 acc.hysteresis_sweep[spec.name],
                 active,

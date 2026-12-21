@@ -61,6 +61,7 @@ class RawPredKey:
     gate_threshold: float | None = None
     gate_high_threshold: float | None = None
     gate_max_component_pixels: int | None = None
+    gate_bridge_guard_delta: float | None = None
 
     @property
     def digest(self) -> str:
@@ -87,6 +88,8 @@ class RawPredKey:
             payload["gate_high_threshold"] = round(float(self.gate_high_threshold), 6)
         if self.gate_max_component_pixels is not None:
             payload["gate_max_component_pixels"] = int(self.gate_max_component_pixels)
+        if self.gate_bridge_guard_delta is not None:
+            payload["gate_bridge_guard_delta"] = round(float(self.gate_bridge_guard_delta), 6)
         return _key_digest(payload)
 
 

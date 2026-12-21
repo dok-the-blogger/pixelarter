@@ -73,6 +73,7 @@ class ModelEntry:
     gate_threshold: float | None = None
     gate_high_threshold: float | None = None
     gate_max_component_pixels: int | None = None
+    gate_bridge_guard_delta: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -83,6 +84,7 @@ class ModelEntry:
             "gate_threshold",
             "gate_high_threshold",
             "gate_max_component_pixels",
+            "gate_bridge_guard_delta",
         ):
             if payload.get(opt_key) is None:
                 payload.pop(opt_key, None)
@@ -105,6 +107,8 @@ class ModelEntry:
         gate_hi = None if raw_gate_hi is None else float(raw_gate_hi)
         raw_gate_cap = data.get("gate_max_component_pixels")
         gate_cap = None if raw_gate_cap is None else int(raw_gate_cap)
+        raw_gate_bg = data.get("gate_bridge_guard_delta")
+        gate_bg = None if raw_gate_bg is None else float(raw_gate_bg)
         return cls(
             alias=str(data["alias"]),
             job_id=str(data["job_id"]),
@@ -131,6 +135,7 @@ class ModelEntry:
             gate_threshold=gate_th,
             gate_high_threshold=gate_hi,
             gate_max_component_pixels=gate_cap,
+            gate_bridge_guard_delta=gate_bg,
         )
 
 

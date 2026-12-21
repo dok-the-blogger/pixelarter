@@ -11,6 +11,7 @@ from pixelarter.formats.pixelart import save_pixelart
 from pixelarter.formats.png import hex_to_rgb, rgb_to_hex, unused_slot
 from pixelarter.inference.grid import DEFAULT_CELL_METHOD, sample_grid
 from pixelarter.models.pixelart import DEFAULT_PIXEL_SIZE, PixelArtImage
+from pixelarter.palette.oklab import fit_chromatic_palette
 from pixelarter.palette.projection import nearest_indices
 from pixelarter.palette.registry import get_builtin_palette
 
@@ -24,25 +25,7 @@ def _source_palette(image: Image.Image, pixels: np.ndarray, limit: int) -> np.nd
     exact = Image.fromarray(visible_rgb.reshape(-1, 1, 3)).getcolors(limit)
     if exact is not None:
         return np.array(sorted(color for _, color in exact), dtype=np.uint8)
-    colors = np.unique(pixels, axis=0)
-    if len(colors) > limit:
-        cells = pixels.astype(np.uint32)
-        bins = (cells[:, 0] // 8) * 1024 + (cells[:, 1] // 8) * 32 + cells[:, 2] // 8
-        counts = np.bincount(bins, minlength=32768)
-        used = counts > 0
-        centers = np.column_stack([
-            np.bincount(bins, weights=channel, minlength=32768)[used] / counts[used]
-            for channel in cells.T
-        ])
-        if len(centers) > limit:
-            from sklearn.cluster import KMeans
-            from threadpoolctl import threadpool_limits
-
-            # Weight frequent colors without letting a flat background dominate accents.
-            with threadpool_limits(limits=1):
-                fit = KMeans(n_clusters=limit, random_state=997, n_init=6, max_iter=200, algorithm="lloyd")
-                centers = fit.fit(centers, sample_weight=counts[used]**0.75).cluster_centers_
-        colors = np.unique(np.rint(centers).clip(0, 255).astype(np.uint8), axis=0)
+    colors = fit_chromatic_palette(pixels, limit)
     return colors[np.argsort(colors @ [0.2126, 0.7152, 0.0722], kind="stable")]
 
 

@@ -38,6 +38,7 @@ from pixelarter.lab.registry import (
 )
 from pixelarter.lab.runner import LabRunner, _jpeg_data_uri, _load_rgb, _png_data_uri
 from pixelarter.lab.wild import WILD_SUITE_SCHEMA_VERSION, sample_grid_from_source
+from pixelarter.palette.oklab import rescue_oklab_accents
 
 DEFAULT_LAB_HOST = "127.0.0.1"
 DEFAULT_LAB_PORT = 8790
@@ -129,30 +130,7 @@ def fit_wild_palette(
 
 
 def _rescue_rare_accents(cells: np.ndarray, palette: np.ndarray, limit: int) -> np.ndarray:
-    if len(palette) == 0:
-        return np.array([[0, 0, 0]], dtype=np.uint8)
-    uniq = np.unique(cells, axis=0)
-    if len(uniq) <= len(palette):
-        return palette
-    out = palette.copy()
-    max_rescues = max(1, min(4, limit // 8))
-    for _ in range(max_rescues):
-        diffs = uniq[:, None, :].astype(np.float32) - out[None, :, :].astype(np.float32)
-        dists = np.sqrt(np.sum(diffs * diffs, axis=-1))
-        min_dists = dists.min(axis=1)
-        worst_idx = int(np.argmax(min_dists))
-        if float(min_dists[worst_idx]) <= 38.0:
-            break
-        accent = uniq[worst_idx]
-        if len(out) < limit:
-            out = np.vstack([out, accent[None, :]])
-        else:
-            p_diffs = out[:, None, :].astype(np.float32) - out[None, :, :].astype(np.float32)
-            p_dists = np.sqrt(np.sum(p_diffs * p_diffs, axis=-1))
-            np.fill_diagonal(p_dists, np.inf)
-            replace_slot = int(np.argmin(p_dists.min(axis=1)))
-            out[replace_slot] = accent
-    return np.unique(out, axis=0)
+    return rescue_oklab_accents(cells, palette, limit)
 
 
 def _decode_uploaded_rgb(raw_bytes: bytes) -> tuple[np.ndarray, str]:
