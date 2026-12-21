@@ -434,35 +434,133 @@ def _parallel_openings_by_len(
     return out
 
 
+def collinear_openings(
+    rgb: np.ndarray,
+    visible: np.ndarray,
+    *,
+    lengths=(1, 2, 3, 4, 5),
+    grid: StrokeGrid | None = None,
+    min_contrast_l1: int = 28,
+    max_side_diff_l1: int = 48,
+):
+    """Yield natural collinear stroke openings across shaded or non-uniform backgrounds.
+
+    Unlike ``candidates(..., bridge=True)`` (which requires flat identical background across both
+    sides and thin degree-1 tips) and ``_boundary_openings_by_len`` (which requires asymmetric
+    two-color boundaries), this catches deliberate collinear gaps such as eyebrows, eyes, mouth
+    corners, and spaced UI/detail bars separated by skin or gradient shading.
+    """
+    clean_lengths = tuple(int(n) for n in lengths if n >= 1)
+    if not clean_lengths:
+        return
+    max_len = max(clean_lengths)
+    g = _resolve_grid(rgb, visible, grid, max_len + 2)
+    p = g.pad
+    kp, ip = g.keys_pad, g.interior_pad
+    rgb_pad = np.pad(rgb.astype(np.int16), ((p, p), (p, p), (0, 0)), mode="constant")
+    h, w = g.h, g.w
+    cy, cx = np.ogrid[p : p + h, p : p + w]
+    k_center = kp[cy, cx]
+
+    for dy, dx in _DIRECTIONS:
+        prev_ok = ip[cy - dy, cx - dx] & (kp[cy - dy, cx - dx] == k_center)
+        next_diff = kp[cy + dy, cx + dx] != k_center
+        not_solid = (kp[cy - dx, cx + dy] != k_center) | (kp[cy + dx, cx - dy] != k_center)
+        start_mask = g.interior & prev_ok & next_diff & not_solid
+        if not np.any(start_mask):
+            continue
+        yo, xo = np.nonzero(start_mask)
+        qy, qx = yo + p, xo + p
+        qk = kp[qy, qx]
+        ink_rgb = rgb_pad[qy, qx]
+
+        acc = np.ones(len(yo), dtype=bool)
+        cum: dict[int, np.ndarray] = {}
+        for i in range(1, max_len + 1):
+            iy, ix = qy + dy * i, qx + dx * i
+            ck = kp[iy, ix]
+            c_rgb = rgb_pad[iy, ix]
+            sa_k = kp[iy - dx, ix + dy]
+            sb_k = kp[iy + dx, ix - dy]
+            sa_rgb = rgb_pad[iy - dx, ix + dy]
+            sb_rgb = rgb_pad[iy + dx, ix - dy]
+            contrast_ok = np.abs(c_rgb - ink_rgb).sum(axis=1) >= min_contrast_l1
+            side_coh = (
+                np.minimum(
+                    np.abs(c_rgb - sa_rgb).sum(axis=1),
+                    np.abs(c_rgb - sb_rgb).sum(axis=1),
+                )
+                <= max_side_diff_l1
+            )
+            acc = (
+                acc
+                & ip[iy, ix]
+                & (ck != qk)
+                & (sa_k != qk)
+                & (sb_k != qk)
+                & contrast_ok
+                & side_coh
+            )
+            cum[i] = acc
+
+        for length in clean_lengths:
+            stop = length + 1
+            ny_s, nx_s = qy + dy * stop, qx + dx * stop
+            end_ok = (
+                ip[ny_s, nx_s]
+                & (kp[ny_s, nx_s] == qk)
+                & ip[ny_s + dy, nx_s + dx]
+                & (kp[ny_s + dy, nx_s + dx] == qk)
+                & (kp[ny_s - dy, nx_s - dx] != qk)
+                & ((kp[ny_s - dx, nx_s + dy] != qk) | (kp[ny_s + dx, nx_s - dy] != qk))
+            )
+            yield from _yield_strokes(yo, xo, end_ok & cum[length], dy, dx, length, "collinear")
+
+
+def _multi_openings(g: StrokeGrid, multi_lengths: tuple[int, ...]):
+    max_len = max(multi_lengths)
+    for dy, dx in _DIRECTIONS:
+        b_by_len = _boundary_openings_by_len(g, dy, dx, multi_lengths, max_len)
+        p_by_len = _parallel_openings_by_len(g, dy, dx, multi_lengths, max_len)
+        for length in multi_lengths:
+            for y, x in zip(*b_by_len.get(length, ([], [])), strict=True):
+                yield Stroke(y, x, dy, dx, length, "boundary")
+            for y, x in zip(*p_by_len.get(length, ([], [])), strict=True):
+                yield Stroke(y, x, dy, dx, length, "parallel")
+
+
 def protected_openings(
     rgb: np.ndarray,
     visible: np.ndarray,
     *,
     lengths=(1, 2, 3, 4, 5),
     grid: StrokeGrid | None = None,
+    include_collinear: bool = False,
 ):
-    """Yield natural protected openings (dotted/dashed rhythms, parallel channels, boundary voids)."""
+    """Yield natural protected openings (dotted/dashed, parallel, boundary, optional collinear)."""
     clean_lengths = tuple(int(n) for n in lengths if n >= 1)
     if not clean_lengths:
         return
-    max_step = max(clean_lengths) + 1
-    g = _resolve_grid(rgb, visible, grid, 2 * max_step + 1)
-    yield from candidates(rgb, visible, bridge=True, lengths=clean_lengths, grid=g)
-
+    g = _resolve_grid(rgb, visible, grid, 2 * (max(clean_lengths) + 1) + 1)
+    seen: set[tuple[int, int, int, int, int]] = set()
     multi_lengths = tuple(n for n in clean_lengths if n >= 2)
-    if not multi_lengths:
-        return
-    max_len = max(multi_lengths)
-    for dy, dx in _DIRECTIONS:
-        b_by_len = _boundary_openings_by_len(g, dy, dx, multi_lengths, max_len)
-        p_by_len = _parallel_openings_by_len(g, dy, dx, multi_lengths, max_len)
-        for length in multi_lengths:
-            if length in b_by_len:
-                for y, x in zip(*b_by_len[length], strict=True):
-                    yield Stroke(y, x, dy, dx, length, "boundary")
-            if length in p_by_len:
-                for y, x in zip(*p_by_len[length], strict=True):
-                    yield Stroke(y, x, dy, dx, length, "parallel")
+
+    base_streams = [candidates(rgb, visible, bridge=True, lengths=clean_lengths, grid=g)]
+    if multi_lengths:
+        base_streams.append(_multi_openings(g, multi_lengths))
+
+    for stream in base_streams:
+        for item in stream:
+            if include_collinear:
+                seen.add((item.y, item.x, item.dy, item.dx, item.length))
+            yield item
+
+    if include_collinear:
+        for item in collinear_openings(rgb, visible, lengths=clean_lengths, grid=g):
+            key = (item.y, item.x, item.dy, item.dx, item.length)
+            if key not in seen:
+                seen.add(key)
+                yield item
 
 
 def _fade(ink, background, fraction):

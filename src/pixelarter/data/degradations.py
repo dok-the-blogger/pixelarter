@@ -15,9 +15,11 @@ from .pass2_palette import (
     apply_pass2_v3_drift_and_halo,
 )
 from .pseudo_pixelart import (
+    apply_background_bleed,
     apply_pseudo_pixelart_defects,
     apply_pseudo_pixelart_v2_defects,
     apply_pseudo_pixelart_v3_defects,
+    apply_pseudo_pixelart_v4_defects,
 )
 
 _SPARSE_REPLACEMENT_PROBS = {
@@ -29,6 +31,7 @@ _SPARSE_REPLACEMENT_PROBS = {
     "unified_art_v1": 0.05,
     "unified_art_v2": 0.03,
     "unified_art_v3": 0.03,
+    "unified_art_v4": 0.03,
 }
 _RESCALE_PROBS = {
     "near_pixelart_rescale_v1": 0.30,
@@ -40,6 +43,7 @@ _RESCALE_PROBS = {
     "unified_art_v1": 0.14,
     "unified_art_v2": 0.03,
     "unified_art_v3": 0.03,
+    "unified_art_v4": 0.03,
 }
 _QUASI_GRID_SPECS: tuple[tuple[int, int], ...] = (
     (2, 2),
@@ -251,6 +255,7 @@ class DegradationPipeline:
                 "unified_art_v1",
                 "unified_art_v2",
                 "unified_art_v3",
+                "unified_art_v4",
             )
         )
 
@@ -269,6 +274,7 @@ class DegradationPipeline:
                 "unified_art_v1",
                 "unified_art_v2",
                 "unified_art_v3",
+                "unified_art_v4",
             )
         )
 
@@ -309,6 +315,7 @@ class DegradationPipeline:
                 "unified_art_v1",
                 "unified_art_v2",
                 "unified_art_v3",
+                "unified_art_v4",
             )
             and random.random() < 0.12
         ):
@@ -360,6 +367,7 @@ class DegradationPipeline:
             "unified_art_v1": self._unified_art_v1,
             "unified_art_v2": self._unified_art_v2,
             "unified_art_v3": self._unified_art_v3,
+            "unified_art_v4": self._unified_art_v4,
             "clean_weak_mix": self._clean_weak_mix,
             "restoration_v1": self._restoration_v1,
         }
@@ -695,6 +703,67 @@ class DegradationPipeline:
             self._last_refine_mode = 1.0
             return self._smooth_illustration_round_trip(img)
         if p < 0.93:
+            return self._moderate_jpeg_blur(img)
+        rng = np.random.default_rng(random.getrandbits(64))
+        if random.random() < 0.65:
+            return apply_pass2_v3_drift_and_halo(img, rng)
+        return apply_pass2_v2_craft(img, rng, protect_subtle_ramps=True)
+
+    def _apply_quasi_tail(self, pseudo: Image.Image) -> Image.Image:
+        tail = random.random()
+        if tail < 0.45:
+            return pseudo
+        if tail < 0.80:
+            return _quasi_medoid_v4(pseudo, max_jpeg_quality=95)
+        if random.random() < 0.45:
+            pseudo = pseudo.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.18, 0.42)))
+        quality = random.randint(76, 95)
+        subsampling = 2 if random.random() < 0.70 else 0
+        return _jpeg_with_phase(
+            pseudo, quality, subsampling=subsampling, phase=_sample_v3_jpeg_phase()
+        )
+
+    def _apply_background_bleed_branch(self, img: Image.Image) -> Image.Image:
+        bled = Image.fromarray(
+            apply_background_bleed(np.asarray(img.convert("RGB"))), mode="RGB"
+        )
+        if random.random() < 0.40:
+            quality = random.randint(80, 95)
+            subsampling = 2 if random.random() < 0.65 else 0
+            return _jpeg_with_phase(
+                bled, quality, subsampling=subsampling, phase=_sample_v3_jpeg_phase()
+            )
+        return bled
+
+    def _unified_art_v4(self, img: Image.Image) -> Image.Image:
+        """
+        Phase 2 / Stage 10 unified art mix extending v3 with explicit exterior background-bleed
+        degradations (both inside quasi-pixel-art craft v4, as a dedicated clean-bleed branch,
+        and on smooth-illustration round-trips):
+        - 12% clean 1x identity lock (`refine_mode=0.0`, `is_clean_identity=True`)
+        - 48% quasi-pixel-art craft v4 including background bleed (`refine_mode=0.0`)
+        - 14% smooth-brush / AA non-pixel-art round-trip + optional bleed (`refine_mode=1.0`)
+        - 10% dedicated exterior background bleed + optional mild JPEG (`refine_mode=0.0`)
+        - 10% moderate JPEG 72-95 / light blur 0.20-0.50 (`refine_mode=0.0`)
+        - 6% Pass-2 subtle palette drift / halo / craft residual (`refine_mode=0.0`)
+        """
+        p = random.random()
+        if p < 0.12:
+            self._last_clean_identity = True
+            return img
+        if p < 0.60:
+            return self._apply_quasi_tail(apply_pseudo_pixelart_v4_defects(img))
+        if p < 0.74:
+            self._last_refine_mode = 1.0
+            base = (
+                Image.fromarray(apply_background_bleed(np.asarray(img.convert("RGB"))), mode="RGB")
+                if random.random() < 0.35
+                else img
+            )
+            return self._smooth_illustration_round_trip(base)
+        if p < 0.84:
+            return self._apply_background_bleed_branch(img)
+        if p < 0.94:
             return self._moderate_jpeg_blur(img)
         rng = np.random.default_rng(random.getrandbits(64))
         if random.random() < 0.65:

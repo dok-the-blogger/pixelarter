@@ -1740,6 +1740,7 @@ def _build_selective_teacher_cache(
     )
     is_v4 = is_selective and config.training.loss == "selective_refiner_v4"
     is_v5 = is_selective and config.training.loss == "selective_refiner_v5"
+    is_v4_data = is_v5 and config.degradation.profile == "unified_art_v4"
     return Pass1TeacherCache(
         teacher,
         [],
@@ -1760,6 +1761,8 @@ def _build_selective_teacher_cache(
         stroke_long_prob=SELECTIVE_V2_STROKE_LONG_PROB if is_v2 else 0.5,
         stroke_gap_limit=SELECTIVE_V2_STROKE_GAP_LIMIT if is_v2 else 3,
         collect_protected_openings=is_v2,
+        max_protected_openings=36 if is_v4_data else 24,
+        include_collinear_openings=is_v4_data,
         arc_gap_prob=SELECTIVE_V5_ARC_GAP_PROB if is_v5 else (0.40 if is_v4 else 0.0),
         arc_gap_limit=SELECTIVE_V5_ARC_GAP_LIMIT if is_v5 else (4 if is_v4 else 0),
         arc_lengths=(1, 2, 3, 4) if is_v5 else (1, 2, 3),

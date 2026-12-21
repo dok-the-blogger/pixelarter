@@ -337,6 +337,7 @@ class DegradationConfig:
         "unified_art_v1",
         "unified_art_v2",
         "unified_art_v3",
+        "unified_art_v4",
     ] = "baseline"
 
     def __post_init__(self):
@@ -358,6 +359,7 @@ class DegradationConfig:
             "unified_art_v1",
             "unified_art_v2",
             "unified_art_v3",
+            "unified_art_v4",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 
