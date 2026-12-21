@@ -1,0 +1,58 @@
+# Stage 10 Region-Aware Pass-2 Selective Refiner over frozen Stage 8.7 F.
+# Builds on Stage 9E Ultra (`224x24`, `160 -> 64`, `4x BilateralCurveContextBlock`, `ModeFiLM`)
+# and solves the two remaining Wild error classes natively in the learned weights:
+# 1. Global 1/8x `RegionSelfAttentionBlock` (4-head MHSA + DWConv3x3 FFN across the full
+#    160x160 window) + `RegionBoundaryEvidenceGate` (explicit local input-evidence `|x - avg3(x)|`
+#    and 9x9 region silhouette contrast `f - avg9(f)`).
+# 2. Phase 2 `unified_art_v4` data pipeline: `collinear_openings` (eyebrows/eyes/spaced bars on
+#    shaded backgrounds) + `apply_background_bleed` (1-2px exterior-to-interior silhouette bleed).
+# Zero-initialized Stage 10 projections allow either full 64-epoch training from scratch or
+# bit-exact step-0 warm-start from Stage 9E Ultra (`--resume-from`).
+dataset:
+  data_dir: "pixelarter/datasets/merged/stage87_fonts05.jsonl"
+  input_size: 160
+  target_size: 64
+  epoch_length: 5000
+  source_format: "pixelart"
+  pixelart_cache_mib: 512
+  art_v4_pool_prob: 0.50
+  fonts_ui_pool_prob: 0.10
+
+dataloader:
+  batch_size: 16
+  num_workers: 4
+  shuffle: true
+  persistent_workers: true
+  pin_memory: true
+  prefetch_factor: 4
+
+model:
+  name: "selective_multiscale_refiner_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 224
+  num_blocks: 24
+  region_aware_context: true
+
+training:
+  epochs: 64
+  lr: 0.00018
+  device: "cuda"
+  save_dir: "runs/selective_refiner_stage10"
+  log_every_n_steps: 50
+  loss: "selective_refiner_v5"
+  seed: 10001
+  lr_schedule: "cosine"
+  min_lr: 0.00001
+  lr_decay_start_epoch: 4
+  lr_decay_end_epoch: 64
+  warmup_epochs: 3
+  amp: "bf16"
+  max_grad_norm: 1.0
+  checkpoint_optimizer: "final_weights_only"
+  checkpoint_every_epochs: 6
+
+degradation:
+  enabled: true
+  profile: "unified_art_v4"

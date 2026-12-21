@@ -419,6 +419,93 @@ def _even_hook_positions(num_blocks: int, count: int) -> tuple[int, ...]:
     return tuple(((i + 1) * num_blocks) // (count + 1) for i in range(count))
 
 
+class RegionSelfAttentionBlock(nn.Module):
+    """Stage 10 global 1/8x region self-attention + translation-equivariant DWConv FFN.
+
+    Gives every 1x pixel full-window awareness of surrounding regions (faces, eyebrows, eyes,
+    hair silhouettes, exterior sky/backdrop) using exact `torch.bmm` attention so `gpu_profile`
+    traces arithmetic intensity cleanly and arbitrary HxW canvas sizes work at inference.
+    """
+
+    def __init__(self, channels: int, num_heads: int = 4, ffn_ratio: int = 2):
+        super().__init__()
+        heads = num_heads if channels % num_heads == 0 else 1
+        self.channels = channels
+        self.num_heads = heads
+        self.head_dim = channels // heads
+        self.scale = float(self.head_dim) ** -0.5
+
+        self.norm1 = nn.GroupNorm(min(8, channels) if channels % min(8, channels) == 0 else 1, channels)
+        self.qkv = nn.Conv2d(channels, channels * 3, kernel_size=1, bias=False)
+        self.proj = nn.Conv2d(channels, channels, kernel_size=1)
+        nn.init.normal_(self.proj.weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.proj.bias)
+
+        hidden = max(channels, channels * ffn_ratio)
+        self.norm2 = nn.GroupNorm(min(8, channels) if channels % min(8, channels) == 0 else 1, channels)
+        self.fc1 = nn.Conv2d(channels, hidden, kernel_size=1)
+        self.dwconv = nn.Conv2d(hidden, hidden, kernel_size=3, padding=1, groups=hidden)
+        self.act = nn.GELU()
+        self.fc2 = nn.Conv2d(hidden, channels, kernel_size=1)
+        nn.init.normal_(self.fc2.weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        n = h * w
+        qkv = self.qkv(self.norm1(x)).reshape(b, 3, self.num_heads, self.head_dim, n)
+        q = qkv[:, 0].permute(0, 1, 3, 2).reshape(b * self.num_heads, n, self.head_dim)
+        k = qkv[:, 1].reshape(b * self.num_heads, self.head_dim, n)
+        v = qkv[:, 2].permute(0, 1, 3, 2).reshape(b * self.num_heads, n, self.head_dim)
+
+        attn = torch.bmm(q, k) * self.scale
+        attn = F.softmax(attn, dim=-1, dtype=torch.float32).to(v.dtype)
+        out = torch.bmm(attn, v)
+        out = out.reshape(b, self.num_heads, n, self.head_dim).permute(0, 1, 3, 2).reshape(b, c, h, w)
+        x = x + self.proj(out)
+
+        ffn = self.fc2(self.act(self.dwconv(self.fc1(self.norm2(x)))))
+        return x + ffn
+
+
+class RegionBoundaryEvidenceGate(nn.Module):
+    """Stage 10 zero-init FiLM modulator driven by deterministic input-evidence & region contrast.
+
+    Computes 7 physical channels directly from `(x_corrupt, f_raw, visible)`:
+    - `|x_corrupt - avg3x3(x_corrupt)|` (3 ch): local input-evidence (near 0 on clean uniform skin
+      between eyebrows, high on real JPEG/blur/broken-stroke traces).
+    - `f_raw - avg9x9(f_raw)` (3 ch): exterior-vs-interior silhouette contrast for background bleed.
+    - `visible` (1 ch).
+    Output projection is zero-initialized so step-0 behavior is bit-identical to Stage 9E.
+    """
+
+    def __init__(self, channels: int):
+        super().__init__()
+        hidden = max(32, channels // 4)
+        self.net = nn.Sequential(
+            nn.Conv2d(7, hidden, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(hidden, channels * 2, kernel_size=1),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(
+        self,
+        feat: torch.Tensor,
+        x_corrupt: torch.Tensor,
+        f_raw: torch.Tensor,
+        visible: torch.Tensor,
+    ) -> torch.Tensor:
+        x_local = F.avg_pool2d(x_corrupt, kernel_size=3, stride=1, padding=1)
+        x_evidence = (x_corrupt - x_local).abs()
+        f_region = F.avg_pool2d(f_raw, kernel_size=9, stride=1, padding=4)
+        f_delta = f_raw - f_region
+        ev = torch.cat((x_evidence, f_delta, visible), dim=1).to(dtype=feat.dtype)
+        gamma, beta = self.net(ev).chunk(2, dim=1)
+        return feat * (1.0 + 0.5 * torch.tanh(gamma)) + beta
+
+
 class SelectiveMultiScaleRefinerCNN(nn.Module):
     """Stage 9 Pass-2 selective multi-scale refiner (`128 -> 64` or Stage 9E `160 -> 64`)."""
 
@@ -446,6 +533,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         init_gate_bias: float = -3.5,
         curve_context_blocks: int | None = None,
         film_conditioning: bool | None = None,
+        region_aware_context: bool | None = None,
         default_refine_mode: float = 0.0,
         gradient_checkpointing: bool | Literal["partial"] | None = None,
     ):
@@ -469,6 +557,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         if resolved_curve_blocks < 0:
             raise ValueError(f"curve_context_blocks must be >= 0, got {resolved_curve_blocks!r}")
         resolved_film = (num_blocks >= 24) if film_conditioning is None else bool(film_conditioning)
+        resolved_region = bool(region_aware_context) if region_aware_context is not None else False
 
         self.in_channels = in_channels
         self.base_channels = base_channels
@@ -478,6 +567,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         self.palette_size = palette_size
         self.curve_context_blocks = resolved_curve_blocks
         self.uses_film_conditioning = resolved_film
+        self.uses_region_aware_context = resolved_region
         if (
             gradient_checkpointing is not None
             and type(gradient_checkpointing) is not bool
@@ -604,6 +694,32 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             self.film_mid = None
             self.film_head = None
 
+        # Stage 10 Region-Aware Context appended strictly at the end (omitted when disabled)
+        # so all Stage 9A-9E checkpoints stay 100% bit-exact and warm-start cleanly.
+        if resolved_region:
+            self.down_eighth: nn.Sequential | None = nn.Sequential(
+                nn.Conv2d(low_ch, low_ch, kernel_size=2, stride=2),
+                nn.ReLU(inplace=True),
+            )
+            self.region_attn: RegionSelfAttentionBlock | None = RegionSelfAttentionBlock(low_ch)
+            self.up_eighth_proj: nn.Conv2d | None = nn.Conv2d(
+                low_ch, base_channels, kernel_size=3, padding=1
+            )
+            nn.init.zeros_(self.up_eighth_proj.weight)
+            nn.init.zeros_(self.up_eighth_proj.bias)
+            self.scale_eighth: nn.Parameter | None = nn.Parameter(
+                torch.tensor(0.1, dtype=torch.float32)
+            )
+            self.region_boundary_gate: RegionBoundaryEvidenceGate | None = (
+                RegionBoundaryEvidenceGate(base_channels)
+            )
+        else:
+            self.down_eighth = None
+            self.region_attn = None
+            self.up_eighth_proj = None
+            self.scale_eighth = None
+            self.region_boundary_gate = None
+
         self._register_load_state_dict_pre_hook(self._upgrade_legacy_state_dict)
 
     def _upgrade_legacy_state_dict(
@@ -627,6 +743,19 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 self.coarse_proj[2].weight
             )
             state_dict[f"{prefix}coarse_proj.2.bias"] = torch.zeros_like(self.coarse_proj[2].bias)
+        if self.uses_region_aware_context and stem_key in state_dict:
+            if f"{prefix}region_attn.qkv.weight" not in state_dict:
+                own = self.state_dict()
+                for mod_prefix in (
+                    "down_eighth.",
+                    "region_attn.",
+                    "up_eighth_proj.",
+                    "scale_eighth",
+                    "region_boundary_gate.",
+                ):
+                    for k, v in own.items():
+                        if k == mod_prefix or k.startswith(mod_prefix):
+                            state_dict.setdefault(f"{prefix}{k}", v.detach().clone())
 
     def _resolve_strength(
         self, polish_strength: float | torch.Tensor | None, x: torch.Tensor
@@ -720,8 +849,9 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
 
     def _run_multiscale_pyramid(self, feat: torch.Tensor) -> torch.Tensor:
         _, _, h, w = feat.shape
-        pad_h = (-h) % 4
-        pad_w = (-w) % 4
+        mult = 8 if self.uses_region_aware_context else 4
+        pad_h = (-h) % mult
+        pad_w = (-w) % mult
         feat_pad = F.pad(feat, (0, pad_w, 0, pad_h), mode="replicate") if (pad_h or pad_w) else feat
 
         half = self.down_half(feat_pad)
@@ -738,11 +868,22 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         quarter_up = F.interpolate(quarter, size=feat_pad.shape[-2:], mode="nearest")
         quarter_up = self.up_quarter_proj(quarter_up)[:, :, :h, :w]
 
-        return (
+        out = (
             feat
             + self.scale_half.to(feat.dtype) * half_up
             + self.scale_quarter.to(feat.dtype) * quarter_up
         )
+        if (
+            self.down_eighth is not None
+            and self.region_attn is not None
+            and self.up_eighth_proj is not None
+            and self.scale_eighth is not None
+        ):
+            eighth = self.region_attn(self.down_eighth(quarter))
+            eighth_up = F.interpolate(eighth, size=feat_pad.shape[-2:], mode="nearest")
+            eighth_up = self.up_eighth_proj(eighth_up)[:, :, :h, :w]
+            out = out + self.scale_eighth.to(feat.dtype) * eighth_up
+        return out
 
     def _extract_features(
         self, inp: torch.Tensor, mode_vec: torch.Tensor | None = None
@@ -766,6 +907,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             if use_ckpt
             else self._run_multiscale_pyramid(feat)
         )
+        if self.region_boundary_gate is not None:
+            feat = self.region_boundary_gate(feat, inp[:, 0:3], inp[:, 3:6], inp[:, 9:10])
         if self.film_mid is not None and mode_vec is not None:
             feat = self.film_mid(feat, mode_vec)
 

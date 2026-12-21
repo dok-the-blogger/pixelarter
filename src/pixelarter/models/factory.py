@@ -95,6 +95,7 @@ def build_model(model_config: ModelConfig) -> nn.Module:
             head_type=model_config.head_type,
             curve_context_blocks=getattr(model_config, "curve_context_blocks", None),
             film_conditioning=getattr(model_config, "film_conditioning", None),
+            region_aware_context=getattr(model_config, "region_aware_context", None),
             gradient_checkpointing=getattr(model_config, "gradient_checkpointing", None),
         )
     return ResidualCNN(

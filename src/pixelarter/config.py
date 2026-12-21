@@ -63,6 +63,7 @@ class ModelConfig:
     num_blocks: int = 6
     curve_context_blocks: int | None = None
     film_conditioning: bool | None = None
+    region_aware_context: bool | None = None
     gradient_checkpointing: bool | Literal["partial"] | None = None
 
     def __post_init__(self):
@@ -92,6 +93,11 @@ class ModelConfig:
         if self.film_conditioning is not None and type(self.film_conditioning) is not bool:
             raise ValueError(
                 f"model.film_conditioning must be a bool or None, got {self.film_conditioning!r}"
+            )
+        if self.region_aware_context is not None and type(self.region_aware_context) is not bool:
+            raise ValueError(
+                "model.region_aware_context must be a bool or None, "
+                f"got {self.region_aware_context!r}"
             )
         if self.gradient_checkpointing is not None:
             if self.name != "selective_multiscale_refiner_cnn":
