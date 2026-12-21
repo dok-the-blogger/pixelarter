@@ -179,6 +179,135 @@ def hysteresis_gate_mask(
     return out
 
 
+def _count_endpoint_clusters(points: set[tuple[int, int]]) -> int:
+    """Count 8-connected clusters among a small set of boundary endpoint coordinates."""
+    remaining = set(points)
+    clusters = 0
+    while remaining:
+        clusters += 1
+        stack = [remaining.pop()]
+        while stack:
+            cy, cx = stack.pop()
+            for dy, dx in _OFFSETS_8:
+                nb = (cy + dy, cx + dx)
+                if nb in remaining:
+                    remaining.remove(nb)
+                    stack.append(nb)
+    return clusters
+
+
+def _classify_bridge_neighbors(
+    comp: list[tuple[int, int]],
+    f_f: np.ndarray,
+    vis: np.ndarray,
+    p_col: np.ndarray,
+    f_col: np.ndarray,
+) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+    h, w = vis.shape
+    comp_set = set(comp)
+    endpoints: set[tuple[int, int]] = set()
+    bg_neighbors: set[tuple[int, int]] = set()
+    for cy, cx in comp:
+        for dy, dx in _OFFSETS_8:
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and vis[ny, nx] and (ny, nx) not in comp_set:
+                nb_rgb = f_f[ny, nx]
+                if float(np.linalg.norm(nb_rgb - p_col)) < float(np.linalg.norm(nb_rgb - f_col)):
+                    endpoints.add((ny, nx))
+                else:
+                    bg_neighbors.add((ny, nx))
+    return endpoints, bg_neighbors
+
+
+def _component_bridge_evidence(
+    comp: list[tuple[int, int]],
+    bg_neighbors: set[tuple[int, int]],
+    s_f: np.ndarray,
+    p_col: np.ndarray,
+    min_contrast: float,
+) -> float | None:
+    bg_ys = [pt[0] for pt in bg_neighbors]
+    bg_xs = [pt[1] for pt in bg_neighbors]
+    global_bg = np.median(s_f[bg_ys, bg_xs], axis=0)
+    vec = p_col - global_bg
+    vec_norm = float(np.linalg.norm(vec))
+    if vec_norm < min_contrast:
+        return None
+    vec_unit = vec / vec_norm
+
+    max_evidence = 0.0
+    for cy, cx in comp:
+        local_pts = [(cy + dy, cx + dx) for dy, dx in _OFFSETS_8 if (cy + dy, cx + dx) in bg_neighbors]
+        if local_pts:
+            local_bg = np.median(s_f[[p[0] for p in local_pts], [p[1] for p in local_pts]], axis=0)
+        else:
+            local_bg = global_bg
+        proj = float(np.dot(s_f[cy, cx] - local_bg, vec_unit))
+        if proj > max_evidence:
+            max_evidence = proj
+    return max_evidence
+
+
+def filter_unbacked_bridges(
+    active_mask: np.ndarray,
+    f_raw_u8: np.ndarray,
+    proposed_u8: np.ndarray,
+    source_rgb: np.ndarray,
+    visible_mask: np.ndarray | None = None,
+    *,
+    min_evidence_delta: float = 10.0,
+    min_bridge_pixels: int = 2,
+    min_stroke_contrast: float = 12.0,
+    connectivity: int = 8,
+) -> np.ndarray:
+    """Suppress multi-pixel Pass-2 bridges over completely clean background in `source_rgb`.
+
+    Blocks connected edit components of size `>= min_bridge_pixels` that connect two or
+    more distinct stroke-colored endpoint clusters in `f_raw_u8` across a background region
+    where `source_rgb` shows no directional evidence (darkening, blur, or residual trace)
+    toward `proposed_u8` relative to adjacent background pixels. Single-pixel edits
+    (`len < min_bridge_pixels`) and non-bridging edits are always preserved.
+    """
+    active = np.asarray(active_mask, dtype=bool)
+    delta = float(min_evidence_delta)
+    if delta <= 0.0 or not np.any(active):
+        return active.copy()
+
+    h, w = active.shape
+    vis = np.ones((h, w), dtype=bool) if visible_mask is None else (np.asarray(visible_mask) > 0)
+    f_f = np.asarray(f_raw_u8, dtype=np.float32)
+    p_f = np.asarray(proposed_u8, dtype=np.float32)
+    s_f = np.asarray(source_rgb, dtype=np.float32)
+    offsets = _OFFSETS_8 if connectivity == 8 else _OFFSETS_4
+    min_px = max(2, int(min_bridge_pixels))
+    min_contrast = float(min_stroke_contrast)
+
+    out = active.copy()
+    visited = np.zeros((h, w), dtype=bool)
+    ys_all, xs_all = np.nonzero(active & vis)
+
+    for sy, sx in zip(ys_all.tolist(), xs_all.tolist(), strict=True):
+        if visited[sy, sx]:
+            continue
+        comp = _extract_low_component(sy, sx, active & vis, visited, offsets)
+        if len(comp) < min_px:
+            continue
+        comp_ys = [pt[0] for pt in comp]
+        comp_xs = [pt[1] for pt in comp]
+        p_col = p_f[comp_ys, comp_xs].mean(axis=0)
+        f_col = f_f[comp_ys, comp_xs].mean(axis=0)
+        if float(np.linalg.norm(p_col - f_col)) < min_contrast:
+            continue
+        endpoints, bg_neighbors = _classify_bridge_neighbors(comp, f_f, vis, p_col, f_col)
+        if len(bg_neighbors) < 2 or _count_endpoint_clusters(endpoints) < 2:
+            continue
+        evidence = _component_bridge_evidence(comp, bg_neighbors, s_f, p_col, min_contrast)
+        if evidence is not None and evidence < delta:
+            out[comp_ys, comp_xs] = False
+
+    return out
+
+
 class AxialStrokeContextBlock(nn.Module):
     """Anisotropic 1x7 and 7x1 depthwise-separable stroke context on the 1x trunk.
 
@@ -313,6 +442,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         default_gate_threshold: float = 0.5,
         default_gate_high_threshold: float | None = None,
         default_gate_max_component_pixels: int | None = None,
+        default_gate_bridge_guard_delta: float | None = None,
         init_gate_bias: float = -3.5,
         curve_context_blocks: int | None = None,
         film_conditioning: bool | None = None,
@@ -368,6 +498,11 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             None
             if default_gate_max_component_pixels is None
             else int(default_gate_max_component_pixels)
+        )
+        self.default_gate_bridge_guard_delta = (
+            None
+            if default_gate_bridge_guard_delta is None
+            else float(default_gate_bridge_guard_delta)
         )
 
         # Input channels: [x_corrupt (3), f_raw (3), x_corrupt - f_raw (3), visible (1)] = 10.
@@ -747,6 +882,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         gate_threshold: float | None = None,
         gate_high_threshold: float | None = None,
         gate_max_component_pixels: int | None = None,
+        gate_bridge_guard_delta: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Full-canvas tiled Pass-2 inference returning `(out_canvas_u8, edit_prob_f32, proposed_u8)`."""
         if batch_size < 1 or not 0 < target <= window:
@@ -784,6 +920,11 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             self.default_gate_max_component_pixels
             if gate_max_component_pixels is None
             else int(gate_max_component_pixels)
+        )
+        bridge_guard = (
+            self.default_gate_bridge_guard_delta
+            if gate_bridge_guard_delta is None
+            else float(gate_bridge_guard_delta)
         )
         global_pal = extract_global_canvas_palette(f_raw_u8)
 
@@ -861,6 +1002,20 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             high_thresh,
             max_component_pixels=max_comp,
         )
+        if (
+            bridge_guard is not None
+            and bridge_guard > 0.0
+            and source_rgb is not None
+            and np.any(active_full)
+        ):
+            active_full = filter_unbacked_bridges(
+                active_full,
+                f_raw_u8,
+                proposed_canvas,
+                src_u8,
+                vis_u8 > 0,
+                min_evidence_delta=bridge_guard,
+            )
         if np.any(active_full):
             out_canvas[active_full] = proposed_canvas[active_full]
 
@@ -882,6 +1037,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         gate_threshold: float | None = None,
         gate_high_threshold: float | None = None,
         gate_max_component_pixels: int | None = None,
+        gate_bridge_guard_delta: float | None = None,
     ) -> np.ndarray:
         """Full-canvas tiled Pass-2 inference with exact bitwise pass-through on rejected pixels."""
         out_canvas, _, _ = self.infer_full_canvas_aux(
@@ -897,6 +1053,7 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             gate_threshold=gate_threshold,
             gate_high_threshold=gate_high_threshold,
             gate_max_component_pixels=gate_max_component_pixels,
+            gate_bridge_guard_delta=gate_bridge_guard_delta,
         )
         return out_canvas
 

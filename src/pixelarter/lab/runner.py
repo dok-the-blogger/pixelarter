@@ -126,6 +126,10 @@ def _load_torch_model(entry: ModelEntry, device: str) -> torch.nn.Module:
         network, "default_gate_max_component_pixels"
     ):
         network.default_gate_max_component_pixels = int(entry.gate_max_component_pixels)
+    if entry.gate_bridge_guard_delta is not None and hasattr(
+        network, "default_gate_bridge_guard_delta"
+    ):
+        network.default_gate_bridge_guard_delta = float(entry.gate_bridge_guard_delta)
     return network.eval().to(device)
 
 
@@ -259,6 +263,11 @@ class LabRunner:
             else round(float(entry.gate_high_threshold), 6)
         )
         mode_val = None if entry.refine_mode is None else round(float(entry.refine_mode), 6)
+        gate_bg = (
+            None
+            if entry.gate_bridge_guard_delta is None
+            else round(float(entry.gate_bridge_guard_delta), 6)
+        )
         return (
             self._weights_sha(entry),
             entry.architecture,
@@ -269,6 +278,7 @@ class LabRunner:
             gate_th,
             gate_hi,
             entry.gate_max_component_pixels,
+            gate_bg,
         )
 
     def _get_model(self, entry: ModelEntry) -> torch.nn.Module:
@@ -352,6 +362,7 @@ class LabRunner:
             gate_threshold=entry.gate_threshold,
             gate_high_threshold=entry.gate_high_threshold,
             gate_max_component_pixels=entry.gate_max_component_pixels,
+            gate_bridge_guard_delta=entry.gate_bridge_guard_delta,
         )
 
         def _compute() -> np.ndarray:
