@@ -757,6 +757,79 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                         if k == mod_prefix or k.startswith(mod_prefix):
                             state_dict.setdefault(f"{prefix}{k}", v.detach().clone())
 
+
+    _STAGE10_FAST_PREFIXES: tuple[str, ...] = (
+        "down_eighth.",
+        "region_attn.",
+        "up_eighth_proj.",
+        "scale_eighth",
+        "region_boundary_gate.",
+        "decision_head.",
+        "coarse_proj.",
+        "pointer_head.",
+    )
+
+    def build_optimizer_param_groups(
+        self,
+        base_lr: float,
+        epoch_1b: int = 1,
+        *,
+        stem_lr_mult: float | None = None,
+    ) -> list[dict]:
+        """Build 1-group (legacy) or 2-group (warm-start differential-LR) optimizer groups."""
+        del epoch_1b
+        if stem_lr_mult is None:
+            return [
+                {
+                    "params": [p for p in self.parameters() if p.requires_grad],
+                    "lr": float(base_lr),
+                }
+            ]
+        fast_params: list[nn.Parameter] = []
+        backbone_params: list[nn.Parameter] = []
+        for name, param in self.named_parameters():
+            if not param.requires_grad:
+                continue
+            if any(name == pref or name.startswith(pref) for pref in self._STAGE10_FAST_PREFIXES):
+                fast_params.append(param)
+            else:
+                backbone_params.append(param)
+        groups: list[dict] = [
+            {
+                "params": fast_params,
+                "lr": float(base_lr),
+                "lr_mult": 1.0,
+                "group_name": "region_and_heads",
+            }
+        ]
+        if backbone_params:
+            mult = float(stem_lr_mult)
+            groups.append(
+                {
+                    "params": backbone_params,
+                    "lr": float(base_lr) * mult,
+                    "lr_mult": mult,
+                    "group_name": "backbone",
+                }
+            )
+        return groups
+
+    def update_optimizer_lrs(
+        self,
+        optimizer: torch.optim.Optimizer,
+        base_lr: float,
+        epoch_1b: int,
+        *,
+        stem_lr_mult: float | None = None,
+    ) -> None:
+        """Scale each optimizer param group by its `lr_mult` (default 1.0)."""
+        del epoch_1b
+        for group in optimizer.param_groups:
+            if group.get("group_name") == "backbone" and stem_lr_mult is not None:
+                group["lr_mult"] = float(stem_lr_mult)
+            mult = float(group.get("lr_mult", 1.0))
+            group["lr"] = float(base_lr) * mult
+
     def _resolve_strength(
         self, polish_strength: float | torch.Tensor | None, x: torch.Tensor
     ) -> torch.Tensor:

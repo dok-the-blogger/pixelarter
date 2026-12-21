@@ -127,3 +127,62 @@ def test_stage10_gpu_profile_trace_supported():
         info = gpu_trace(small_mc, batch=2, size=64, mode=mode)
         assert info["savedBytes"] > 0
         assert len(info["groups"]) > 0
+
+
+def test_stage10_warmstart_yaml_and_differential_lr_groups(tmp_path: Path):
+    from pixelarter.training.loop import (
+        _apply_init_weights,
+        _build_optimizer,
+        _update_epoch_lr,
+    )
+
+    cfg = load_config(Path("configs/selective_refiner_stage10_warmstart_train.yaml"))
+    assert cfg.training.epochs == 24
+    assert cfg.training.lr == pytest.approx(1.5e-4)
+    assert cfg.training.stem_lr_mult == pytest.approx(0.2)
+    assert cfg.model.region_aware_context is True
+    assert cfg.degradation.profile == "unified_art_v4"
+
+    m9e = SelectiveMultiScaleRefinerCNN(
+        base_channels=32,
+        num_blocks=4,
+        curve_context_blocks=2,
+        film_conditioning=True,
+        region_aware_context=False,
+        gradient_checkpointing=False,
+    )
+    m10 = SelectiveMultiScaleRefinerCNN(
+        base_channels=32,
+        num_blocks=4,
+        curve_context_blocks=2,
+        film_conditioning=True,
+        region_aware_context=True,
+        gradient_checkpointing=False,
+    )
+    ckpt_path = tmp_path / "stage9e_mock.pt"
+    torch.save({"model_state_dict": m9e.state_dict()}, ckpt_path)
+    _apply_init_weights(m10, ckpt_path)
+
+    # Single group when stem_lr_mult is None.
+    trainable = [param for param in m10.parameters() if param.requires_grad]
+    opt_single = _build_optimizer(m10, trainable, cfg.training.lr, stem_lr_mult=None)
+    assert len(opt_single.param_groups) == 1
+    assert len(opt_single.param_groups[0]["params"]) == len(trainable)
+
+    # Two groups when stem_lr_mult=0.2, covering all trainable params with exact 5x LR ratio.
+    opt_diff = _build_optimizer(m10, trainable, cfg.training.lr, stem_lr_mult=cfg.training.stem_lr_mult)
+    assert len(opt_diff.param_groups) == 2
+    assert opt_diff.param_groups[0]["group_name"] == "region_and_heads"
+    assert opt_diff.param_groups[1]["group_name"] == "backbone"
+    total_grouped = sum(len(g["params"]) for g in opt_diff.param_groups)
+    assert total_grouped == len(trainable)
+    assert opt_diff.param_groups[0]["lr"] == pytest.approx(1.5e-4)
+    assert opt_diff.param_groups[1]["lr"] == pytest.approx(3.0e-5)
+
+    # Cosine schedule updates both groups while preserving exact 0.2 backbone ratio.
+    lr_ep3 = _update_epoch_lr(m10, opt_diff, cfg.training, epoch_1b=3)
+    assert lr_ep3 == pytest.approx(1.5e-4)
+    assert opt_diff.param_groups[1]["lr"] == pytest.approx(lr_ep3 * 0.2)
+    lr_ep12 = _update_epoch_lr(m10, opt_diff, cfg.training, epoch_1b=12)
+    assert lr_ep12 < lr_ep3
+    assert opt_diff.param_groups[1]["lr"] == pytest.approx(lr_ep12 * 0.2)
