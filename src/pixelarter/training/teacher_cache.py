@@ -382,6 +382,7 @@ class Pass1TeacherCache:
         stroke_gap_limit: int = 3,
         collect_protected_openings: bool = False,
         max_protected_openings: int = 24,
+        include_collinear_openings: bool = False,
         arc_gap_prob: float = 0.0,
         arc_gap_limit: int = 3,
         arc_lengths: tuple[int, ...] = (1, 2, 3),
@@ -405,6 +406,7 @@ class Pass1TeacherCache:
         self.stroke_gap_limit = int(stroke_gap_limit)
         self.collect_protected_openings = bool(collect_protected_openings)
         self.max_protected_openings = int(max_protected_openings)
+        self.include_collinear_openings = bool(include_collinear_openings)
         self.arc_gap_prob = float(arc_gap_prob)
         self.arc_gap_limit = int(arc_gap_limit)
         self.arc_lengths = tuple(int(x) for x in arc_lengths)
@@ -658,7 +660,14 @@ class Pass1TeacherCache:
             return ()
         rng = work_rng if work_rng is not None else self._rng
         vis = visible_bool if visible_bool is not None else visible_u8.astype(bool)
-        pool = list(protected_openings(clean_u8, vis, grid=grid))
+        pool = list(
+            protected_openings(
+                clean_u8,
+                vis,
+                grid=grid,
+                include_collinear=self.include_collinear_openings,
+            )
+        )
         if not pool:
             return ()
         if occupied is not None:
@@ -669,6 +678,9 @@ class Pass1TeacherCache:
         selected = tuple(pool[: self.max_protected_openings])
         self._stroke_stats["works_with_openings"] += 1
         self._stroke_stats["protected_openings_total"] += len(selected)
+        collinear_n = sum(1 for op in selected if op.kind == "collinear")
+        if collinear_n:
+            self._stroke_stats["collinear_openings_total"] += collinear_n
         return selected
 
     def _sample_clean_arcs(

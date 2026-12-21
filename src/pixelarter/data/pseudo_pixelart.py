@@ -786,3 +786,188 @@ def apply_pseudo_pixelart_v3_defects(img: Image.Image) -> Image.Image:
         corrupted = corrupted.copy()
     corrupted[locked_1px] = arr[locked_1px]
     return Image.fromarray(corrupted, mode="RGB")
+
+
+def _snap_bleed_to_palette(
+    blended: np.ndarray,
+    fg_rgb: np.ndarray,
+    unique_colors: np.ndarray,
+) -> np.ndarray:
+    """Optionally snap a background-bleed tint to an existing intermediate palette color."""
+    if len(unique_colors) < 4:
+        return blended
+    fg_i = fg_rgb.astype(np.int16)
+    bl_i = blended.astype(np.int16)
+    not_fg = ~np.all(unique_colors == fg_i, axis=1)
+    others = unique_colors[not_fg]
+    if len(others) == 0:
+        return blended
+    dists = np.abs(others - bl_i).sum(axis=1)
+    best_idx = int(np.argmin(dists))
+    if int(dists[best_idx]) <= 90:
+        return others[best_idx].astype(np.uint8)
+    return blended
+
+
+def _collect_bleed_boundary_pairs(
+    arr: np.ndarray,
+    orig_packed: np.ndarray,
+    orig_same8: np.ndarray,
+    eligible_fg: np.ndarray,
+) -> np.ndarray | None:
+    h, w, _ = arr.shape
+    arr_i16 = arr.astype(np.int16)
+    pair_lists: list[np.ndarray] = []
+    for dy, dx in _NEIGHBOR4:
+        y0_f, y1_f = max(0, -dy), h - max(0, dy)
+        x0_f, x1_f = max(0, -dx), w - max(0, dx)
+        y0_b, y1_b = y0_f + dy, y1_f + dy
+        x0_b, x1_b = x0_f + dx, x1_f + dx
+        l1 = np.abs(arr_i16[y0_f:y1_f, x0_f:x1_f] - arr_i16[y0_b:y1_b, x0_b:x1_b]).sum(axis=2)
+        hit = (
+            eligible_fg[y0_f:y1_f, x0_f:x1_f]
+            & (orig_same8[y0_b:y1_b, x0_b:x1_b] >= 4)
+            & (orig_packed[y0_f:y1_f, x0_f:x1_f] != orig_packed[y0_b:y1_b, x0_b:x1_b])
+            & (l1 >= 56)
+        )
+        if np.any(hit):
+            fy, fx = np.nonzero(hit)
+            fy, fx = fy + y0_f, fx + x0_f
+            pair_lists.append(np.stack([fy, fx, fy + dy, fx + dx], axis=1))
+    return np.concatenate(pair_lists, axis=0) if pair_lists else None
+
+
+def _grow_bleed_rim(
+    seed_pt: tuple[int, int],
+    bg_pack: int,
+    bg_by_fg: dict[tuple[int, int], set[int]],
+    seg_len: int,
+    h: int,
+    w: int,
+    rng: np.random.Generator,
+) -> list[tuple[int, int]]:
+    rim = [seed_pt]
+    visited = {seed_pt}
+    frontier = [seed_pt]
+    while frontier and len(rim) < seg_len:
+        cy, cx = frontier.pop(int(rng.integers(len(frontier))))
+        for ny in range(max(0, cy - 1), min(h, cy + 2)):
+            for nx in range(max(0, cx - 1), min(w, cx + 2)):
+                pt = (ny, nx)
+                if pt not in visited and bg_pack in bg_by_fg.get(pt, ()):
+                    visited.add(pt)
+                    rim.append(pt)
+                    frontier.append(pt)
+                    if len(rim) >= seg_len:
+                        return rim
+    return rim
+
+
+def _bleed_depth2_neighbors(
+    arr: np.ndarray,
+    out: np.ndarray,
+    orig_packed: np.ndarray,
+    orig_same8: np.ndarray,
+    eligible_inner: np.ndarray,
+    rim_set: set[tuple[int, int]],
+    ry: int,
+    rx: int,
+    bg_rgb: np.ndarray,
+    alpha2: float,
+) -> None:
+    h, w, _ = arr.shape
+    fg_pack = int(orig_packed[ry, rx])
+    for dy, dx in _NEIGHBOR4:
+        iy, ix = ry + dy, rx + dx
+        if (
+            0 <= iy < h
+            and 0 <= ix < w
+            and (iy, ix) not in rim_set
+            and int(orig_packed[iy, ix]) == fg_pack
+            and orig_same8[iy, ix] >= 3
+            and eligible_inner[iy, ix]
+        ):
+            mixed = (1.0 - alpha2) * arr[iy, ix].astype(np.float32) + alpha2 * bg_rgb
+            out[iy, ix] = np.clip(np.rint(mixed), 0, 255).astype(np.uint8)
+
+
+def apply_background_bleed(
+    arr: np.ndarray,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Simulate high-contrast exterior background color bleeding 1-2px into foreground rims."""
+    h, w, _ = arr.shape
+    if h < 4 or w < 4:
+        return arr.copy()
+    if rng is None:
+        rng = np.random.default_rng(random.getrandbits(64))
+
+    out = arr.copy()
+    orig_packed = _pack_rgb(arr)
+    orig_same8 = _same_8_neighbor_counts(orig_packed)
+    locked_1px = orig_same8 == 0
+    eligible_inner = (~locked_1px) & (~detect_dither_zones(orig_packed))
+    all_pairs = _collect_bleed_boundary_pairs(arr, orig_packed, orig_same8, eligible_inner & (orig_same8 >= 1))
+    if all_pairs is None:
+        return out
+
+    unique_colors = np.unique(arr.reshape(-1, 3), axis=0).astype(np.int16)
+    tiles = max(1.0, (h * w) / (28.0 * 28.0))
+    lo, hi = max(1, int(round(0.8 * tiles))), max(1, min(6, int(round(2.0 * tiles))))
+    seg_budget = min(len(all_pairs), int(rng.integers(lo, max(lo, hi) + 1)))
+    bg_by_fg: dict[tuple[int, int], set[int]] = {}
+    for fy_raw, fx_raw, by_raw, bx_raw in all_pairs:
+        bg_by_fg.setdefault((int(fy_raw), int(fx_raw)), set()).add(
+            int(orig_packed[int(by_raw), int(bx_raw)])
+        )
+
+    for s_idx in rng.choice(len(all_pairs), size=seg_budget, replace=False):
+        fy, fx, by, bx = (int(v) for v in all_pairs[int(s_idx)])
+        bg_pack = int(orig_packed[by, bx])
+        bg_rgb = arr[by, bx].astype(np.float32)
+        alpha1 = float(rng.uniform(0.25, 0.72))
+        snap_pal = float(rng.random()) < 0.25
+        do_depth2 = float(rng.random()) < 0.50
+        alpha2 = alpha1 * float(rng.uniform(0.32, 0.55))
+        rim = _grow_bleed_rim((fy, fx), bg_pack, bg_by_fg, int(rng.integers(3, 15)), h, w, rng)
+        rim_set = set(rim)
+        for ry, rx in rim:
+            fg_rgb = arr[ry, rx]
+            blended = np.clip(
+                np.rint((1.0 - alpha1) * fg_rgb.astype(np.float32) + alpha1 * bg_rgb), 0, 255
+            ).astype(np.uint8)
+            out[ry, rx] = _snap_bleed_to_palette(blended, fg_rgb, unique_colors) if snap_pal else blended
+            if do_depth2:
+                _bleed_depth2_neighbors(
+                    arr, out, orig_packed, orig_same8, eligible_inner, rim_set, ry, rx, bg_rgb, alpha2
+                )
+
+    out[locked_1px] = arr[locked_1px]
+    return out
+
+
+_OPERATORS_V4: tuple[tuple[float, Callable[[np.ndarray], np.ndarray]], ...] = (
+    (0.20, apply_background_bleed),
+    (0.20, apply_dither_to_gradient_mush),
+    (0.20, apply_systemic_contour_defects),
+    (0.14, apply_anisotropic_contour_attractor),
+    (0.10, apply_l_doubles_and_jaggies),
+    (0.07, apply_flat_fill_neartone_dust),
+    (0.05, apply_muddy_banding),
+    (0.04, apply_cluster_encroach),
+)
+
+
+def apply_pseudo_pixelart_v4_defects(img: Image.Image) -> Image.Image:
+    """Synthesize Phase 2 quasi-pixel-art craft defects including exterior background bleed."""
+    arr = np.asarray(img.convert("RGB"))
+    locked_1px = _same_8_neighbor_counts(_pack_rgb(arr)) == 0
+    idx1, fn1 = _pick_from_table(_OPERATORS_V4)
+    corrupted = fn1(arr)
+    if random.random() < 0.58:
+        _, fn2 = _pick_from_table(_OPERATORS_V4, exclude_idx=idx1)
+        corrupted = fn2(corrupted)
+    if not corrupted.flags.writeable:
+        corrupted = corrupted.copy()
+    corrupted[locked_1px] = arr[locked_1px]
+    return Image.fromarray(corrupted, mode="RGB")
