@@ -1,0 +1,57 @@
+# Stage 10 Region-Aware Warm-Start (24 epochs, differential LR) from Stage 9E Ultra (`200e58a4`)
+# over frozen Stage 8.7 F Pass-1 teacher (`--teacher-weights <stage87.pt> --init-weights <stage9e.pt>`).
+# - New Stage 10 Region-Aware modules (`1/8x RegionSelfAttentionBlock` + `RegionBoundaryEvidenceGate`)
+#   and final heads (`decision_head`, `coarse_proj`, `pointer_head`) train at peak `lr = 1.5e-4`.
+# - Pretrained Stage 9E trunk (`224x24` + `4x BilateralCurveContextBlock` + `ModeFiLM`) adapts gently
+#   at `stem_lr_mult = 0.2` (`3.0e-5`), preserving Stage 9E's 64-epoch curved-arc & crisp-pixel mastery
+#   while learning `unified_art_v4` (`collinear_openings` + `apply_background_bleed`).
+# - Saves milestone weights every 6 epochs (6, 12, 18, 24) and `final_weights_only` FP32 (< 160 MB).
+dataset:
+  data_dir: "pixelarter/datasets/merged/stage87_fonts05.jsonl"
+  input_size: 160
+  target_size: 64
+  epoch_length: 5000
+  source_format: "pixelart"
+  pixelart_cache_mib: 512
+  art_v4_pool_prob: 0.50
+  fonts_ui_pool_prob: 0.10
+
+dataloader:
+  batch_size: 16
+  num_workers: 4
+  shuffle: true
+  persistent_workers: true
+  pin_memory: true
+  prefetch_factor: 4
+
+model:
+  name: "selective_multiscale_refiner_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 224
+  num_blocks: 24
+  region_aware_context: true
+
+training:
+  epochs: 24
+  lr: 0.00015
+  stem_lr_mult: 0.2
+  device: "cuda"
+  save_dir: "runs/selective_refiner_stage10_warmstart"
+  log_every_n_steps: 50
+  loss: "selective_refiner_v5"
+  seed: 10024
+  lr_schedule: "cosine"
+  min_lr: 0.00001
+  lr_decay_start_epoch: 3
+  lr_decay_end_epoch: 24
+  warmup_epochs: 2
+  amp: "bf16"
+  max_grad_norm: 1.0
+  checkpoint_optimizer: "final_weights_only"
+  checkpoint_every_epochs: 6
+
+degradation:
+  enabled: true
+  profile: "unified_art_v4"
