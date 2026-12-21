@@ -52,6 +52,7 @@ TRAINING_METRICS_FILE = "training_metrics.json"
 STOP_STATE_FILE = "stop_state.json"
 STOP_SENTINEL_FILE = ".pixelarter-stop"
 EPOCH_ACK_DIR_ENV = "PIXELARTER_EPOCH_ACK_DIR"
+DOK_CONTROL_DIR_ENV = "DOK_JOB_CONTROL_DIR"
 RESUME_SCHEMA_VERSION = 1
 RECEIPT_SCHEMA_VERSION = 1
 STOP_STATE_SCHEMA_VERSION = 1
@@ -604,7 +605,8 @@ def _wait_for_epoch_ack(
     expected_model_sha256: str,
     sigterm_received: Callable[[], bool],
 ) -> None:
-    ack_path = ack_dir / f"epoch_{epochs_completed:04d}.ack"
+    legacy_ack_path = ack_dir / f"epoch_{epochs_completed:04d}.ack"
+    dok_ack_path = ack_dir / f"ack_{epochs_completed:04d}.json"
     while True:
         if (
             _detect_stop_reason(
@@ -615,7 +617,10 @@ def _wait_for_epoch_ack(
             is not None
         ):
             return
-        if ack_path.is_file():
+        ack_path = legacy_ack_path if legacy_ack_path.is_file() else (
+            dok_ack_path if dok_ack_path.is_file() else None
+        )
+        if ack_path is not None:
             data = _read_json_file_with_retry(ack_path, "epoch ack file")
             if (
                 data.get("epochs_completed") != epochs_completed
@@ -1928,11 +1933,12 @@ def _training_dataset(config, resume_from, resolved_init, resolved_tail_init, te
 
 
 def _resolve_ack_dir() -> Path | None:
-    raw_ack_dir = os.environ.get(EPOCH_ACK_DIR_ENV)
-    if raw_ack_dir is not None and raw_ack_dir.strip():
-        ack_dir = Path(raw_ack_dir.strip())
-        ack_dir.mkdir(parents=True, exist_ok=True)
-        return ack_dir
+    for env_name in (EPOCH_ACK_DIR_ENV, DOK_CONTROL_DIR_ENV):
+        raw_ack_dir = os.environ.get(env_name)
+        if raw_ack_dir is not None and raw_ack_dir.strip():
+            ack_dir = Path(raw_ack_dir.strip())
+            ack_dir.mkdir(parents=True, exist_ok=True)
+            return ack_dir
     return None
 
 
