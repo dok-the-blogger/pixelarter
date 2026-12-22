@@ -151,3 +151,206 @@ def test_refilling_after_conflict_rechecks_newly_selected_groups():
     out = decide([first, second, x, y, z], unseen_authors=["a", "b", "z"], limit=3)
     assert out == {"train": 2, "unverified": 2, "unseen": 1}
     assert z["decision"] == "unseen"
+
+
+def test_auto_strict_pass_off_by_default_and_strictly_filters_unrated_candidates():
+    from pixelarter.curator.ranking import is_strict_auto_candidate
+
+    manual = candidate(
+        "alice",
+        "https://example.org/a",
+        rating="use",
+        native=True,
+        structure={"verdict": "review"},
+        priority=10.0,
+        id="0" * 64,
+    )
+    auto_ok = candidate(
+        "bob",
+        "https://example.org/b",
+        rating=None,
+        native=True,
+        structure={"verdict": "pass"},
+        priority=80.0,
+        id="1" * 64,
+    )
+    auto_review = candidate(
+        "carol",
+        "https://example.org/c",
+        rating=None,
+        native=True,
+        structure={"verdict": "review"},
+        priority=95.0,
+        id="2" * 64,
+    )
+    auto_non_native = candidate(
+        "dave",
+        "https://example.org/d",
+        rating=None,
+        native=False,
+        structure={"verdict": "pass"},
+        priority=99.0,
+        id="3" * 64,
+    )
+    auto_rejected = candidate(
+        "eve",
+        "https://example.org/e",
+        rating="reject",
+        native=True,
+        structure={"verdict": "pass"},
+        priority=99.0,
+        id="4" * 64,
+    )
+    auto_unseen = candidate(
+        "frank",
+        "https://example.org/f",
+        rating=None,
+        native=True,
+        structure={"verdict": "pass"},
+        priority=99.0,
+        id="5" * 64,
+    )
+    rows = [manual, auto_ok, auto_review, auto_non_native, auto_rejected, auto_unseen]
+
+    # Default: only manual votes are selected.
+    assert decide(rows, unseen_authors=["frank"]) == {"train": 1}
+    assert manual["decision"] == "train" and manual["selection_mode"] == "manual"
+    assert "decision" not in auto_ok
+
+    # Opt-in auto_strict_pass: includes only unrated 1x native structure=='pass' train candidates.
+    out = decide(rows, unseen_authors=["frank"], auto_strict_pass=True)
+    assert out == {"train": 2}
+    assert manual["decision"] == "train" and manual["selection_mode"] == "manual"
+    assert auto_ok["decision"] == "train" and auto_ok["selection_mode"] == "auto_strict_pass"
+    assert is_strict_auto_candidate(auto_ok) is True
+    for skipped in (auto_review, auto_non_native, auto_rejected, auto_unseen):
+        assert "decision" not in skipped
+        assert is_strict_auto_candidate(skipped) is False
+
+
+def test_auto_strict_pass_respects_manual_priority_and_feed_caps():
+    manual_low_prio = candidate(
+        "manual_artist",
+        "https://example.org/m",
+        rating="use",
+        native=True,
+        structure={"verdict": "pass"},
+        priority=5.0,
+        id="a" * 64,
+    )
+    lpc_rows = [
+        candidate(
+            f"lpc_{i}",
+            f"https://example.org/lpc/{i}",
+            feed="lpc",
+            rating=None,
+            native=True,
+            structure={"verdict": "pass"},
+            priority=90.0 - i,
+            id=f"{i:064x}",
+        )
+        for i in range(4)
+    ]
+    pmd_row = candidate(
+        "pmd_artist",
+        "https://example.org/pmd/1",
+        feed="pmd",
+        rating=None,
+        native=True,
+        structure={"verdict": "pass"},
+        priority=50.0,
+        id="f" * 64,
+    )
+    rows = [manual_low_prio, *lpc_rows, pmd_row]
+    out = decide(rows, auto_strict_pass=True, feed_caps={"lpc": 2}, limit=4)
+    assert out == {"train": 4, "feed_quota": 2}
+    assert manual_low_prio["selection_mode"] == "manual"
+    assert sum(r["decision"] == "train" for r in lpc_rows) == 2
+    assert sum(r["decision"] == "feed_quota" for r in lpc_rows) == 2
+    assert pmd_row["decision"] == "train" and pmd_row["selection_mode"] == "auto_strict_pass"
+
+    with pytest.raises(ValueError, match="limits"):
+        decide(rows, auto_strict_pass=True, feed_caps={"lpc": 0})
+
+
+def test_auto_strict_pass_roundtrip_via_build_and_cli_feed_caps(tmp_path):
+    from PIL import Image
+
+    from pixelarter.curator.__main__ import parse_feed_caps
+
+    assert parse_feed_caps(["LPC=25", "demozoo=100"]) == {"lpc": 25, "demozoo": 100}
+    with pytest.raises(ValueError):
+        parse_feed_caps(["lpc=0"])
+    with pytest.raises(ValueError):
+        parse_feed_caps(["bad_format"])
+
+    folder = tmp_path / "curator"
+    (folder / "inbox").mkdir(parents=True)
+    (folder / "curator.json").write_text('{"schema_version":1,"unseen_fraction":0}')
+    # One crisp 1x structured scene (verdict=='pass') + one tiny demo ('review').
+    scene = Image.new("RGB", (64, 64), (24, 32, 48))
+    px = scene.load()
+    for y in range(64):
+        for x in range(64):
+            if 10 <= x < 54 and 10 <= y < 54:
+                px[x, y] = (220, 180, 120)
+            if x in (10, 53) and 10 <= y < 54:
+                px[x, y] = (20, 20, 20)
+            if y in (10, 53) and 10 <= x < 54:
+                px[x, y] = (20, 20, 20)
+            if 20 <= x < 44 and 22 <= y < 30 and (x + y) % 2 == 0:
+                px[x, y] = (140, 70, 50)
+            if 24 <= x < 40 and 38 <= y < 44:
+                px[x, y] = (60, 110, 180)
+    scene.save(folder / "inbox" / "crisp_scene.png")
+    (folder / "inbox" / "small_demo.png").write_bytes(
+        (Path(__file__).parents[1] / "examples" / "small_demo.png").read_bytes()
+    )
+
+    build(folder)
+    report = json.loads((folder / "curator-report.json").read_text("utf-8"))
+    by_title = {r["title"]: r for r in report["pool"]}
+    crisp_id = by_title["crisp_scene"]["id"]
+    review_id = by_title["small_demo"]["id"]
+    assert by_title["crisp_scene"]["structure"]["verdict"] == "pass"
+    assert by_title["small_demo"]["structure"]["verdict"] == "review"
+
+    for key, title in ((crisp_id, "Crisp"), (review_id, "Small")):
+        annotate(
+            folder,
+            {
+                "id": key,
+                "title": title,
+                "author": "Reed",
+                "source": f"https://example.org/artist/{title.lower()}",
+                "source_group": f"project:{title}",
+                "license": "CC-BY-4.0",
+                "tags": "портреты",
+                "era": "",
+            },
+        )
+
+    # Default build keeps unrated works out of draft/train-additions.jsonl.
+    default_summary = build(folder)
+    assert not default_summary["selection"]
+    assert default_summary["auto_strict_pass"]["enabled"] is False
+    assert default_summary["auto_strict_pass"]["eligible"] == 1
+    assert not (folder / "draft" / "train-additions.jsonl").read_bytes()
+
+    # Opt-in build exports only the structure=='pass' work, without mutating curator.json.
+    auto_summary = build(folder, auto_strict_pass=True, limit=500, feed_caps={"lpc": 25})
+    assert auto_summary["selection"] == {"train": 1}
+    assert auto_summary["auto_strict_pass"] == {
+        "enabled": True,
+        "eligible": 1,
+        "selected": 1,
+        "manual_selected": 0,
+        "feed_caps": {"lpc": 25},
+    }
+    row = json.loads((folder / "draft" / "train-additions.jsonl").read_text("utf-8"))
+    assert row["pixel_sha256"] == crisp_id
+    assert row["selection_mode"] == "auto_strict_pass"
+    assert json.loads((folder / "curator.json").read_text("utf-8")) == {
+        "schema_version": 1,
+        "unseen_fraction": 0,
+    }

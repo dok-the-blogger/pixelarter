@@ -282,16 +282,47 @@ def _admission(row, known, reserved, protected_groups, config):
     return next(iter(splits)) if len(splits) == 1 else "unverified"
 
 
-def _allocate(accepted, author_cap, group_cap, limit):
-    artists, groups, totals = Counter(), Counter(), Counter()
+def _parse_feed_caps(raw_caps):
+    if not raw_caps:
+        return {}
+    if not isinstance(raw_caps, dict):
+        raise ValueError("Expected feed_caps mapping")
+    parsed = {}
+    for key, value in raw_caps.items():
+        name = str(key).strip().casefold()
+        cap = int(value)
+        if not name or cap < 1:
+            raise ValueError("Expected positive selection limits")
+        parsed[name] = cap
+    return parsed
+
+
+def is_strict_auto_candidate(row):
+    """Unrated 1x native artwork passing strict structural screening for training only."""
+    if row.get("rating") is not None:
+        return False
+    if row.get("native") is not True:
+        return False
+    structure = row.get("structure") or {}
+    if structure.get("verdict") != "pass":
+        return False
+    return row.get("admission") in ("train", "train_by_source")
+
+
+def _allocate(accepted, author_cap, group_cap, limit, feed_caps=None):
+    artists, groups, feeds, totals = Counter(), Counter(), Counter(), Counter()
+    caps = feed_caps or {}
     for row in accepted:
         route = row["admission"]
         key = row["source_group"]
+        feed_key = (row.get("feed") or "").strip().casefold()
         members = row.get("contributors") or [row["author_id"]]
         if route not in {"train", "train_by_source", "unseen"}:
             decision = route
         elif totals["train"] + totals["unseen"] >= limit:
             decision = "quota"
+        elif feed_key in caps and feeds[feed_key] >= caps[feed_key]:
+            decision = "feed_quota"
         elif route == "train_by_source":
             decision = "train" if groups[key] < group_cap else "source_quota"
             if decision == "train":
@@ -301,7 +332,15 @@ def _allocate(accepted, author_cap, group_cap, limit):
         else:
             decision = route
             artists.update(members)
+        if decision in {"train", "unseen"} and feed_key:
+            feeds[feed_key] += 1
         row["decision"] = decision
+        if decision in {"train", "unseen"}:
+            row["selection_mode"] = (
+                "manual" if row.get("rating") in ("star", "more", "use") else "auto_strict_pass"
+            )
+        else:
+            row.pop("selection_mode", None)
         totals[decision] += 1
     return dict(totals)
 
@@ -318,17 +357,26 @@ def plan(train, pool, config, guards):
     limit = int(config.get("limit", 300))
     if min(author_cap, group_cap, limit) < 1:
         raise ValueError("Expected positive selection limits")
+    feed_caps = _parse_feed_caps(config.get("feed_caps"))
+    auto_strict_pass = bool(config.get("auto_strict_pass", False))
     for row in pool:
         row.pop("decision", None)
+        row.pop("selection_mode", None)
         row["admission"] = _admission(row, known, reserved, protected_groups, config)
-    accepted = [r for r in pool if r.get("rating") in ("star", "more", "use")]
-    accepted.sort(key=lambda r: -RATINGS[r["rating"]])
+    manual = [r for r in pool if r.get("rating") in ("star", "more", "use")]
+    manual.sort(key=lambda r: -RATINGS[r["rating"]])
+    if auto_strict_pass:
+        auto = [r for r in pool if is_strict_auto_candidate(r)]
+        auto.sort(key=lambda r: (-float(r.get("priority", 0.0)), r.get("id", "")))
+        accepted = manual + auto
+    else:
+        accepted = manual
     training_groups = {k for r in train for k in group_keys(r)}
     # Only exported additions can introduce new conflicts. Refill the slots
     # vacated by tests, then recheck any newly selected training groups.
     # Every retry removes at least one remaining evaluation candidate.
     while True:
-        totals = _allocate(accepted, author_cap, group_cap, limit)
+        totals = _allocate(accepted, author_cap, group_cap, limit, feed_caps=feed_caps)
         additions = [r for r in accepted if r["decision"] == "train"]
         anonymous = any(r["admission"] == "train_by_source" for r in additions)
         groups = training_groups.union(k for r in additions for k in group_keys(r))

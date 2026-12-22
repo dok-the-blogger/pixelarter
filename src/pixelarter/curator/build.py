@@ -11,7 +11,14 @@ from importlib.resources import files
 from pathlib import Path
 
 from pixelarter.curator.library import inside, scan
-from pixelarter.curator.ranking import RATINGS, coverage, lab_signals, plan, rank
+from pixelarter.curator.ranking import (
+    RATINGS,
+    coverage,
+    is_strict_auto_candidate,
+    lab_signals,
+    plan,
+    rank,
+)
 from pixelarter.curator.structure import NOTES
 from pixelarter.lab.registry import atomic_write_json, atomic_write_text
 
@@ -133,6 +140,8 @@ def _publish_draft(folder, pool):
                 fields.update(
                     path=f"../normalized/{row['id']}.pixelart", pixel_sha256=row["id"], split=split
                 )
+                if row.get("selection_mode"):
+                    fields["selection_mode"] = row["selection_mode"]
                 entries.append(json.dumps(fields, ensure_ascii=False))
         atomic_write_text(
             folder / "draft" / (filename + ".jsonl"), "".join(s + "\n" for s in entries)
@@ -231,6 +240,18 @@ def _summary(train, pool, skipped, config, guard, signals, feedback, table, stat
             "selected": sum(r.get("decision") == "train" for r in by_source),
             "shortlisted": sum("pick" in r for r in by_source),
         },
+        "auto_strict_pass": {
+            "enabled": bool(config.get("auto_strict_pass", False)),
+            "eligible": sum(is_strict_auto_candidate(r) for r in pool),
+            "selected": sum(
+                r.get("decision") == "train" and r.get("selection_mode") == "auto_strict_pass"
+                for r in pool
+            ),
+            "manual_selected": sum(
+                r.get("decision") == "train" and r.get("selection_mode") == "manual" for r in pool
+            ),
+            "feed_caps": dict(config.get("feed_caps") or {}),
+        },
         "breakdown": _breakdown(train, pool, skipped),
         "demozoo": _demozoo_stats(pool, skipped),
         "pool_credits": len({r["author_id"] for r in pool if r["author_id"]}),
@@ -261,13 +282,38 @@ def _summary(train, pool, skipped, config, guard, signals, feedback, table, stat
     }
 
 
-def build(folder: Path):
+def build(
+    folder: Path,
+    *,
+    auto_strict_pass: bool | None = None,
+    limit: int | None = None,
+    feed_caps: dict[str, int] | None = None,
+):
     with LOCK:
-        return _build(folder.resolve())
+        return _build(
+            folder.resolve(),
+            auto_strict_pass=auto_strict_pass,
+            limit=limit,
+            feed_caps=feed_caps,
+        )
 
 
-def _build(folder):
-    config = _read(inside(folder, folder / "curator.json"))
+def _build(
+    folder,
+    *,
+    auto_strict_pass: bool | None = None,
+    limit: int | None = None,
+    feed_caps: dict[str, int] | None = None,
+):
+    config = dict(_read(inside(folder, folder / "curator.json")))
+    if auto_strict_pass is not None:
+        config["auto_strict_pass"] = bool(auto_strict_pass)
+    if limit is not None:
+        config["limit"] = int(limit)
+    if feed_caps is not None:
+        merged_caps = dict(config.get("feed_caps") or {})
+        merged_caps.update(feed_caps)
+        config["feed_caps"] = merged_caps
     if config.get("schema_version") != 1:
         raise ValueError("Expected Curator config v1")
     for sub in ("inbox", "cache", "images", "normalized", "draft"):
