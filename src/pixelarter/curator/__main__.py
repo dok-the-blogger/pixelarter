@@ -9,6 +9,20 @@ from pixelarter.curator.feeds import FEEDS
 from pixelarter.curator.harvest import collect
 
 
+def parse_feed_caps(items):
+    caps = {}
+    for raw in items or ():
+        if "=" not in raw:
+            raise ValueError(f"Expected FEED=N for --feed-cap, got {raw!r}")
+        feed, count = raw.split("=", 1)
+        name = feed.strip().casefold()
+        value = int(count.strip())
+        if not name or value < 1:
+            raise ValueError(f"Invalid --feed-cap {raw!r}")
+        caps[name] = value
+    return caps
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="Curator Lab folder containing curator.json")
@@ -31,9 +45,30 @@ def main():
     )
     parser.add_argument("--tag", action="append", default=[])
     parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument(
+        "--auto-strict-pass",
+        action="store_true",
+        help="Include unrated native 1x works with structure.verdict=='pass' in train draft",
+    )
+    parser.add_argument(
+        "--draft-limit",
+        type=int,
+        default=None,
+        help="Override draft export limit for this build without mutating curator.json",
+    )
+    parser.add_argument(
+        "--feed-cap",
+        action="append",
+        default=[],
+        help="Cap selected works from a specific feed as FEED=N (e.g. --feed-cap lpc=25)",
+    )
     args = parser.parse_args()
     if (args.feed and not args.collect) or (args.collect and args.tag):
         parser.error("Use --feed with --collect and --tag with --fetch")
+    try:
+        feed_caps = parse_feed_caps(args.feed_cap) if args.feed_cap else None
+    except ValueError as exc:
+        parser.error(str(exc))
     folder = args.folder.resolve()
     folder.mkdir(exist_ok=True, parents=True)
     if args.import_feedback:
@@ -48,7 +83,18 @@ def main():
                 fetch(folder, args.fetch, args.tag, args.limit, args.commons), ensure_ascii=False
             )
         )
-    print(json.dumps(build(folder), ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            build(
+                folder,
+                auto_strict_pass=True if args.auto_strict_pass else None,
+                limit=args.draft_limit,
+                feed_caps=feed_caps,
+            ),
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":
