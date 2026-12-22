@@ -1,6 +1,8 @@
 # Stage 11 Multi-Scale Region Context (1/4x + 1/8x) + Exterior Background Head (24 epochs, differential LR)
-# Warm-start from Stage 10 (`3401bb65` / `stage10_warmstart`) or Stage 9E Ultra (`200e58a4`)
-# over frozen Stage 8.7 F Pass-1 teacher (`--teacher-weights <stage87.pt> --init-weights <stage10_or_9e.pt>`).
+# Warm-start pinned to Stage 10 (`15cf12e8-f5b4-5d04-b7ac-746db0195bf8`, `stage10-hyst-99-50`)
+# over frozen Stage 8.7 F Pass-1 teacher (`--teacher-weights <stage87.pt> --init-weights <stage10.pt>`).
+# - Differential backbone LR (`stem_lr_mult: 0.30`, backbone LR 4.5e-5 at base 1.5e-4) opens stem plasticity
+#   enough to unlearn Stage 9E/10 collinear bridge inertia while preserving Wild idempotency stability.
 # - Train v6 pool mix: `portraits_micro` (0.18), `complex_silhouettes` (0.12), `art_v4` (0.40),
 #   `fonts_ui` (0.10), plus 0.20 base/ordinary pixel art.
 # - `unified_art_v5` profile adds `apply_palette_pocket_bleed` & `apply_false_bridge_split_defect`
@@ -41,7 +43,7 @@ model:
 training:
   epochs: 24
   lr: 0.00015
-  stem_lr_mult: 0.2
+  stem_lr_mult: 0.30
   device: "cuda"
   save_dir: "runs/selective_refiner_stage11_multiscale_v6"
   log_every_n_steps: 50
