@@ -417,3 +417,93 @@ def test_cli_check_perfect_and_strict_exit_codes(tmpdir):
     payload_up = json.loads(r_up_ok.stdout)
     assert payload_up["pixel_perfect"] is True
     assert payload_up["suspected_integer_scale"] == 8
+
+
+def _make_clean_binary_compact_sprite_with_orphans_and_aa() -> np.ndarray:
+    """Clean binary-transparent sprite (<=64 colors) with repeated-palette 1px details
+    and 1px intermediate shading edges (LPC-like character hair/shading)."""
+    data = np.zeros((32, 32, 4), dtype=np.uint8)
+    dark = [20, 20, 40, 255]
+    mid = [110, 110, 140, 255]
+    light = [200, 200, 240, 255]
+    accent = [220, 180, 60, 255]
+
+    # Touch all 4 edges (no empty transparent border) while keeping transparent corners
+    data[0:32, 6:26] = dark
+    data[6:26, 0:32] = dark
+    data[1:31, 7:25] = mid
+    data[7:25, 1:31] = mid
+    data[2:30, 8:24] = light
+    data[8:24, 2:30] = light
+
+    # Repeated-palette 1px orphan accents (each color repeats multiple times => noise_orphan_count == 0)
+    for y in range(4, 28, 2):
+        for x in range(10, 22, 2):
+            data[y, x] = accent
+    return data
+
+
+def _make_binary_sprite_with_noise_orphans() -> np.ndarray:
+    """Binary-transparent compact sprite with single-occurrence stray noise orphans."""
+    data = np.zeros((24, 24, 4), dtype=np.uint8)
+    data[4:20, 4:20] = [40, 40, 40, 255]
+    data[4:12, 4:12] = [200, 60, 60, 255]
+    # 10 unique single-occurrence colors placed as isolated 1px orphans
+    coords = [
+        (5, 13), (5, 15), (5, 17), (7, 13), (7, 15),
+        (13, 5), (13, 7), (15, 5), (15, 7), (17, 9),
+    ]
+    for idx, (y, x) in enumerate(coords):
+        data[y, x] = [15 + idx * 23, 230 - idx * 19, 30 + idx * 21, 255]
+    return data
+
+
+def _make_binary_sprite_large_palette_rgb_aa() -> np.ndarray:
+    """Binary-transparent sprite with >64 unique colors and RGB anti-aliasing."""
+    data = np.zeros((32, 32, 4), dtype=np.uint8)
+    dark = [0, 0, 0, 255]
+    light = [240, 240, 240, 255]
+    mid = [120, 120, 120, 255]
+    data[4:28, 4:28] = dark
+    data[6:26, 6:26] = light
+    data[5, 6:26] = mid
+    data[26, 6:26] = mid
+    data[6:26, 5] = mid
+    data[6:26, 26] = mid
+    # Add 70 distinct colors inside the sprite so num_unique > 64 (not compact palette)
+    for idx in range(70):
+        y = 8 + (idx // 10)
+        x = 8 + (idx % 10)
+        data[y, x] = [(idx * 17) % 250 + 1, (idx * 31) % 250 + 1, (idx * 47) % 250 + 1, 255]
+    return data
+
+
+def test_strict_allows_clean_binary_compact_sprite_with_repeated_orphans_and_aa():
+    from pixelarter.ingest.analyzer import analyze_orphans, analyze_rgb_antialiasing
+
+    data = _make_clean_binary_compact_sprite_with_orphans_and_aa()
+    orphan_count, noise_orphan_count, orphan_ratio = analyze_orphans(data)
+    raw_aa, _, _ = analyze_rgb_antialiasing(data)
+    assert orphan_count >= 5 and noise_orphan_count == 0 and orphan_ratio > 0.05
+    assert raw_aa is True
+
+    res = inspect_image(data, strict=True)
+    assert res.verdict == Verdict.ACCEPTED
+    assert res.has_rgb_antialiasing is False
+    assert not any("orphan" in r.lower() for r in res.reasons)
+    assert not any("anti-aliasing" in r.lower() for r in res.reasons)
+
+
+def test_strict_rejects_binary_sprite_with_single_occurrence_noise_orphans():
+    data = _make_binary_sprite_with_noise_orphans()
+    res = inspect_image(data, strict=True)
+    assert res.verdict == Verdict.REJECTED
+    assert any("orphan" in r.lower() for r in res.reasons)
+
+
+def test_strict_rejects_binary_sprite_large_palette_rgb_aa():
+    data = _make_binary_sprite_large_palette_rgb_aa()
+    res = inspect_image(data, strict=True)
+    assert res.verdict == Verdict.REJECTED
+    assert res.has_rgb_antialiasing is True
+    assert any("anti-aliasing" in r.lower() for r in res.reasons)

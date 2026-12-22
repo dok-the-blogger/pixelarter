@@ -252,3 +252,52 @@ def test_failed_records_yield_to_fresh_entries_and_can_recover(tmp_path):
     assert attempt()["downloaded"] == 1
     broken.clear()
     assert attempt()["duplicate_files"] == 3
+
+
+def test_sparse_transparent_canvas_uses_bbox_dhash_without_touching_global_dhash(tmp_path):
+    from PIL import Image
+
+    from pixelarter.curator.profiles import CACHE_VERSION, describe
+    from pixelarter.data.corpus import dhash64
+
+    assert CACHE_VERSION == "profile-v6"
+
+    def save_sprite(name: str, patch: np.ndarray) -> Path:
+        canvas = np.zeros((128, 256, 4), dtype=np.uint8)
+        h, w = patch.shape[:2]
+        canvas[48 : 48 + h, 96 : 96 + w] = patch
+        out = tmp_path / name
+        Image.fromarray(canvas, "RGBA").save(out)
+        return out
+
+    # Two distinct 24x24 sprites on a sparse 256x128 transparent sheet (~1.8% visible)
+    patch_a = np.zeros((24, 24, 4), dtype=np.uint8)
+    patch_a[2:22, 4:20] = [220, 40, 40, 255]
+    patch_a[4:10, 6:18] = [250, 230, 80, 255]
+    patch_a[12:20, 6:12] = [30, 30, 120, 255]
+
+    patch_b = np.zeros((24, 24, 4), dtype=np.uint8)
+    patch_b[6:18, 2:22] = [30, 180, 90, 255]
+    patch_b[8:16, 12:20] = [240, 240, 240, 255]
+    patch_b[2:8, 10:14] = [40, 40, 40, 255]
+
+    patch_a_mirror = patch_a[:, ::-1].copy()
+
+    curator_dir = tmp_path / "curator"
+    rec_a = describe(save_sprite("a.png", patch_a), curator_dir, candidate=True)
+    rec_b = describe(save_sprite("b.png", patch_b), curator_dir, candidate=True)
+    rec_a_mir = describe(save_sprite("a_mir.png", patch_a_mirror), curator_dir, candidate=True)
+
+    # Distinct sparse sprites must NOT collide in DuplicateIndex
+    index = DuplicateIndex(3)
+    index.add({**rec_a, "role": "inbox"})
+    assert index.match({**rec_b, "role": "inbox"}) is None
+    # Mirrored copy of the same sparse sprite MUST still match as near-duplicate
+    mir_match = index.match({**rec_a_mir, "role": "inbox"})
+    assert mir_match is not None and mir_match[1] == "near"
+
+    # Global corpus.dhash64 remains uncropped and unchanged
+    full_a = np.asarray(Image.open(tmp_path / "a.png").convert("RGBA"))
+    full_vis = full_a[:, :, :3].copy()
+    full_vis[full_a[:, :, 3] == 0] = 128
+    assert f"{dhash64(full_vis):016x}" != rec_a["dhash"]
