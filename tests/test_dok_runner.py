@@ -600,3 +600,62 @@ def test_export_split_manifest_format_independent_png_vs_pixelart(tmp_path: Path
     cli_data = json.loads(cli_out.read_text(encoding="utf-8"))
     assert cli_data["items"][0]["pool"] == "complex_silhouettes"
     assert cli_data["items"][0]["item_hash"] == pa_item["item_hash"]
+
+
+def test_export_split_manifest_dir_with_manifest_jsonl_and_file_sha256(tmp_path: Path) -> None:
+    import numpy as np
+
+    from pixelarter.config import load_config
+    from pixelarter.dok_runner import _apply_dataset_override
+    from pixelarter.formats.pixelart import save_pixelart
+    from pixelarter.models.pixelart import PixelArtImage
+
+    ds_dir = tmp_path / "train_v6"
+    (ds_dir / "sub").mkdir(parents=True)
+    pa_path = ds_dir / "sub" / "sprite.pixelart"
+    indices = np.zeros((16, 16), dtype=np.uint8)
+    indices[3:12, 4:11] = 1
+    save_pixelart(
+        PixelArtImage(
+            width=16,
+            height=16,
+            palette_mode="embedded",
+            palette_id=None,
+            palette=["#000000", "#44aa88"],
+            transparent_index=0,
+            indices=indices,
+            metadata={},
+        ),
+        pa_path,
+    )
+    (ds_dir / "manifest.jsonl").write_text(
+        json.dumps(
+            {
+                "path": "sub/sprite.pixelart",
+                "pool": "complex_silhouettes",
+                "source_group": "arknights",
+                "author_id": "artist-ak",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    exported = export_split_manifest(
+        source=ds_dir,
+        name="train_v6",
+        split_role="train",
+        out_path=tmp_path / "out_manifest.json",
+    )
+    assert len(exported["items"]) == 1
+    item = exported["items"][0]
+    assert item["pool"] == "complex_silhouettes"
+    assert item["path"] == "sub/sprite.pixelart"
+    assert item["rel_path"] == "sub/sprite.pixelart"
+    assert item["file_sha256"] == sha256_file(pa_path)
+    assert item["item_hash"] != item["file_sha256"]
+
+    smoke_cfg = load_config(str(REPO_ROOT / "configs" / "selective_refiner_stage11_multiscale_v6_smoke.yaml"))
+    overridden = _apply_dataset_override(smoke_cfg, ds_dir / "manifest.jsonl")
+    assert overridden.dataset.data_dir == str(ds_dir / "manifest.jsonl")
+    assert overridden.dataset.manifest_path == str(ds_dir / "manifest.jsonl")
