@@ -927,6 +927,8 @@ def _build_criterion(
         return SelectiveRefinerLoss.v4().to(device), None
     if config.training.loss == "selective_refiner_v5":
         return SelectiveRefinerLoss.v5().to(device), None
+    if config.training.loss == "selective_refiner_v6":
+        return SelectiveRefinerLoss.v6().to(device), None
     return nn.L1Loss() if config.training.loss == "l1" else nn.MSELoss(), None
 
 
@@ -1267,6 +1269,16 @@ def _run_selective_refiner_step(
         if "is_clean_source" in batch
         else None
     )
+    bleed_mask = (
+        batch["bleed_mask"].to(device, non_blocking=non_blocking)
+        if "bleed_mask" in batch
+        else None
+    )
+    bridge_split_mask = (
+        batch["bridge_split_mask"].to(device, non_blocking=non_blocking)
+        if "bridge_split_mask" in batch
+        else None
+    )
     th, tw = targets.shape[-2:]
     _, _, in_h, in_w = f_raw.shape
     in_hs, in_ws = (in_h - th) // 2, (in_w - tw) // 2
@@ -1305,6 +1317,8 @@ def _run_selective_refiner_step(
         clean_arc_mask=clean_arc_mask,
         refine_mode=refine_mode,
         is_clean_source=is_clean_source,
+        bleed_mask=bleed_mask,
+        bridge_split_mask=bridge_split_mask,
     )
     for k, v in batch_comps.items():
         comp_sums[k] = comp_sums.get(k, 0.0) + v
@@ -1312,6 +1326,25 @@ def _run_selective_refiner_step(
         loss, trainable_params, optimizer, scaler, max_grad_norm=max_grad_norm
     )
     return float(loss.item()), norm, skipped
+
+
+def _accumulate_selective_exposures(
+    batch: dict[str, torch.Tensor], gap_counts: torch.Tensor, counters: dict[str, int]
+) -> None:
+    if "sampled_gaps" in batch:
+        counts = batch["sampled_gaps"]
+        gap_counts += counts.sum(0)
+        counters["patches_with_long"] += int((counts[:, 2:].sum(1) > 0).sum())
+    if "sampled_arc_gaps" in batch:
+        counters["sampled_arc_events"] += int(batch["sampled_arc_gaps"].sum())
+    for key, counter_key in (
+        ("arc_gap_mask", "patches_with_arc"),
+        ("opening_mask", "patches_with_opening"),
+        ("bleed_mask", "patches_with_bleed"),
+        ("bridge_split_mask", "patches_with_split"),
+    ):
+        if key in batch:
+            counters[counter_key] += int((batch[key].flatten(1).sum(1) > 0).sum())
 
 
 def _run_selective_refiner_epoch(
@@ -1336,21 +1369,16 @@ def _run_selective_refiner_epoch(
     use_amp = amp_dtype is not None
     progress_bar = tqdm(dataloader, total=len(dataloader), desc=epoch_desc)
     gap_counts = torch.zeros(5, dtype=torch.int64)
-    patches_with_long = 0
-    patches_with_opening = 0
-    patches_with_arc = 0
-    sampled_arc_events = 0
+    counters = {
+        "patches_with_long": 0,
+        "patches_with_opening": 0,
+        "patches_with_arc": 0,
+        "patches_with_bleed": 0,
+        "patches_with_split": 0,
+        "sampled_arc_events": 0,
+    }
     for i, batch in enumerate(progress_bar):
-        if "sampled_gaps" in batch:
-            counts = batch["sampled_gaps"]
-            gap_counts += counts.sum(0)
-            patches_with_long += int((counts[:, 2:].sum(1) > 0).sum())
-        if "sampled_arc_gaps" in batch:
-            sampled_arc_events += int(batch["sampled_arc_gaps"].sum())
-        if "arc_gap_mask" in batch:
-            patches_with_arc += int((batch["arc_gap_mask"].flatten(1).sum(1) > 0).sum())
-        if "opening_mask" in batch:
-            patches_with_opening += int((batch["opening_mask"].flatten(1).sum(1) > 0).sum())
+        _accumulate_selective_exposures(batch, gap_counts, counters)
         batch_loss, norm, skipped = _run_selective_refiner_step(
             model,
             trainable_params,
@@ -1376,12 +1404,16 @@ def _run_selective_refiner_epoch(
     avg_loss = float(total_loss / steps)
     avg_comps = {k: float(v / steps) for k, v in comp_sums.items()} if comp_sums else None
     exposures = {f"gap_{n}px": int(v) for n, v in enumerate(gap_counts.tolist(), 1)}
-    exposures["patches_with_long"] = patches_with_long
+    exposures["patches_with_long"] = counters["patches_with_long"]
     if getattr(criterion, "opening_protect_weight", 0.0) > 0.0:
-        exposures["patches_with_opening"] = patches_with_opening
+        exposures["patches_with_opening"] = counters["patches_with_opening"]
     if getattr(criterion, "arc_proposal_weight", 0.0) > 0.0:
-        exposures["patches_with_arc"] = patches_with_arc
-        exposures["arc_gap_events"] = sampled_arc_events
+        exposures["patches_with_arc"] = counters["patches_with_arc"]
+        exposures["arc_gap_events"] = counters["sampled_arc_events"]
+    if getattr(criterion, "bleed_gate_weight", 0.0) > 0.0:
+        exposures["patches_with_bleed"] = counters["patches_with_bleed"]
+    if getattr(criterion, "split_gate_weight", 0.0) > 0.0:
+        exposures["patches_with_split"] = counters["patches_with_split"]
     return avg_loss, avg_comps, gradients, exposures
 
 
@@ -1742,10 +1774,14 @@ def _build_selective_teacher_cache(
         "selective_refiner_v3",
         "selective_refiner_v4",
         "selective_refiner_v5",
+        "selective_refiner_v6",
     )
     is_v4 = is_selective and config.training.loss == "selective_refiner_v4"
-    is_v5 = is_selective and config.training.loss == "selective_refiner_v5"
-    is_v4_data = is_v5 and config.degradation.profile == "unified_art_v4"
+    is_v5 = is_selective and config.training.loss in (
+        "selective_refiner_v5",
+        "selective_refiner_v6",
+    )
+    is_v4_data = is_v5 and config.degradation.profile in ("unified_art_v4", "unified_art_v5")
     return Pass1TeacherCache(
         teacher,
         [],
@@ -1866,8 +1902,13 @@ def _attach_teacher_cache_to_dataset(
         "selective_refiner_v3",
         "selective_refiner_v4",
         "selective_refiner_v5",
+        "selective_refiner_v6",
     )
-    is_v5 = is_selective and config.training.loss == "selective_refiner_v5"
+    is_v5 = is_selective and config.training.loss in (
+        "selective_refiner_v5",
+        "selective_refiner_v6",
+    )
+    is_v6 = is_selective and config.training.loss == "selective_refiner_v6"
     if teacher_cache is None and teacher_from is not None:
         teacher, t_win, t_tgt = load_pass1_teacher(
             teacher_from,
@@ -1893,6 +1934,7 @@ def _attach_teacher_cache_to_dataset(
                 else (SELECTIVE_V2_OPENING_ANCHOR_PROB if is_v2 else 0.0)
             ),
             arc_anchor_share=SELECTIVE_V5_ARC_ANCHOR_SHARE if is_v5 else 0.35,
+            emit_v6_masks=is_v6,
         )
     elif getattr(model, "uses_global_canvas_palette", False):
         dataset.enable_candidate_palette(palette_size=int(getattr(model, "palette_size", 64)))
@@ -2023,7 +2065,7 @@ def _run_training_epochs(
     ckpt_every_epochs = getattr(config.training, "checkpoint_every_epochs", None)
     refresh_every = (
         TEACHER_V5_REFRESH_EVERY_N_EPOCHS
-        if config.training.loss == "selective_refiner_v5"
+        if config.training.loss in ("selective_refiner_v5", "selective_refiner_v6")
         else TEACHER_REFRESH_EVERY_N_EPOCHS
     )
     session_seconds = 0.0

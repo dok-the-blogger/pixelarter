@@ -16,10 +16,13 @@ from .pass2_palette import (
 )
 from .pseudo_pixelart import (
     apply_background_bleed,
+    apply_false_bridge_split_defect,
+    apply_palette_pocket_bleed,
     apply_pseudo_pixelart_defects,
     apply_pseudo_pixelart_v2_defects,
     apply_pseudo_pixelart_v3_defects,
     apply_pseudo_pixelart_v4_defects,
+    apply_pseudo_pixelart_v5_defects_with_masks,
 )
 
 _SPARSE_REPLACEMENT_PROBS = {
@@ -32,6 +35,7 @@ _SPARSE_REPLACEMENT_PROBS = {
     "unified_art_v2": 0.03,
     "unified_art_v3": 0.03,
     "unified_art_v4": 0.03,
+    "unified_art_v5": 0.03,
 }
 _RESCALE_PROBS = {
     "near_pixelart_rescale_v1": 0.30,
@@ -44,6 +48,7 @@ _RESCALE_PROBS = {
     "unified_art_v2": 0.03,
     "unified_art_v3": 0.03,
     "unified_art_v4": 0.03,
+    "unified_art_v5": 0.03,
 }
 _QUASI_GRID_SPECS: tuple[tuple[int, int], ...] = (
     (2, 2),
@@ -228,6 +233,8 @@ class DegradationPipeline:
         ]
         self._last_refine_mode: float = 0.0
         self._last_clean_identity: bool = False
+        self._last_bleed_mask: np.ndarray | None = None
+        self._last_bridge_split_mask: np.ndarray | None = None
 
     def sparse_replacement_prob(self) -> float:
         """Probability of synthesizing whole-work sparse single-pixel color replacements."""
@@ -256,6 +263,7 @@ class DegradationPipeline:
                 "unified_art_v2",
                 "unified_art_v3",
                 "unified_art_v4",
+                "unified_art_v5",
             )
         )
 
@@ -275,6 +283,7 @@ class DegradationPipeline:
                 "unified_art_v2",
                 "unified_art_v3",
                 "unified_art_v4",
+                "unified_art_v5",
             )
         )
 
@@ -316,6 +325,7 @@ class DegradationPipeline:
                 "unified_art_v2",
                 "unified_art_v3",
                 "unified_art_v4",
+                "unified_art_v5",
             )
             and random.random() < 0.12
         ):
@@ -328,6 +338,8 @@ class DegradationPipeline:
         """Apply the profile when the supplied image is the entire work."""
         self._last_refine_mode = 0.0
         self._last_clean_identity = not self.cfg.enabled
+        self._last_bleed_mask = None
+        self._last_bridge_split_mask = None
         size = self.sample_rescale_size(img.size)
         if size is not None:
             return self.degrade_rescaled_work(bilinear_round_trip(img, size))
@@ -343,9 +355,24 @@ class DegradationPipeline:
         out = self.apply(img)
         return out, self._last_refine_mode, self._last_clean_identity
 
+    def apply_with_masks(
+        self, img: Image.Image
+    ) -> tuple[Image.Image, float, bool, np.ndarray | None, np.ndarray | None]:
+        """Apply degradation and also return optional `(bleed_mask, bridge_split_mask)`."""
+        out = self.apply(img)
+        return (
+            out,
+            self._last_refine_mode,
+            self._last_clean_identity,
+            self._last_bleed_mask,
+            self._last_bridge_split_mask,
+        )
+
     def apply_local(self, img: Image.Image) -> Image.Image:
         """Apply the patch-local part after sample_rescale_size selected no whole-work resize."""
         self._last_refine_mode = 0.0
+        self._last_bleed_mask = None
+        self._last_bridge_split_mask = None
         if not self.cfg.enabled:
             self._last_clean_identity = True
             return img
@@ -368,6 +395,7 @@ class DegradationPipeline:
             "unified_art_v2": self._unified_art_v2,
             "unified_art_v3": self._unified_art_v3,
             "unified_art_v4": self._unified_art_v4,
+            "unified_art_v5": self._unified_art_v5,
             "clean_weak_mix": self._clean_weak_mix,
             "restoration_v1": self._restoration_v1,
         }
@@ -764,6 +792,61 @@ class DegradationPipeline:
         if p < 0.84:
             return self._apply_background_bleed_branch(img)
         if p < 0.94:
+            return self._moderate_jpeg_blur(img)
+        rng = np.random.default_rng(random.getrandbits(64))
+        if random.random() < 0.65:
+            return apply_pass2_v3_drift_and_halo(img, rng)
+        return apply_pass2_v2_craft(img, rng, protect_subtle_ramps=True)
+
+    def _maybe_mild_jpeg(self, img: Image.Image, prob: float = 0.40) -> Image.Image:
+        if random.random() < prob:
+            quality = random.randint(80, 95)
+            subsampling = 2 if random.random() < 0.65 else 0
+            return _jpeg_with_phase(
+                img, quality, subsampling=subsampling, phase=_sample_v3_jpeg_phase()
+            )
+        return img
+
+    def _unified_art_v5(self, img: Image.Image) -> Image.Image:
+        """Stage 11 unified art mix with exact pocket-bleed & false-bridge split masks:
+        - 12% clean 1x identity lock (`refine_mode=0.0`, `is_clean_identity=True`)
+        - 42% quasi-pixel-art craft v5 + pocket bleed + false-bridge split (`refine_mode=0.0`)
+        - 14% smooth-brush / AA round-trip + optional pocket bleed / false bridge (`refine_mode=1.0`)
+        - 12% dedicated hard exterior palette-pocket bleed + optional mild JPEG (`refine_mode=0.0`)
+        - 10% dedicated multi-tone false-bridge split defect + optional mild JPEG (`refine_mode=0.0`)
+        - 6% moderate JPEG 72-95 / light blur 0.20-0.50 (`refine_mode=0.0`)
+        - 4% Pass-2 subtle palette drift / halo / craft residual (`refine_mode=0.0`)
+        """
+        p = random.random()
+        if p < 0.12:
+            self._last_clean_identity = True
+            return img
+        if p < 0.54:
+            deg, b_mask, s_mask = apply_pseudo_pixelart_v5_defects_with_masks(img)
+            self._last_bleed_mask = b_mask
+            self._last_bridge_split_mask = s_mask
+            return self._apply_quasi_tail(deg)
+        if p < 0.68:
+            self._last_refine_mode = 1.0
+            arr = np.asarray(img.convert("RGB"))
+            if random.random() < 0.45:
+                arr, b_mask = apply_palette_pocket_bleed(arr)
+                self._last_bleed_mask = b_mask
+            if random.random() < 0.35:
+                arr, s_mask = apply_false_bridge_split_defect(arr)
+                self._last_bridge_split_mask = s_mask
+            return self._smooth_illustration_round_trip(Image.fromarray(arr, mode="RGB"))
+        if p < 0.80:
+            arr = np.asarray(img.convert("RGB"))
+            bled, b_mask = apply_palette_pocket_bleed(arr)
+            self._last_bleed_mask = b_mask
+            return self._maybe_mild_jpeg(Image.fromarray(bled, mode="RGB"))
+        if p < 0.90:
+            arr = np.asarray(img.convert("RGB"))
+            bridged, s_mask = apply_false_bridge_split_defect(arr)
+            self._last_bridge_split_mask = s_mask
+            return self._maybe_mild_jpeg(Image.fromarray(bridged, mode="RGB"))
+        if p < 0.96:
             return self._moderate_jpeg_blur(img)
         rng = np.random.default_rng(random.getrandbits(64))
         if random.random() < 0.65:

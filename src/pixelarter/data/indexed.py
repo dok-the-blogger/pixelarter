@@ -34,6 +34,8 @@ DETAIL_OVERSAMPLE_PROB = 0.35
 GLOBAL_PALETTE_DROPOUT_PROB = 0.08
 ART_V4_POOL_NAME = "art_v4"
 FONTS_UI_POOL_NAME = "fonts_ui"
+PORTRAITS_MICRO_POOL_NAME = "portraits_micro"
+COMPLEX_SILHOUETTES_POOL_NAME = "complex_silhouettes"
 ART_V4_POOL_PROB = 0.35
 
 _PatchReplacement = tuple[int, int, tuple[int, int, int]]
@@ -495,29 +497,54 @@ class IndexedPixelartDataset(Dataset):
         self._gap_anchor_prob = 0.0
         self._opening_anchor_prob = 0.0
         self._arc_anchor_share = 0.35
+        self._emit_v6_masks = False
         self._teacher_cache: Any = None
         self._teacher_mix_prob = 0.38
 
     def _configure_pools(self, config: DatasetConfig) -> None:
         self._art_v4_pool_prob = float(getattr(config, "art_v4_pool_prob", ART_V4_POOL_PROB))
         self._fonts_ui_pool_prob = float(getattr(config, "fonts_ui_pool_prob", 0.0))
+        self._portraits_micro_pool_prob = float(
+            getattr(config, "portraits_micro_pool_prob", 0.0)
+        )
+        self._complex_silhouettes_pool_prob = float(
+            getattr(config, "complex_silhouettes_pool_prob", 0.0)
+        )
         self._art_pool_paths = []
         self._fonts_ui_pool_paths = []
+        self._portraits_micro_pool_paths = []
+        self._complex_silhouettes_pool_paths = []
         self._base_pool_paths = []
+        extra_buckets: dict[str, list[Path]] = {}
+        if self._fonts_ui_pool_prob:
+            extra_buckets[FONTS_UI_POOL_NAME] = self._fonts_ui_pool_paths
+        if self._portraits_micro_pool_prob:
+            extra_buckets[PORTRAITS_MICRO_POOL_NAME] = self._portraits_micro_pool_paths
+        if self._complex_silhouettes_pool_prob:
+            extra_buckets[COMPLEX_SILHOUETTES_POOL_NAME] = self._complex_silhouettes_pool_paths
+
         for path, pool in zip(self.image_paths, self.image_pools, strict=True):
             if pool == ART_V4_POOL_NAME:
                 self._art_pool_paths.append(path)
-            elif self._fonts_ui_pool_prob and pool == FONTS_UI_POOL_NAME:
-                self._fonts_ui_pool_paths.append(path)
+            elif pool in extra_buckets:
+                extra_buckets[pool].append(path)
             else:
                 self._base_pool_paths.append(path)
-        if self._fonts_ui_pool_prob:
-            if not self._fonts_ui_pool_paths or not self._base_pool_paths:
-                raise ValueError("fonts_ui sampling requires labeled fonts_ui and ordinary works")
-            if self._art_v4_pool_prob and not self._art_pool_paths:
-                raise ValueError("fonts_ui sampling with positive art_v4 probability requires Art")
-            if len(set(self.image_paths)) != len(self.image_paths):
-                raise ValueError("fonts_ui sampling requires unique work paths")
+
+        if extra_buckets:
+            self._validate_active_pools(extra_buckets)
+
+    def _validate_active_pools(self, extra_buckets: dict[str, list[Path]]) -> None:
+        active_label = ", ".join(extra_buckets.keys())
+        if not self._base_pool_paths:
+            raise ValueError(f"{active_label} sampling requires labeled base/ordinary works")
+        for pool_name, paths in extra_buckets.items():
+            if not paths:
+                raise ValueError(f"{pool_name} sampling requires labeled {pool_name} works")
+        if self._art_v4_pool_prob and not self._art_pool_paths:
+            raise ValueError(f"{active_label} sampling with positive art_v4 probability requires Art")
+        if len(set(self.image_paths)) != len(self.image_paths):
+            raise ValueError(f"{active_label} sampling requires unique work paths")
 
     def enable_candidate_palette(self, palette_size: int = 64) -> None:
         self._return_candidate_palette = True
@@ -530,6 +557,7 @@ class IndexedPixelartDataset(Dataset):
         gap_anchor_prob: float = 0.0,
         opening_anchor_prob: float = 0.0,
         arc_anchor_share: float = 0.35,
+        emit_v6_masks: bool = False,
     ) -> None:
         self._return_candidate_palette = True
         self._selective_refiner_mode = True
@@ -537,6 +565,7 @@ class IndexedPixelartDataset(Dataset):
         self._gap_anchor_prob = float(gap_anchor_prob)
         self._opening_anchor_prob = float(opening_anchor_prob)
         self._arc_anchor_share = float(arc_anchor_share)
+        self._emit_v6_masks = bool(emit_v6_masks)
 
     def set_pass1_teacher_cache(self, cache: Any, *, real_mix_prob: float = 0.38) -> None:
         self._teacher_cache = cache
@@ -704,6 +733,8 @@ class IndexedPixelartDataset(Dataset):
         tuple[Stroke, ...],
         float,
         bool,
+        np.ndarray | None,
+        np.ndarray | None,
     ]:
         """Return the paired crop, masks, palettes, diagnostic events, and mode metadata."""
         entry = (
@@ -715,6 +746,10 @@ class IndexedPixelartDataset(Dataset):
             f_raw_u8 = entry.pass1_u8[np.ix_(ys, xs)].copy()
             source_u8 = entry.source_u8[np.ix_(ys, xs)].copy()
             vis_full_u8 = entry.visible_u8[np.ix_(ys, xs)].copy()
+            bleed_u8 = getattr(entry, "bleed_mask_u8", None)
+            split_u8 = getattr(entry, "bridge_split_mask_u8", None)
+            bleed_crop = bleed_u8[np.ix_(ys, xs)].copy() if bleed_u8 is not None else None
+            split_crop = split_u8[np.ix_(ys, xs)].copy() if split_u8 is not None else None
             use_global = None if random() < GLOBAL_PALETTE_DROPOUT_PROB else entry.global_palette
             cand_np = build_single_tile_stage82_palette(
                 f_raw_u8,
@@ -734,11 +769,15 @@ class IndexedPixelartDataset(Dataset):
                 getattr(entry, "line_tips", ()),
                 float(getattr(entry, "refine_mode", 0.0)),
                 bool(getattr(entry, "is_clean_source", False)),
+                bleed_crop,
+                split_crop,
             )
 
         full_rgb = work.rgb(work.indices)
         refine_mode = 0.0
         is_clean_source = False
+        bleed_full: np.ndarray | None = None
+        split_full: np.ndarray | None = None
         if replacements is not None:
             full_deg = full_rgb.copy()
             for ry, rx, new_rgb in replacements:
@@ -747,11 +786,21 @@ class IndexedPixelartDataset(Dataset):
             full_deg = full_rgb
             is_clean_source = True
         else:
-            deg_img, refine_mode, is_clean_source = self.pipeline.apply_with_mode(
-                Image.fromarray(full_rgb, mode="RGB")
+            deg_img, refine_mode, is_clean_source, bleed_full, split_full = (
+                self.pipeline.apply_with_masks(Image.fromarray(full_rgb, mode="RGB"))
             )
             full_deg = np.asarray(deg_img, dtype=np.uint8)
         patch_u8 = full_deg[np.ix_(ys, xs)].copy()
+        bleed_crop = (
+            bleed_full[np.ix_(ys, xs)].astype(np.uint8, copy=True)
+            if bleed_full is not None
+            else None
+        )
+        split_crop = (
+            split_full[np.ix_(ys, xs)].astype(np.uint8, copy=True)
+            if split_full is not None
+            else None
+        )
         if work.transparent_index is None:
             vis_full_u8 = np.ones((len(ys), len(xs)), dtype=np.uint8)
             vis_pal = work.palette
@@ -784,6 +833,8 @@ class IndexedPixelartDataset(Dataset):
             (),
             float(refine_mode),
             bool(is_clean_source),
+            bleed_crop,
+            split_crop,
         )
 
     def _render_input_tensor(
@@ -822,14 +873,27 @@ class IndexedPixelartDataset(Dataset):
         }
 
     def _choose_work(self) -> Path:
-        # Keep the previous number and order of RNG calls when the extra pool is off.
-        if not self._fonts_ui_pool_paths and not (self._art_pool_paths and self._base_pool_paths):
+        # Keep the previous number and order of RNG calls when extra pools are off.
+        has_extra = bool(
+            self._fonts_ui_pool_paths
+            or self._portraits_micro_pool_paths
+            or self._complex_silhouettes_pool_paths
+        )
+        if not has_extra and not (self._art_pool_paths and self._base_pool_paths):
             return choice(self.image_paths)
         draw = random()
-        if draw < self._art_v4_pool_prob:
+        threshold = self._art_v4_pool_prob
+        if draw < threshold:
             return choice(self._art_pool_paths)
-        if draw < self._art_v4_pool_prob + self._fonts_ui_pool_prob:
+        threshold += self._fonts_ui_pool_prob
+        if draw < threshold:
             return choice(self._fonts_ui_pool_paths)
+        threshold += self._portraits_micro_pool_prob
+        if draw < threshold:
+            return choice(self._portraits_micro_pool_paths)
+        threshold += self._complex_silhouettes_pool_prob
+        if draw < threshold:
+            return choice(self._complex_silhouettes_pool_paths)
         return choice(self._base_pool_paths)
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
@@ -862,6 +926,8 @@ class IndexedPixelartDataset(Dataset):
         line_tips: tuple[Stroke, ...] = ()
         refine_mode = 0.0
         is_clean_source = False
+        bleed_crop_u8: np.ndarray | None = None
+        split_crop_u8: np.ndarray | None = None
         if self._selective_refiner_mode:
             (
                 input_rgb,
@@ -876,6 +942,8 @@ class IndexedPixelartDataset(Dataset):
                 line_tips,
                 refine_mode,
                 is_clean_source,
+                bleed_crop_u8,
+                split_crop_u8,
             ) = self._render_selective_refiner_patch(chosen_path, work, ys, xs, replacements)
         elif self._return_candidate_palette:
             input_rgb, cand_palette = self._render_global_conditioned_patch(
@@ -949,6 +1017,20 @@ class IndexedPixelartDataset(Dataset):
             )
             result["sampled_gaps"] = _sampled_gaps(gaps, t_ys[t_yv], t_xs[t_xv])
             result["sampled_arc_gaps"] = _sampled_arc_gaps(arc_gaps, t_ys[t_yv], t_xs[t_xv])
+            if self._emit_v6_masks:
+                t_valid = valid[center, center]
+                bleed_t = (
+                    (t_valid & (bleed_crop_u8[center, center] > 0)).astype(np.float32)
+                    if bleed_crop_u8 is not None
+                    else np.zeros((self.target_size, self.target_size), dtype=np.float32)
+                )
+                split_t = (
+                    (t_valid & (split_crop_u8[center, center] > 0)).astype(np.float32)
+                    if split_crop_u8 is not None
+                    else np.zeros((self.target_size, self.target_size), dtype=np.float32)
+                )
+                result["bleed_mask"] = torch.from_numpy(bleed_t).unsqueeze(0)
+                result["bridge_split_mask"] = torch.from_numpy(split_t).unsqueeze(0)
         return result
 
 

@@ -116,8 +116,19 @@ class PixelartDataset(Dataset):
             self.pipeline = self.indexed_dataset.pipeline
             return
 
-        if getattr(config, "fonts_ui_pool_prob", 0.0):
-            raise ValueError("fonts_ui sampling requires a labeled .pixelart manifest")
+        active_pools = [
+            name
+            for name, attr in (
+                ("fonts_ui", "fonts_ui_pool_prob"),
+                ("portraits_micro", "portraits_micro_pool_prob"),
+                ("complex_silhouettes", "complex_silhouettes_pool_prob"),
+            )
+            if getattr(config, attr, 0.0)
+        ]
+        if active_pools:
+            raise ValueError(
+                f"{', '.join(active_pools)} sampling requires a labeled .pixelart manifest"
+            )
         self.pipeline = DegradationPipeline(degradation_config)
 
         self.image_paths = sorted(
@@ -143,6 +154,7 @@ class PixelartDataset(Dataset):
         gap_anchor_prob: float = 0.0,
         opening_anchor_prob: float = 0.0,
         arc_anchor_share: float = 0.35,
+        emit_v6_masks: bool = False,
     ) -> None:
         self._return_candidate_palette = True
         self._selective_refiner_mode = True
@@ -150,12 +162,14 @@ class PixelartDataset(Dataset):
         self._gap_anchor_prob = float(gap_anchor_prob)
         self._opening_anchor_prob = float(opening_anchor_prob)
         self._arc_anchor_share = float(arc_anchor_share)
+        self._emit_v6_masks = bool(emit_v6_masks)
         if self.indexed_dataset is not None:
             self.indexed_dataset.enable_selective_refiner(
                 palette_size=palette_size,
                 gap_anchor_prob=gap_anchor_prob,
                 opening_anchor_prob=opening_anchor_prob,
                 arc_anchor_share=arc_anchor_share,
+                emit_v6_masks=emit_v6_masks,
             )
 
     def set_pass1_teacher_cache(self, cache: Any, *, real_mix_prob: float = 0.38) -> None:

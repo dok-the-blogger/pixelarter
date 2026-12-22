@@ -1403,6 +1403,12 @@ class SelectiveRefinerLoss(nn.Module):
         logit_false_margin_weight: float = 0.0,
         f_defect_proposal_weight: float = 0.0,
         f_defect_gate_weight: float = 0.0,
+        bleed_proposal_weight: float = 0.0,
+        bleed_gate_weight: float = 0.0,
+        bleed_focal_boost: float = 0.0,
+        split_proposal_weight: float = 0.0,
+        split_gate_weight: float = 0.0,
+        split_focal_boost: float = 0.0,
     ):
         super().__init__()
         self.residual_error_eps = float(residual_error_eps)
@@ -1436,6 +1442,12 @@ class SelectiveRefinerLoss(nn.Module):
         self.logit_false_margin_weight = float(logit_false_margin_weight)
         self.f_defect_proposal_weight = float(f_defect_proposal_weight)
         self.f_defect_gate_weight = float(f_defect_gate_weight)
+        self.bleed_proposal_weight = float(bleed_proposal_weight)
+        self.bleed_gate_weight = float(bleed_gate_weight)
+        self.bleed_focal_boost = float(bleed_focal_boost)
+        self.split_proposal_weight = float(split_proposal_weight)
+        self.split_gate_weight = float(split_gate_weight)
+        self.split_focal_boost = float(split_focal_boost)
 
     @classmethod
     def v2(cls) -> SelectiveRefinerLoss:
@@ -1522,6 +1534,43 @@ class SelectiveRefinerLoss(nn.Module):
             f_defect_gate_weight=1.15,
         )
 
+    @classmethod
+    def v6(cls) -> SelectiveRefinerLoss:
+        """Construct Stage 11 loss adding pocket-bleed & false-bridge split supervision + seed boost."""
+        return cls(
+            false_edit_weight=6.0,
+            miss_edit_weight=2.25,
+            false_edit_rgb_weight=5.0,
+            harmful_flip_weight=5.0,
+            gap_proposal_weight=1.75,
+            coarse_proposal_weight=0.90,
+            right_proposal_weight=0.40,
+            gap_gate_weight=1.30,
+            gap_focal_boost=3.0,
+            opening_protect_weight=1.60,
+            false_gate_margin=0.10,
+            false_gate_margin_weight=55.0,
+            auth1px_proposal_weight=1.25,
+            auth1px_gate_weight=1.0,
+            chord_protect_weight=2.0,
+            tip_protect_weight=1.75,
+            arc_proposal_weight=2.35,
+            arc_gate_weight=1.95,
+            arc_focal_boost=4.0,
+            helpful_seed_logit_target=5.0,
+            helpful_seed_logit_weight=0.18,
+            logit_false_margin=-2.0,
+            logit_false_margin_weight=0.35,
+            f_defect_proposal_weight=1.35,
+            f_defect_gate_weight=1.15,
+            bleed_proposal_weight=2.10,
+            bleed_gate_weight=1.80,
+            bleed_focal_boost=3.5,
+            split_proposal_weight=2.25,
+            split_gate_weight=1.95,
+            split_focal_boost=3.5,
+        )
+
     def _rgb_oklab_error_map(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         l1 = (pred.float() - target.float()).abs().mean(dim=1, keepdim=True)
         if self.oklab_weight <= 0.0:
@@ -1597,6 +1646,35 @@ class SelectiveRefinerLoss(nn.Module):
             return (bce_map * w * mask).sum() / denom
         return (bce_map * mask).sum() / denom
 
+    def _compute_helpful_seed_hinge(
+        self,
+        logits_f: torch.Tensor,
+        gap_err: torch.Tensor,
+        arc_err: torch.Tensor | None,
+        f_defect_err: torch.Tensor | None,
+        bleed_err: torch.Tensor | None,
+        split_err: torch.Tensor | None,
+        prop_helpful: torch.Tensor | None,
+    ) -> torch.Tensor:
+        zero = torch.zeros((), device=logits_f.device, dtype=torch.float32)
+        if self.helpful_seed_logit_weight <= 0.0 or prop_helpful is None:
+            return zero
+        seed_mask = gap_err * prop_helpful
+        for err_m, weight, active in (
+            (arc_err, 1.5, True),
+            (f_defect_err, 0.75, self.f_defect_gate_weight > 0.0),
+            (bleed_err, 1.35, self.bleed_gate_weight > 0.0),
+            (split_err, 1.50, self.split_gate_weight > 0.0),
+        ):
+            if active and err_m is not None:
+                seed_mask = (seed_mask + weight * (err_m * prop_helpful)).clamp_max(2.5)
+        if seed_mask.sum().item() <= 0.0:
+            return zero
+        seed_hinge = F.relu(self.helpful_seed_logit_target - logits_f) ** 2
+        return self.helpful_seed_logit_weight * (
+            (seed_hinge * seed_mask).sum() / seed_mask.sum().clamp_min(1.0)
+        )
+
     def _compute_positive_gate_terms(
         self,
         logits_f: torch.Tensor,
@@ -1606,6 +1684,8 @@ class SelectiveRefinerLoss(nn.Module):
         arc_err: torch.Tensor | None,
         f_defect_err: torch.Tensor | None,
         prop_helpful: torch.Tensor | None,
+        bleed_err: torch.Tensor | None = None,
+        split_err: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         zero = torch.zeros((), device=logits_f.device, dtype=torch.float32)
         p_detach = torch.sigmoid(logits_f).detach()
@@ -1624,17 +1704,21 @@ class SelectiveRefinerLoss(nn.Module):
             )
             total_pos = total_pos + self.arc_gate_weight * loss_gate_arc
 
-        if self.helpful_seed_logit_weight > 0.0 and prop_helpful is not None:
-            seed_mask = gap_err * prop_helpful
-            if arc_err is not None:
-                seed_mask = (seed_mask + 1.5 * (arc_err * prop_helpful)).clamp_max(2.5)
-            if f_defect_err is not None and self.f_defect_gate_weight > 0.0:
-                seed_mask = seed_mask + 0.75 * (f_defect_err * prop_helpful)
-            if seed_mask.sum().item() > 0.0:
-                seed_hinge = F.relu(self.helpful_seed_logit_target - logits_f) ** 2
-                total_pos = total_pos + self.helpful_seed_logit_weight * (
-                    (seed_hinge * seed_mask).sum() / seed_mask.sum().clamp_min(1.0)
-                )
+        if self.bleed_gate_weight > 0.0 and bleed_err is not None and bleed_err.sum().item() > 0.0:
+            loss_gate_bleed = self._focal_masked_bce(
+                bce_map, p_detach, bleed_err, self.bleed_focal_boost, 1.25
+            )
+            total_pos = total_pos + self.bleed_gate_weight * loss_gate_bleed
+
+        if self.split_gate_weight > 0.0 and split_err is not None and split_err.sum().item() > 0.0:
+            loss_gate_split = self._focal_masked_bce(
+                bce_map, p_detach, split_err, self.split_focal_boost, 1.25
+            )
+            total_pos = total_pos + self.split_gate_weight * loss_gate_split
+
+        total_pos = total_pos + self._compute_helpful_seed_hinge(
+            logits_f, gap_err, arc_err, f_defect_err, bleed_err, split_err, prop_helpful
+        )
 
         for weight, err_m in (
             (self.f_defect_gate_weight, f_defect_err),
@@ -1725,6 +1809,8 @@ class SelectiveRefinerLoss(nn.Module):
         f_defect_err: torch.Tensor | None = None,
         prop_helpful: torch.Tensor | None = None,
         false_logit_sample_mult: torch.Tensor | None = None,
+        bleed_err: torch.Tensor | None = None,
+        split_err: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1738,7 +1824,15 @@ class SelectiveRefinerLoss(nn.Module):
         gate_weights = self.false_edit_weight * is_f_right + self.miss_edit_weight * is_f_wrong
         base_gate = (bce_map * gate_weights).sum() / gate_weights.sum().clamp_min(1.0)
         pos_gate, loss_gate_gap, loss_gate_arc = self._compute_positive_gate_terms(
-            logits_f, bce_map, gap_err, auth1px_err, arc_err, f_defect_err, prop_helpful
+            logits_f,
+            bce_map,
+            gap_err,
+            auth1px_err,
+            arc_err,
+            f_defect_err,
+            prop_helpful,
+            bleed_err=bleed_err,
+            split_err=split_err,
         )
         neg_gate, loss_gate_prot, loss_gate_chord, loss_gate_tip = (
             self._compute_protected_gate_terms(
@@ -1774,6 +1868,8 @@ class SelectiveRefinerLoss(nn.Module):
         auth1px_err: torch.Tensor | None = None,
         arc_err: torch.Tensor | None = None,
         f_defect_err: torch.Tensor | None = None,
+        bleed_err: torch.Tensor | None = None,
+        split_err: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         prop_err = self._rgb_oklab_error_map(proposed_rgb, target)
         if coarse_rgb is not None and self.coarse_proposal_weight > 0.0:
@@ -1829,6 +1925,20 @@ class SelectiveRefinerLoss(nn.Module):
             ):
                 loss_auth1px = (prop_err * auth1px_err).sum() / auth1px_err.sum().clamp_min(1.0)
                 total_prop = total_prop + self.auth1px_proposal_weight * loss_auth1px
+            if (
+                self.bleed_proposal_weight > 0.0
+                and bleed_err is not None
+                and bleed_err.sum().item() > 0.0
+            ):
+                loss_bleed_prop = (prop_err * bleed_err).sum() / bleed_err.sum().clamp_min(1.0)
+                total_prop = total_prop + self.bleed_proposal_weight * loss_bleed_prop
+            if (
+                self.split_proposal_weight > 0.0
+                and split_err is not None
+                and split_err.sum().item() > 0.0
+            ):
+                loss_split_prop = (prop_err * split_err).sum() / split_err.sum().clamp_min(1.0)
+                total_prop = total_prop + self.split_proposal_weight * loss_split_prop
             return total_prop, loss_gap, loss_arc
         err_cnt = is_f_wrong.sum()
         loss_err = (
@@ -1915,6 +2025,8 @@ class SelectiveRefinerLoss(nn.Module):
         clean_arc_mask: torch.Tensor | None = None,
         refine_mode: torch.Tensor | float | None = None,
         is_clean_source: torch.Tensor | float | None = None,
+        bleed_mask: torch.Tensor | None = None,
+        bridge_split_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         b, _, h, w = edit_logits.shape
         if visible_mask is None:
@@ -1938,6 +2050,10 @@ class SelectiveRefinerLoss(nn.Module):
         tip_m = self._optional_vis_mask(tip_mask, (b, 1, h, w), vis, "tip_mask")
         arc_gap_m = self._optional_vis_mask(arc_gap_mask, (b, 1, h, w), vis, "arc_gap_mask")
         clean_arc_m = self._optional_vis_mask(clean_arc_mask, (b, 1, h, w), vis, "clean_arc_mask")
+        bleed_m = self._optional_vis_mask(bleed_mask, (b, 1, h, w), vis, "bleed_mask")
+        split_m = self._optional_vis_mask(
+            bridge_split_mask, (b, 1, h, w), vis, "bridge_split_mask"
+        )
 
         vis_denom = vis.sum().clamp_min(1.0)
         uses_v5_extras = (
@@ -1960,6 +2076,8 @@ class SelectiveRefinerLoss(nn.Module):
             gap_err = is_f_wrong * gap_m
             other_err = is_f_wrong * (1.0 - gap_m)
             arc_err = is_f_wrong * arc_gap_m if arc_gap_m is not None else None
+            bleed_err = is_f_wrong * bleed_m if bleed_m is not None else None
+            split_err = is_f_wrong * split_m if split_m is not None else None
             if gap_m.sum().item() > 0.0:
                 gap_ring = (
                     F.max_pool2d(gap_m, kernel_size=3, stride=1, padding=1) > 0.5
@@ -2012,6 +2130,8 @@ class SelectiveRefinerLoss(nn.Module):
             f_defect_err=f_defect_err,
             prop_helpful=prop_helpful,
             false_logit_sample_mult=false_logit_mult,
+            bleed_err=bleed_err,
+            split_err=split_err,
         )
         loss_proposal, loss_prop_gap, loss_prop_arc = self._compute_proposal_loss(
             proposed_rgb,
@@ -2026,6 +2146,8 @@ class SelectiveRefinerLoss(nn.Module):
             auth1px_err=auth1px_err,
             arc_err=arc_err,
             f_defect_err=f_defect_err,
+            bleed_err=bleed_err,
+            split_err=split_err,
         )
 
         # 3. Composed output loss + explicit asymmetric penalty for damaging already-correct F_raw.
@@ -2136,6 +2258,32 @@ class SelectiveRefinerLoss(nn.Module):
                         ),
                     }
                     if auth1px_err is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "bleed_f_error_pixels": float(bleed_err.sum().item()),
+                        "bleed_seed99_hit_rate": (
+                            float((bleed_err * (1.0 - prop_wrong) * seeded99.float()).sum().item())
+                            / float(bleed_err.sum().item())
+                            if bleed_err.sum().item() > 0
+                            else 0.0
+                        ),
+                    }
+                    if bleed_err is not None and self.bleed_gate_weight > 0.0
+                    else {}
+                ),
+                **(
+                    {
+                        "split_f_error_pixels": float(split_err.sum().item()),
+                        "split_seed99_hit_rate": (
+                            float((split_err * (1.0 - prop_wrong) * seeded99.float()).sum().item())
+                            / float(split_err.sum().item())
+                            if split_err.sum().item() > 0
+                            else 0.0
+                        ),
+                    }
+                    if split_err is not None and self.split_gate_weight > 0.0
                     else {}
                 ),
                 **(
