@@ -86,6 +86,8 @@ def _evaluate_grid_and_artifacts(
     aa_info: tuple[bool, int, float],
     allow_near_color_merge: bool,
     strict: bool,
+    *,
+    suppress_rgb_aa: bool = False,
 ) -> int:
     penalty = 0
     scale = res.suspected_integer_scale
@@ -120,7 +122,7 @@ def _evaluate_grid_and_artifacts(
         penalty += 40
 
     has_rgb_aa, aa_pixel_count, aa_edge_ratio = aa_info
-    if has_rgb_aa:
+    if has_rgb_aa and not suppress_rgb_aa:
         res.reasons.append(
             f"Opaque-background RGB anti-aliasing / soft edges detected "
             f"({aa_pixel_count} px, edge_ratio={aa_edge_ratio:.2f})."
@@ -130,26 +132,40 @@ def _evaluate_grid_and_artifacts(
     return penalty
 
 
+COMPACT_SPRITE_MAX_COLORS = 64
+REPEATED_PALETTE_MAX_ORPHAN_RATIO = 0.35
+
+
 def _evaluate_structure_and_palette(
     res: PngInspectionResult,
     orphan_info: tuple[int, int, float],
     palette_id: str | None,
     palette_info: tuple[bool | None, int, float],
     strict: bool,
+    *,
+    allow_repeated_palette_orphans: bool = False,
 ) -> int:
     penalty = 0
     orphan_count, noise_orphan_count, orphan_ratio = orphan_info
     if orphan_count >= 5 and orphan_ratio > 0.05:
-        msg = (
-            f"High ratio of isolated 1px orphan pixels ({orphan_count} px, "
-            f"ratio={orphan_ratio:.2f}, single-occurrence={noise_orphan_count})."
-        )
-        if strict:
-            res.reasons.append(msg)
-            penalty += 20
+        if (
+            strict
+            and allow_repeated_palette_orphans
+            and noise_orphan_count == 0
+            and orphan_ratio <= REPEATED_PALETTE_MAX_ORPHAN_RATIO
+        ):
+            pass
         else:
-            res.warnings.append(msg)
-            penalty += 10
+            msg = (
+                f"High ratio of isolated 1px orphan pixels ({orphan_count} px, "
+                f"ratio={orphan_ratio:.2f}, single-occurrence={noise_orphan_count})."
+            )
+            if strict:
+                res.reasons.append(msg)
+                penalty += 20
+            else:
+                res.warnings.append(msg)
+                penalty += 10
     elif strict and noise_orphan_count >= 3 and orphan_ratio > 0.02:
         res.reasons.append(
             f"Stray single-occurrence orphan noise pixels detected "
@@ -253,8 +269,13 @@ def inspect_image(
     )
     res.has_mixels = mixel_info[0]
 
+    clean_binary_transparent_sprite = (
+        alpha_mode == "binary"
+        and not has_dirty_alpha
+        and num_unique <= COMPACT_SPRITE_MAX_COLORS
+    )
     aa_info = analyze_rgb_antialiasing(logical_img)
-    res.has_rgb_antialiasing = aa_info[0]
+    res.has_rgb_antialiasing = bool(aa_info[0] and not clean_binary_transparent_sprite)
 
     flat_ratio = analyze_discreteness(logical_img)
     orphan_info = analyze_orphans(logical_img)
@@ -282,8 +303,16 @@ def inspect_image(
         aa_info,
         allow_near_color_merge,
         strict,
+        suppress_rgb_aa=clean_binary_transparent_sprite,
     )
-    penalty += _evaluate_structure_and_palette(res, orphan_info, palette_id, palette_info, strict)
+    penalty += _evaluate_structure_and_palette(
+        res,
+        orphan_info,
+        palette_id,
+        palette_info,
+        strict,
+        allow_repeated_palette_orphans=clean_binary_transparent_sprite,
+    )
 
     _, was_cropped = crop_transparent_border(img_rgba)
     if was_cropped:

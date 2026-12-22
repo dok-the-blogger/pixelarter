@@ -25,7 +25,7 @@ from pixelarter.formats.png import hex_to_rgb
 from pixelarter.lab.registry import atomic_write_json, sha256_file
 from pixelarter.palette.registry import get_builtin_palette
 
-CACHE_VERSION = "profile-v5"
+CACHE_VERSION = "profile-v6"
 REFERENCE_CACHE_VERSION = "profile-v3"
 MAX_PIXELS = 4096 * 4096
 
@@ -236,6 +236,30 @@ def describe(path: Path, folder: Path, *, candidate: bool, protected: bool = Fal
     return _extract(path, folder, sha, cache, candidate, protected)
 
 
+SPARSE_VISIBLE_RATIO = 0.25
+
+
+def _visual_for_dedup(rgb: np.ndarray, visible: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    """Prepare neutral-background visual and silhouette for Curator near-dedup.
+
+    For sparse transparent canvases (e.g. spritesheets with >75% empty alpha), crop
+    locally to the active bounding box of visible pixels so 8x8 dHash and silhouette
+    keep contrast without altering global corpus.dhash64.
+    """
+    if visible.all():
+        return rgb, None
+    visual = rgb.copy()
+    visual[~visible] = 128
+    mask_src = visible
+    if visible.any() and float(visible.mean()) < SPARSE_VISIBLE_RATIO:
+        ys, xs = np.nonzero(visible)
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        visual = visual[y0:y1, x0:x1]
+        mask_src = visible[y0:y1, x0:x1]
+    return visual, mask_src
+
+
 def _profile(info, rgb, visible, candidate, pattern):
     metrics = measure(rgb, visible, check_structure=candidate)
     if candidate:
@@ -282,14 +306,12 @@ def _extract(path, folder, sha, cache, candidate, protected):
     # Black ink on a transparent canvas has no contrast against RGB zero.
     # Keep the exact logical hash unchanged. Use a neutral background for dHash
     # and retain a compact silhouette to verify near matches of sparse sheets.
-    visual = rgb
-    if not visible.all():
-        visual = rgb.copy()
-        visual[~visible] = 128
-        size = (min(256, visual.shape[1]), min(256, visual.shape[0]))
-        mask = np.asarray(Image.fromarray(visible).resize(size, Image.Resampling.NEAREST))
+    visual, mask_src = _visual_for_dedup(rgb, visible)
+    if mask_src is not None:
+        size = (min(256, mask_src.shape[1]), min(256, mask_src.shape[0]))
+        mask = np.asarray(Image.fromarray(mask_src).resize(size, Image.Resampling.NEAREST))
         info["silhouette"] = np.packbits(mask).tobytes().hex()
-        info["shape"] = [visual.shape[0], visual.shape[1]]
+        info["shape"] = [mask_src.shape[0], mask_src.shape[1]]
     info.update(id=key, dhash=f"{dhash64(visual):016x}", mirror=f"{dhash64(visual[:, ::-1]):016x}")
     if protected:
         atomic_write_json(cache, info)

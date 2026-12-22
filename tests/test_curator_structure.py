@@ -9,7 +9,7 @@ from PIL import Image
 
 from pixelarter.curator.build import build, review
 from pixelarter.curator.library import scan
-from pixelarter.curator.profiles import describe, measure
+from pixelarter.curator.profiles import CACHE_VERSION, describe, measure
 from pixelarter.data.inbox_ingest import _evaluate_lossless
 
 
@@ -86,7 +86,7 @@ def test_dense_checker_only_recovers_for_curator_review(folder, scale):
     assert pool[0]["scale"] == scale
     assert pool[0]["structure"]["reason"] == "dense_dither"
     assert pool[0]["structure"]["verdict"] == "review"
-    assert (folder / "cache" / "profile-v5" / "pool" / f"{digest}.json").is_file()
+    assert (folder / "cache" / CACHE_VERSION / "pool" / f"{digest}.json").is_file()
     assert _evaluate_lossless(path, "sha", "id", 16)[0] is None
 
 
