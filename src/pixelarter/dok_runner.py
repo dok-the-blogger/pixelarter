@@ -24,10 +24,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
+from PIL import Image
 
 from pixelarter.config import Config, load_config
 from pixelarter.curator.provenance import source_group
+from pixelarter.data.corpus import _decode_work_bundle, dhash64, pixel_content_sha256
 from pixelarter.lab.selective import selective_report
 from pixelarter.models.factory import build_model
 from pixelarter.training.loop import LATEST_CHECKPOINT, train_loop
@@ -609,62 +612,124 @@ def build_eval_scorecard(
 # ----------------------------------------------------------------------
 # Action 4: export_split_manifest
 # ----------------------------------------------------------------------
+def _compute_image_fingerprints(path: Path) -> tuple[str | None, str | None]:
+    """Compute container-independent `(pixel_content_sha256, dhash64_hex)` for an image file."""
+    ext = path.suffix.lower()
+    if ext not in _IMAGE_EXTS:
+        return None, None
+    try:
+        if ext == ".pixelart":
+            _, rgb, visible, _, _ = _decode_work_bundle(path)
+        else:
+            with Image.open(path) as im:
+                rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+            rgb = rgba[:, :, :3]
+            visible = rgba[:, :, 3] > 0
+        masked_rgb = np.where(visible[:, :, None], rgb, np.uint8(0))
+        pixel_sha = pixel_content_sha256(masked_rgb, visible)
+        dhash_hex = f"{dhash64(masked_rgb):016x}"
+        return pixel_sha, dhash_hex
+    except Exception:
+        return None, None
+
+
 def _row_to_manifest_item(
-    row: dict[str, Any], *, base: Path, default_dataset: str
+    row: dict[str, Any],
+    *,
+    base: Path,
+    default_dataset: str,
+    default_pool: str | None = None,
 ) -> dict[str, Any]:
     rel_path = row.get("path") or row.get("rel_path")
-    item_hash = row.get("item_hash") or row.get("sha256")
-    if not item_hash and rel_path:
-        candidate = base / str(rel_path)
-        if candidate.is_file():
-            item_hash = sha256_file(candidate)
+    candidate: Path | None = None
+    if rel_path:
+        p = Path(str(rel_path))
+        candidate = p if p.is_absolute() else (base / p)
+        if not candidate.is_file():
+            candidate = None
+
+    explicit_pixel_hash = (
+        row.get("item_hash") or row.get("pixel_content_sha256") or row.get("pixel_sha256")
+    )
+    explicit_phash = row.get("perceptual_hash") or row.get("dhash64") or row.get("dhash")
+    pixel_sha: str | None = None
+    dhash_hex: str | None = None
+    if candidate is not None and (not explicit_pixel_hash or not explicit_phash):
+        pixel_sha, dhash_hex = _compute_image_fingerprints(candidate)
+
+    item_hash = explicit_pixel_hash or pixel_sha or row.get("sha256")
+    if not item_hash and candidate is not None:
+        item_hash = sha256_file(candidate)
     if not item_hash:
-        canonical = json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-            "utf-8"
-        )
+        canonical = json.dumps(
+            row, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
         item_hash = hashlib.sha256(canonical).hexdigest()
 
-    group_id = row.get("group_id") or row.get("family_id") or source_group(row) or None
+    src_group = row.get("source_group") or source_group(row) or None
+    group_id = row.get("group_id") or row.get("family_id") or src_group or None
     author_id = row.get("author_id") or row.get("artist") or row.get("author") or None
-    phash = row.get("perceptual_hash") or row.get("dhash") or None
-    src_ds = row.get("source_dataset") or row.get("pool") or default_dataset
+    phash = explicit_phash or dhash_hex or None
+    pool = row.get("pool") or default_pool or None
+    src_ds = row.get("source_dataset") or pool or default_dataset
     return {
         "item_hash": str(item_hash).strip().lower(),
         "group_id": str(group_id).strip() if group_id else None,
+        "source_group": str(src_group).strip() if src_group else None,
         "author_id": str(author_id).strip() if author_id else None,
-        "perceptual_hash": str(phash).strip() if phash else None,
+        "perceptual_hash": str(phash).strip().lower() if phash else None,
+        "pool": str(pool).strip() if pool else None,
         "source_dataset": str(src_ds).strip() if src_ds else None,
         "rel_path": str(rel_path) if rel_path else None,
     }
 
 
-def _load_split_items(source: Path, default_dataset: str) -> list[dict[str, Any]]:
+def _load_split_items(
+    source: Path, default_dataset: str, default_pool: str | None = None
+) -> list[dict[str, Any]]:
     if source.is_file() and source.suffix.lower() == ".jsonl":
         lines = [ln for ln in source.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
         return [
-            _row_to_manifest_item(json.loads(ln), base=source.parent, default_dataset=default_dataset)
+            _row_to_manifest_item(
+                json.loads(ln),
+                base=source.parent,
+                default_dataset=default_dataset,
+                default_pool=default_pool,
+            )
             for ln in lines
         ]
     if source.is_file() and source.suffix.lower() == ".json":
         raw = json.loads(source.read_text(encoding="utf-8-sig"))
         rows = raw.get("samples") or raw.get("works") or raw.get("items") or []
         return [
-            _row_to_manifest_item(row, base=source.parent, default_dataset=default_dataset)
+            _row_to_manifest_item(
+                row,
+                base=source.parent,
+                default_dataset=default_dataset,
+                default_pool=default_pool,
+            )
             for row in rows
         ]
     if source.is_dir():
-        return [
-            {
-                "item_hash": sha256_file(p),
-                "group_id": None,
-                "author_id": None,
-                "perceptual_hash": None,
-                "source_dataset": default_dataset,
-                "rel_path": p.relative_to(source).as_posix(),
-            }
-            for p in sorted(source.rglob("*"))
-            if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
-        ]
+        pool_val = default_pool.strip() if default_pool else None
+        items: list[dict[str, Any]] = []
+        for p in sorted(source.rglob("*")):
+            if not (p.is_file() and p.suffix.lower() in _IMAGE_EXTS):
+                continue
+            pixel_sha, dhash_hex = _compute_image_fingerprints(p)
+            items.append(
+                {
+                    "item_hash": pixel_sha or sha256_file(p),
+                    "group_id": None,
+                    "source_group": None,
+                    "author_id": None,
+                    "perceptual_hash": dhash_hex,
+                    "pool": pool_val,
+                    "source_dataset": default_dataset,
+                    "rel_path": p.relative_to(source).as_posix(),
+                }
+            )
+        return items
     raise ValueError(f"Unsupported split source: {source}")
 
 
@@ -676,11 +741,12 @@ def export_split_manifest(
     out_path: Path,
     source_dataset: str | None = None,
     isolation_mode: str | None = None,
+    pool: str | None = None,
 ) -> dict[str, Any]:
     if not source.exists():
         raise FileNotFoundError(f"Split source not found: {source}")
 
-    items = _load_split_items(source, source_dataset or name)
+    items = _load_split_items(source, source_dataset or name, default_pool=pool)
     if not items:
         raise ValueError(f"No items extracted from {source}")
 
@@ -889,6 +955,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_exp.add_argument("--out", type=Path, default=None)
     p_exp.add_argument("--source-dataset", type=str, default=None)
+    p_exp.add_argument("--pool", type=str, default=None)
 
     p_imp = sub.add_parser(
         "export_import_bundle",
@@ -1000,6 +1067,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         split_role=args.split_role,
         out_path=out_path,
         source_dataset=args.source_dataset,
+        pool=args.pool,
     )
     print(json.dumps({"status": "exported", "out": str(out_path), "items": len(manifest["items"])}))
     return 0
