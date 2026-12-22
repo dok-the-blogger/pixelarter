@@ -109,6 +109,26 @@ def test_apply_background_bleed_allow_and_determinism():
     assert np.array_equal(out1[3, 3], star)
 
 
+def test_apply_background_bleed_is_directional_bg_to_fg_only():
+    arr = np.zeros((32, 32, 3), dtype=np.uint8)
+    sky = np.array([18, 28, 56], dtype=np.uint8)
+    hair = np.array([236, 206, 174], dtype=np.uint8)
+    arr[:, :] = sky
+    arr[8:24, 8:24] = hair
+
+    fg_mask = np.zeros((32, 32), dtype=bool)
+    fg_mask[8:24, 8:24] = True
+    bg_mask = ~fg_mask
+
+    for seed in range(20):
+        out = apply_background_bleed(arr, rng=np.random.default_rng(seed))
+        changed = np.any(out != arr, axis=2)
+        # ALLOW: exterior sky bleeds into foreground rim pixels.
+        assert int((changed & fg_mask).sum()) >= 3
+        # DENY: foreground must never bleed in reverse into exterior sky.
+        assert int((changed & bg_mask).sum()) == 0
+
+
 def test_apply_background_bleed_deny_tiny_and_low_contrast():
     # Tiny canvas (<4x4) must never crash.
     tiny = np.full((3, 3, 3), 100, dtype=np.uint8)
