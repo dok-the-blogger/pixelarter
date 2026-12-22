@@ -427,13 +427,22 @@ class RegionSelfAttentionBlock(nn.Module):
     traces arithmetic intensity cleanly and arbitrary HxW canvas sizes work at inference.
     """
 
-    def __init__(self, channels: int, num_heads: int = 4, ffn_ratio: int = 2):
+    def __init__(
+        self,
+        channels: int,
+        num_heads: int = 4,
+        ffn_ratio: int = 2,
+        window_size: int | None = None,
+    ):
         super().__init__()
         heads = num_heads if channels % num_heads == 0 else 1
         self.channels = channels
         self.num_heads = heads
         self.head_dim = channels // heads
         self.scale = float(self.head_dim) ** -0.5
+        if window_size is not None and window_size < 1:
+            raise ValueError(f"window_size must be >= 1 or None, got {window_size!r}")
+        self.window_size = window_size
 
         self.norm1 = nn.GroupNorm(min(8, channels) if channels % min(8, channels) == 0 else 1, channels)
         self.qkv = nn.Conv2d(channels, channels * 3, kernel_size=1, bias=False)
@@ -450,10 +459,10 @@ class RegionSelfAttentionBlock(nn.Module):
         nn.init.normal_(self.fc2.weight, mean=0.0, std=0.01)
         nn.init.zeros_(self.fc2.bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        b, c, h, w = x.shape
+    def _attend_2d(self, x_norm: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x_norm.shape
         n = h * w
-        qkv = self.qkv(self.norm1(x)).reshape(b, 3, self.num_heads, self.head_dim, n)
+        qkv = self.qkv(x_norm).reshape(b, 3, self.num_heads, self.head_dim, n)
         q = qkv[:, 0].permute(0, 1, 3, 2).reshape(b * self.num_heads, n, self.head_dim)
         k = qkv[:, 1].reshape(b * self.num_heads, self.head_dim, n)
         v = qkv[:, 2].permute(0, 1, 3, 2).reshape(b * self.num_heads, n, self.head_dim)
@@ -461,7 +470,32 @@ class RegionSelfAttentionBlock(nn.Module):
         attn = torch.bmm(q, k) * self.scale
         attn = F.softmax(attn, dim=-1, dtype=torch.float32).to(v.dtype)
         out = torch.bmm(attn, v)
-        out = out.reshape(b, self.num_heads, n, self.head_dim).permute(0, 1, 3, 2).reshape(b, c, h, w)
+        return out.reshape(b, self.num_heads, n, self.head_dim).permute(0, 1, 3, 2).reshape(b, c, h, w)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        x_norm = self.norm1(x)
+        ws = self.window_size
+        if ws is not None and (h > ws or w > ws):
+            pad_h = (-h) % ws
+            pad_w = (-w) % ws
+            if pad_h or pad_w:
+                x_norm = F.pad(x_norm, (0, pad_w, 0, pad_h), mode="replicate")
+            hp, wp = x_norm.shape[-2:]
+            nh, nw = hp // ws, wp // ws
+            wins = (
+                x_norm.reshape(b, c, nh, ws, nw, ws)
+                .permute(0, 2, 4, 1, 3, 5)
+                .reshape(b * nh * nw, c, ws, ws)
+            )
+            out = (
+                self._attend_2d(wins)
+                .reshape(b, nh, nw, c, ws, ws)
+                .permute(0, 3, 1, 4, 2, 5)
+                .reshape(b, c, hp, wp)[:, :, :h, :w]
+            )
+        else:
+            out = self._attend_2d(x_norm)
         x = x + self.proj(out)
 
         ffn = self.fc2(self.act(self.dwconv(self.fc1(self.norm2(x)))))
@@ -534,6 +568,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         curve_context_blocks: int | None = None,
         film_conditioning: bool | None = None,
         region_aware_context: bool | None = None,
+        multiscale_region_context: bool | None = None,
+        exterior_bg_head: bool | None = None,
         default_refine_mode: float = 0.0,
         gradient_checkpointing: bool | Literal["partial"] | None = None,
     ):
@@ -557,7 +593,14 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         if resolved_curve_blocks < 0:
             raise ValueError(f"curve_context_blocks must be >= 0, got {resolved_curve_blocks!r}")
         resolved_film = (num_blocks >= 24) if film_conditioning is None else bool(film_conditioning)
-        resolved_region = bool(region_aware_context) if region_aware_context is not None else False
+        resolved_multiscale_region = (
+            bool(multiscale_region_context) if multiscale_region_context is not None else False
+        )
+        resolved_region = (
+            (bool(region_aware_context) if region_aware_context is not None else False)
+            or resolved_multiscale_region
+        )
+        resolved_exterior_bg = bool(exterior_bg_head) if exterior_bg_head is not None else False
 
         self.in_channels = in_channels
         self.base_channels = base_channels
@@ -568,6 +611,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         self.curve_context_blocks = resolved_curve_blocks
         self.uses_film_conditioning = resolved_film
         self.uses_region_aware_context = resolved_region
+        self.uses_multiscale_region_context = resolved_multiscale_region
+        self.uses_exterior_bg_head = resolved_exterior_bg
         if (
             gradient_checkpointing is not None
             and type(gradient_checkpointing) is not bool
@@ -720,7 +765,62 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             self.scale_eighth = None
             self.region_boundary_gate = None
 
+        # Stage 11 Phase 2 modules appended strictly at the end (omitted when disabled)
+        # so Stage 9A-9E and Stage 10 checkpoints stay 100% bit-exact and warm-start cleanly.
+        self._init_stage11_modules(
+            low_ch=low_ch,
+            base_channels=base_channels,
+            gate_hidden=gate_hidden,
+            multiscale_region=resolved_multiscale_region,
+            exterior_bg=resolved_exterior_bg,
+        )
+
         self._register_load_state_dict_pre_hook(self._upgrade_legacy_state_dict)
+
+    def _init_stage11_modules(
+        self,
+        *,
+        low_ch: int,
+        base_channels: int,
+        gate_hidden: int,
+        multiscale_region: bool,
+        exterior_bg: bool,
+    ) -> None:
+        if multiscale_region:
+            self.region_attn_quarter: RegionSelfAttentionBlock | None = RegionSelfAttentionBlock(
+                low_ch, window_size=16
+            )
+            self.up_quarter_region_proj: nn.Conv2d | None = nn.Conv2d(
+                low_ch, base_channels, kernel_size=3, padding=1
+            )
+            nn.init.zeros_(self.up_quarter_region_proj.weight)
+            nn.init.zeros_(self.up_quarter_region_proj.bias)
+            self.scale_quarter_region: nn.Parameter | None = nn.Parameter(
+                torch.tensor(0.1, dtype=torch.float32)
+            )
+        else:
+            self.region_attn_quarter = None
+            self.up_quarter_region_proj = None
+            self.scale_quarter_region = None
+
+        if exterior_bg:
+            self.exterior_bg_head: nn.Sequential | None = nn.Sequential(
+                nn.Conv2d(base_channels, gate_hidden, kernel_size=3, padding=1),
+                nn.GELU(),
+                nn.Conv2d(gate_hidden, 1, kernel_size=1),
+            )
+            nn.init.normal_(self.exterior_bg_head[-1].weight, mean=0.0, std=0.01)
+            nn.init.zeros_(self.exterior_bg_head[-1].bias)
+            self.exterior_bg_inject: nn.Sequential | None = nn.Sequential(
+                nn.Conv2d(2, gate_hidden, kernel_size=3, padding=1),
+                nn.GELU(),
+                nn.Conv2d(gate_hidden, base_channels, kernel_size=1),
+            )
+            nn.init.zeros_(self.exterior_bg_inject[-1].weight)
+            nn.init.zeros_(self.exterior_bg_inject[-1].bias)
+        else:
+            self.exterior_bg_head = None
+            self.exterior_bg_inject = None
 
     def _upgrade_legacy_state_dict(
         self,
@@ -743,20 +843,45 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 self.coarse_proj[2].weight
             )
             state_dict[f"{prefix}coarse_proj.2.bias"] = torch.zeros_like(self.coarse_proj[2].bias)
-        if self.uses_region_aware_context and stem_key in state_dict:
-            if f"{prefix}region_attn.qkv.weight" not in state_dict:
-                own = self.state_dict()
-                for mod_prefix in (
+        if stem_key in state_dict:
+            self._backfill_optional_modules(state_dict, prefix)
+
+    def _backfill_optional_modules(
+        self, state_dict: dict[str, torch.Tensor], prefix: str
+    ) -> None:
+        own: dict[str, torch.Tensor] | None = None
+        groups: list[tuple[bool, str, tuple[str, ...]]] = [
+            (
+                self.uses_region_aware_context,
+                f"{prefix}region_attn.qkv.weight",
+                (
                     "down_eighth.",
                     "region_attn.",
                     "up_eighth_proj.",
                     "scale_eighth",
                     "region_boundary_gate.",
-                ):
-                    for k, v in own.items():
-                        if k == mod_prefix or k.startswith(mod_prefix):
-                            state_dict.setdefault(f"{prefix}{k}", v.detach().clone())
-
+                ),
+            ),
+            (
+                self.uses_multiscale_region_context,
+                f"{prefix}region_attn_quarter.qkv.weight",
+                ("region_attn_quarter.", "up_quarter_region_proj.", "scale_quarter_region"),
+            ),
+            (
+                self.uses_exterior_bg_head,
+                f"{prefix}exterior_bg_head.0.weight",
+                ("exterior_bg_head.", "exterior_bg_inject."),
+            ),
+        ]
+        for enabled, sentinel_key, mod_prefixes in groups:
+            if not enabled or sentinel_key in state_dict:
+                continue
+            if own is None:
+                own = self.state_dict()
+            for mod_prefix in mod_prefixes:
+                for k, v in own.items():
+                    if k == mod_prefix or k.startswith(mod_prefix):
+                        state_dict.setdefault(f"{prefix}{k}", v.detach().clone())
 
     _STAGE10_FAST_PREFIXES: tuple[str, ...] = (
         "down_eighth.",
@@ -764,6 +889,11 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         "up_eighth_proj.",
         "scale_eighth",
         "region_boundary_gate.",
+        "region_attn_quarter.",
+        "up_quarter_region_proj.",
+        "scale_quarter_region",
+        "exterior_bg_head.",
+        "exterior_bg_inject.",
         "decision_head.",
         "coarse_proj.",
         "pointer_head.",
@@ -946,6 +1076,15 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             + self.scale_quarter.to(feat.dtype) * quarter_up
         )
         if (
+            self.region_attn_quarter is not None
+            and self.up_quarter_region_proj is not None
+            and self.scale_quarter_region is not None
+        ):
+            quarter_ctx = self.region_attn_quarter(quarter)
+            quarter_ctx_up = F.interpolate(quarter_ctx, size=feat_pad.shape[-2:], mode="nearest")
+            quarter_ctx_up = self.up_quarter_region_proj(quarter_ctx_up)[:, :, :h, :w]
+            out = out + self.scale_quarter_region.to(feat.dtype) * quarter_ctx_up
+        if (
             self.down_eighth is not None
             and self.region_attn is not None
             and self.up_eighth_proj is not None
@@ -1021,16 +1160,25 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         hard_gate: bool = False,
         gate_threshold: float | None = None,
         return_coarse: bool = False,
-    ) -> (
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-    ):
-        """Return `(composed_rgb, edit_logits, proposed_rgb[, coarse_rgb])` for Stage 9."""
+        return_exterior_bg: bool = False,
+    ) -> tuple:
+        """Return `(composed_rgb, edit_logits, proposed_rgb[, coarse_rgb][, exterior_bg_logits])`."""
         inp, vis = self._build_input_tensor(f_raw, source_rgb, visible_mask)
         mode_vec = (
             self._resolve_refine_mode(refine_mode, f_raw) if self.uses_film_conditioning else None
         )
         feat = self._extract_features(inp, mode_vec=mode_vec)
+        exterior_bg_logits: torch.Tensor | None = None
+        if self.exterior_bg_head is not None and self.exterior_bg_inject is not None:
+            exterior_bg_logits = self.exterior_bg_head(feat).float()
+            bg_in = torch.cat(
+                (
+                    torch.sigmoid(exterior_bg_logits),
+                    exterior_bg_logits.clamp(-6.0, 6.0) / 6.0,
+                ),
+                dim=1,
+            ).to(feat.dtype)
+            feat = feat + self.exterior_bg_inject(bg_in)
 
         if palette is None:
             cand_palette = extract_stage82_candidate_palette(
@@ -1066,6 +1214,16 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         out = f_raw.float() + (s * gate) * (proposed_rgb.float() - f_raw.float())
         if not self.training:
             out = out.clamp(0.0, 1.0)
+        if return_exterior_bg:
+            if return_coarse:
+                return (
+                    out.to(f_raw.dtype),
+                    edit_logits,
+                    proposed_rgb,
+                    coarse_ste,
+                    exterior_bg_logits,
+                )
+            return out.to(f_raw.dtype), edit_logits, proposed_rgb, exterior_bg_logits
         if return_coarse:
             return out.to(f_raw.dtype), edit_logits, proposed_rgb, coarse_ste
         return out.to(f_raw.dtype), edit_logits, proposed_rgb
@@ -1409,6 +1567,7 @@ class SelectiveRefinerLoss(nn.Module):
         split_proposal_weight: float = 0.0,
         split_gate_weight: float = 0.0,
         split_focal_boost: float = 0.0,
+        exterior_bg_aux_weight: float = 0.0,
     ):
         super().__init__()
         self.residual_error_eps = float(residual_error_eps)
@@ -1448,6 +1607,7 @@ class SelectiveRefinerLoss(nn.Module):
         self.split_proposal_weight = float(split_proposal_weight)
         self.split_gate_weight = float(split_gate_weight)
         self.split_focal_boost = float(split_focal_boost)
+        self.exterior_bg_aux_weight = float(exterior_bg_aux_weight)
 
     @classmethod
     def v2(cls) -> SelectiveRefinerLoss:
@@ -1569,6 +1729,7 @@ class SelectiveRefinerLoss(nn.Module):
             split_proposal_weight=2.25,
             split_gate_weight=1.95,
             split_focal_boost=3.5,
+            exterior_bg_aux_weight=0.35,
         )
 
     def _rgb_oklab_error_map(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -2027,6 +2188,8 @@ class SelectiveRefinerLoss(nn.Module):
         is_clean_source: torch.Tensor | float | None = None,
         bleed_mask: torch.Tensor | None = None,
         bridge_split_mask: torch.Tensor | None = None,
+        exterior_bg_logits: torch.Tensor | None = None,
+        exterior_bg_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         b, _, h, w = edit_logits.shape
         if visible_mask is None:
@@ -2171,12 +2334,32 @@ class SelectiveRefinerLoss(nn.Module):
         else:
             loss_harmful_flip = torch.zeros((), device=composed_rgb.device, dtype=torch.float32)
 
+        loss_exterior_bg: torch.Tensor | None = None
+        if (
+            self.exterior_bg_aux_weight > 0.0
+            and exterior_bg_logits is not None
+            and exterior_bg_mask is not None
+        ):
+            ext_bg_m = self._optional_vis_mask(
+                exterior_bg_mask, (b, 1, h, w), vis, "exterior_bg_mask"
+            )
+            assert ext_bg_m is not None
+            ext_bce = F.binary_cross_entropy_with_logits(
+                exterior_bg_logits.float(), ext_bg_m, reduction="none"
+            )
+            loss_exterior_bg = (ext_bce * vis).sum() / vis_denom
+
         total = (
             self.gate_loss_weight * loss_gate
             + self.proposal_loss_weight * loss_proposal
             + self.composed_loss_weight * loss_composed
             + self.false_edit_rgb_weight * loss_false_edit
             + self.harmful_flip_weight * loss_harmful_flip
+            + (
+                self.exterior_bg_aux_weight * loss_exterior_bg
+                if loss_exterior_bg is not None
+                else 0.0
+            )
         )
 
         with torch.no_grad():
@@ -2234,6 +2417,11 @@ class SelectiveRefinerLoss(nn.Module):
                 "loss_composed": float(loss_composed.item()),
                 "loss_false_edit": float(loss_false_edit.item()),
                 "loss_harmful_flip": float(loss_harmful_flip.item()),
+                **(
+                    {"loss_exterior_bg": float(loss_exterior_bg.item())}
+                    if loss_exterior_bg is not None
+                    else {}
+                ),
                 "loss_prop_gap": float(loss_prop_gap.item()),
                 "loss_gate_gap": float(loss_gate_gap.item()),
                 "loss_gate_prot": float(loss_gate_prot.item()),

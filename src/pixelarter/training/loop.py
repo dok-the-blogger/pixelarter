@@ -1279,26 +1279,53 @@ def _run_selective_refiner_step(
         if "bridge_split_mask" in batch
         else None
     )
+    exterior_bg_mask = (
+        batch["exterior_bg_mask"].to(device, non_blocking=non_blocking)
+        if "exterior_bg_mask" in batch
+        else None
+    )
     th, tw = targets.shape[-2:]
     _, _, in_h, in_w = f_raw.shape
     in_hs, in_ws = (in_h - th) // 2, (in_w - tw) // 2
 
     optimizer.zero_grad(set_to_none=True)
+    want_ext_bg = bool(getattr(model, "uses_exterior_bg_head", False))
+    exterior_bg_logits: torch.Tensor | None = None
     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-        composed_rgb, edit_logits, proposed_rgb, coarse_rgb = model.forward_train_aux(
-            f_raw,
-            source_rgb=source_rgb,
-            visible_mask=visible_full,
-            polish_strength=1.0,
-            refine_mode=refine_mode,
-            palette=cand_pal,
-            hard_gate=False,
-            return_coarse=True,
-        )
+        if want_ext_bg:
+            composed_rgb, edit_logits, proposed_rgb, coarse_rgb, exterior_bg_logits = (
+                model.forward_train_aux(
+                    f_raw,
+                    source_rgb=source_rgb,
+                    visible_mask=visible_full,
+                    polish_strength=1.0,
+                    refine_mode=refine_mode,
+                    palette=cand_pal,
+                    hard_gate=False,
+                    return_coarse=True,
+                    return_exterior_bg=True,
+                )
+            )
+        else:
+            composed_rgb, edit_logits, proposed_rgb, coarse_rgb = model.forward_train_aux(
+                f_raw,
+                source_rgb=source_rgb,
+                visible_mask=visible_full,
+                polish_strength=1.0,
+                refine_mode=refine_mode,
+                palette=cand_pal,
+                hard_gate=False,
+                return_coarse=True,
+            )
     composed_c = composed_rgb[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
     logits_c = edit_logits[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
     proposed_c = proposed_rgb[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
     coarse_c = coarse_rgb[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
+    ext_bg_c = (
+        exterior_bg_logits[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
+        if exterior_bg_logits is not None
+        else None
+    )
     f_raw_c = f_raw[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
     loss, batch_comps = criterion(
         composed_c,
@@ -1319,6 +1346,8 @@ def _run_selective_refiner_step(
         is_clean_source=is_clean_source,
         bleed_mask=bleed_mask,
         bridge_split_mask=bridge_split_mask,
+        exterior_bg_logits=ext_bg_c,
+        exterior_bg_mask=exterior_bg_mask,
     )
     for k, v in batch_comps.items():
         comp_sums[k] = comp_sums.get(k, 0.0) + v
