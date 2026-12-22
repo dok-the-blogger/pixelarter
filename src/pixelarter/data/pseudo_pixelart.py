@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+from collections import deque
 from collections.abc import Callable
 
 import numpy as np
@@ -992,3 +993,394 @@ def apply_pseudo_pixelart_v4_defects(img: Image.Image) -> Image.Image:
         corrupted = corrupted.copy()
     corrupted[locked_1px] = arr[locked_1px]
     return Image.fromarray(corrupted, mode="RGB")
+
+
+def _seed_exterior_border(
+    packed: np.ndarray, dominant: set[int]
+) -> tuple[np.ndarray, deque[tuple[int, int]]]:
+    h, w = packed.shape
+    ext = np.zeros((h, w), dtype=bool)
+    queue: deque[tuple[int, int]] = deque()
+    border_coords = (
+        [(0, x) for x in range(w)]
+        + [(h - 1, x) for x in range(w)]
+        + [(y, 0) for y in range(1, h - 1)]
+        + [(y, w - 1) for y in range(1, h - 1)]
+    )
+    for y, x in border_coords:
+        if int(packed[y, x]) in dominant and not ext[y, x]:
+            ext[y, x] = True
+            queue.append((y, x))
+    return ext, queue
+
+
+def detect_exterior_background_mask(
+    arr: np.ndarray,
+    orig_packed: np.ndarray | None = None,
+    *,
+    step_l1_tol: int = 18,
+) -> np.ndarray:
+    """Detect border-connected exterior background (flat or smooth gradient sky/backdrop)."""
+    h, w, _ = arr.shape
+    if h < 3 or w < 3:
+        return np.zeros((h, w), dtype=bool)
+    packed = _pack_rgb(arr) if orig_packed is None else orig_packed
+    border = np.concatenate([packed[0, :], packed[-1, :], packed[1:-1, 0], packed[1:-1, -1]])
+    uniq, counts = np.unique(border, return_counts=True)
+    min_border = max(3, int(round(0.08 * len(border))))
+    dominant = {int(c) for c, n in zip(uniq, counts, strict=True) if int(n) >= min_border}
+    if not dominant:
+        dominant = {int(uniq[int(np.argmax(counts))])}
+
+    ext, queue = _seed_exterior_border(packed, dominant)
+    arr_i16 = arr.astype(np.int16)
+    while queue:
+        cy, cx = queue.popleft()
+        c0, c1, c2 = int(arr_i16[cy, cx, 0]), int(arr_i16[cy, cx, 1]), int(arr_i16[cy, cx, 2])
+        for dy, dx in _NEIGHBOR4:
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and not ext[ny, nx]:
+                diff = (
+                    abs(int(arr_i16[ny, nx, 0]) - c0)
+                    + abs(int(arr_i16[ny, nx, 1]) - c1)
+                    + abs(int(arr_i16[ny, nx, 2]) - c2)
+                )
+                if diff <= step_l1_tol:
+                    ext[ny, nx] = True
+                    queue.append((ny, nx))
+    return ext
+
+
+def _collect_exterior_pocket_seeds(
+    arr: np.ndarray,
+    ext_bg: np.ndarray,
+    eligible_fg: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(pairs [N, 4] of (fy, fx, by, bx), is_concave [N])` on exterior bg->fg rims."""
+    h, w, _ = arr.shape
+    arr_i16 = arr.astype(np.int16)
+    ext_n8 = np.zeros((h, w), dtype=np.int16)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            y0, y1 = max(0, -dy), h - max(0, dy)
+            x0, x1 = max(0, -dx), w - max(0, dx)
+            ext_n8[y0:y1, x0:x1] += ext_bg[y0 + dy : y1 + dy, x0 + dx : x1 + dx]
+
+    pair_lists: list[np.ndarray] = []
+    concave_lists: list[np.ndarray] = []
+    for dy, dx in _NEIGHBOR4:
+        y0_f, y1_f = max(0, -dy), h - max(0, dy)
+        x0_f, x1_f = max(0, -dx), w - max(0, dx)
+        y0_b, y1_b = y0_f + dy, y1_f + dy
+        x0_b, x1_b = x0_f + dx, x1_f + dx
+        l1 = np.abs(arr_i16[y0_f:y1_f, x0_f:x1_f] - arr_i16[y0_b:y1_b, x0_b:x1_b]).sum(axis=2)
+        hit = (
+            eligible_fg[y0_f:y1_f, x0_f:x1_f]
+            & (~ext_bg[y0_f:y1_f, x0_f:x1_f])
+            & ext_bg[y0_b:y1_b, x0_b:x1_b]
+            & (l1 >= 56)
+        )
+        if np.any(hit):
+            fy, fx = np.nonzero(hit)
+            fy, fx = fy + y0_f, fx + x0_f
+            pair_lists.append(np.stack([fy, fx, fy + dy, fx + dx], axis=1))
+            concave_lists.append(ext_n8[fy, fx] >= 3)
+    if not pair_lists:
+        return np.zeros((0, 4), dtype=np.int32), np.zeros((0,), dtype=bool)
+    return np.concatenate(pair_lists, axis=0), np.concatenate(concave_lists, axis=0)
+
+
+def _grow_bleed_pocket(
+    fy: int,
+    fx: int,
+    orig_packed: np.ndarray,
+    ext_bg: np.ndarray,
+    eligible_fg: np.ndarray,
+    pocket_size: int,
+    rng: np.random.Generator,
+) -> list[tuple[int, int]]:
+    h, w = orig_packed.shape
+    fg_pack = int(orig_packed[fy, fx])
+    pocket = [(fy, fx)]
+    visited = {(fy, fx)}
+    frontier = [(fy, fx)]
+    while frontier and len(pocket) < pocket_size:
+        cy, cx = frontier.pop(int(rng.integers(len(frontier))))
+        for dy, dx in _NEIGHBOR4:
+            ny, nx = cy + dy, cx + dx
+            pt = (ny, nx)
+            if (
+                0 <= ny < h
+                and 0 <= nx < w
+                and pt not in visited
+                and not ext_bg[ny, nx]
+                and eligible_fg[ny, nx]
+                and (int(orig_packed[ny, nx]) == fg_pack or abs(ny - fy) + abs(nx - fx) <= 2)
+            ):
+                visited.add(pt)
+                pocket.append(pt)
+                frontier.append(pt)
+                if len(pocket) >= pocket_size:
+                    break
+    return pocket
+
+
+def _paint_bleed_pocket(
+    out: np.ndarray,
+    arr: np.ndarray,
+    pocket: list[tuple[int, int]],
+    bg_rgb: np.ndarray,
+    unique_colors: np.ndarray,
+    rng: np.random.Generator,
+) -> None:
+    hard_pocket = float(rng.random()) < 0.72
+    alpha = 1.0 if hard_pocket else float(rng.uniform(0.55, 0.90))
+    snap_pal = (not hard_pocket) and (float(rng.random()) < 0.65)
+    for py, px in pocket:
+        if hard_pocket:
+            out[py, px] = bg_rgb
+        else:
+            fg_rgb = arr[py, px]
+            blended = np.clip(
+                np.rint(
+                    (1.0 - alpha) * fg_rgb.astype(np.float32) + alpha * bg_rgb.astype(np.float32)
+                ),
+                0,
+                255,
+            ).astype(np.uint8)
+            out[py, px] = (
+                _snap_bleed_to_palette(blended, fg_rgb, unique_colors) if snap_pal else blended
+            )
+
+
+def apply_palette_pocket_bleed(
+    arr: np.ndarray,
+    rng: np.random.Generator | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Inject hard (alpha=1.0) or quantized exterior-bg pockets into concave foreground rims.
+
+    Returns `(corrupted_u8, bleed_mask_bool)` marking every modified pixel.
+    """
+    h, w, _ = arr.shape
+    empty_mask = np.zeros((h, w), dtype=bool)
+    if h < 4 or w < 4:
+        return arr.copy(), empty_mask
+    if rng is None:
+        rng = np.random.default_rng(random.getrandbits(64))
+
+    out = arr.copy()
+    orig_packed = _pack_rgb(arr)
+    orig_same8 = _same_8_neighbor_counts(orig_packed)
+    locked_1px = orig_same8 == 0
+    eligible_fg = (~locked_1px) & (~detect_dither_zones(orig_packed)) & (orig_same8 >= 1)
+    ext_bg = detect_exterior_background_mask(arr, orig_packed)
+    pairs, is_concave = _collect_exterior_pocket_seeds(arr, ext_bg, eligible_fg)
+    if len(pairs) == 0:
+        return out, empty_mask
+
+    unique_colors = np.unique(arr.reshape(-1, 3), axis=0).astype(np.int16)
+    tiles = max(1.0, (h * w) / (28.0 * 28.0))
+    lo, hi = max(1, int(round(0.8 * tiles))), max(1, min(6, int(round(2.2 * tiles))))
+    budget = min(len(pairs), int(rng.integers(lo, max(lo, hi) + 1)))
+
+    weights = np.where(is_concave, 3.0, 1.0)
+    probs = weights / weights.sum()
+    chosen_indices = rng.choice(len(pairs), size=budget, replace=False, p=probs)
+
+    for s_idx in chosen_indices:
+        fy, fx, by, bx = (int(v) for v in pairs[int(s_idx)])
+        pocket = _grow_bleed_pocket(
+            fy, fx, orig_packed, ext_bg, eligible_fg, int(rng.integers(2, 9)), rng
+        )
+        _paint_bleed_pocket(out, arr, pocket, arr[by, bx], unique_colors, rng)
+
+    out[locked_1px] = arr[locked_1px]
+    bleed_mask = np.any(out != arr, axis=2)
+    return out, bleed_mask
+
+
+def _mine_multitone_bridge_candidates(
+    arr: np.ndarray,
+    orig_same8: np.ndarray,
+    locked_1px: np.ndarray,
+) -> list[tuple[int, int, int, int, int, tuple[int, int]]]:
+    """Find opposing multi-tone 1-2px stroke/feature pairs separated by 1..4px smooth gaps.
+
+    Returns list of `(y0, x0, dy, dx, gap_len, stroke_endpoints_anchor)`.
+    """
+    h, w, _ = arr.shape
+    arr_i16 = arr.astype(np.int16)
+    candidates: list[tuple[int, int, int, int, int, tuple[int, int]]] = []
+    dirs = ((0, 1), (1, 0), (1, 1), (1, -1))
+    for dy, dx in dirs:
+        for gap_len in (1, 2, 3, 4):
+            span = gap_len + 1
+            y_start = 1 if dy >= 0 else 1 + span
+            y_end = h - 1 - span if dy >= 0 else h - 1
+            x_start = 1 if dx >= 0 else 1 + span
+            x_end = w - 1 - span if dx >= 0 else w - 1
+            if y_start >= y_end or x_start >= x_end:
+                continue
+            ys = slice(y_start, y_end)
+            xs = slice(x_start, x_end)
+            a_rgb = arr_i16[ys, xs]
+            b_rgb = arr_i16[
+                y_start + dy * span : y_end + dy * span,
+                x_start + dx * span : x_end + dx * span,
+            ]
+            # Opposing feature sides should be chromatically compatible (multi-tone eyebrows/horns)
+            ab_l1 = np.abs(a_rgb - b_rgb).sum(axis=2)
+            ok = ab_l1 <= 72
+            if not np.any(ok):
+                continue
+
+            g0_rgb = arr_i16[
+                y_start + dy : y_end + dy,
+                x_start + dx : x_end + dx,
+            ]
+            # Check every interior gap pixel contrasts strongly with both sides & is smooth
+            for step in range(1, gap_len + 1):
+                gy0, gy1 = y_start + dy * step, y_end + dy * step
+                gx0, gx1 = x_start + dx * step, x_end + dx * step
+                g_rgb = arr_i16[gy0:gy1, gx0:gx1]
+                ok &= (
+                    (~locked_1px[gy0:gy1, gx0:gx1])
+                    & (orig_same8[gy0:gy1, gx0:gx1] >= 2)
+                    & (np.abs(g_rgb - a_rgb).sum(axis=2) >= 54)
+                    & (np.abs(g_rgb - b_rgb).sum(axis=2) >= 54)
+                    & (np.abs(g_rgb - g0_rgb).sum(axis=2) <= 32)
+                )
+            if np.any(ok):
+                hits = np.argwhere(ok)
+                if len(hits) > 48:
+                    stride = max(1, len(hits) // 48)
+                    hits = hits[::stride]
+                for hy, hx in hits:
+                    ay, ax = int(hy) + y_start, int(hx) + x_start
+                    candidates.append((ay, ax, dy, dx, gap_len, (ay + dy * span, ax + dx * span)))
+    return candidates
+
+
+def _paint_false_bridge(
+    out: np.ndarray,
+    arr: np.ndarray,
+    used: np.ndarray,
+    locked_1px: np.ndarray,
+    candidate: tuple[int, int, int, int, int, tuple[int, int]],
+    rng: np.random.Generator,
+) -> bool:
+    h, w, _ = arr.shape
+    ay, ax, dy, dx, gap_len, (by, bx) = candidate
+    pts = [(ay + dy * step, ax + dx * step) for step in range(1, gap_len + 1)]
+    if any(used[py, px] for py, px in pts):
+        return False
+    a_rgb = arr[ay, ax].astype(np.float32)
+    b_rgb = arr[by, bx].astype(np.float32)
+    mode = float(rng.random())
+    thick = (dy == 0 or dx == 0) and float(rng.random()) < 0.35
+    py_off, px_off = (1, 0) if dy == 0 else (0, 1)
+    for step_idx, (py, px) in enumerate(pts):
+        t = (step_idx + 0.5) / float(gap_len)
+        if mode < 0.45:
+            fill = arr[ay, ax] if step_idx < (gap_len + 1) // 2 else arr[by, bx]
+        elif mode < 0.80:
+            fill = np.clip(np.rint((1.0 - t) * a_rgb + t * b_rgb), 0, 255).astype(np.uint8)
+        else:
+            fill = arr[ay, ax]
+        out[py, px] = fill
+        used[py, px] = True
+        if thick:
+            ty, tx = py + py_off, px + px_off
+            if (
+                0 <= ty < h
+                and 0 <= tx < w
+                and not locked_1px[ty, tx]
+                and not used[ty, tx]
+                and int(np.abs(arr[ty, tx].astype(np.int16) - arr[py, px].astype(np.int16)).sum())
+                <= 32
+            ):
+                out[ty, tx] = fill
+                used[ty, tx] = True
+    return True
+
+
+def apply_false_bridge_split_defect(
+    arr: np.ndarray,
+    rng: np.random.Generator | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Synthetically fuse opposing multi-tone 1-2px features across 1..4px clean gaps.
+
+    Teaches Pass-2 to cut false bridges (e.g., monobrow fusions) back open to skin/background.
+    Returns `(corrupted_u8, bridge_split_mask_bool)`.
+    """
+    h, w, _ = arr.shape
+    empty_mask = np.zeros((h, w), dtype=bool)
+    if h < 6 or w < 6:
+        return arr.copy(), empty_mask
+    if rng is None:
+        rng = np.random.default_rng(random.getrandbits(64))
+
+    out = arr.copy()
+    orig_packed = _pack_rgb(arr)
+    orig_same8 = _same_8_neighbor_counts(orig_packed)
+    locked_1px = orig_same8 == 0
+    candidates = _mine_multitone_bridge_candidates(arr, orig_same8, locked_1px)
+    if not candidates:
+        return out, empty_mask
+
+    tiles = max(1.0, (h * w) / (32.0 * 32.0))
+    max_bridges = min(len(candidates), max(1, min(6, int(round(1.6 * tiles)))))
+    count = int(rng.integers(1, max_bridges + 1))
+    order = rng.permutation(len(candidates))
+    used = np.zeros((h, w), dtype=bool)
+    applied = 0
+
+    for idx in order:
+        if applied >= count:
+            break
+        if _paint_false_bridge(out, arr, used, locked_1px, candidates[int(idx)], rng):
+            applied += 1
+
+    out[locked_1px] = arr[locked_1px]
+    split_mask = np.any(out != arr, axis=2)
+    return out, split_mask
+
+
+def apply_pseudo_pixelart_v5_defects_with_masks(
+    img: Image.Image,
+) -> tuple[Image.Image, np.ndarray, np.ndarray]:
+    """Synthesize Stage 11 quasi-pixel-art defects plus exact pocket-bleed & false-bridge masks."""
+    arr = np.asarray(img.convert("RGB"))
+    h, w, _ = arr.shape
+    locked_1px = _same_8_neighbor_counts(_pack_rgb(arr)) == 0
+    bleed_mask = np.zeros((h, w), dtype=bool)
+    split_mask = np.zeros((h, w), dtype=bool)
+
+    idx1, fn1 = _pick_from_table(_OPERATORS_V4)
+    corrupted = fn1(arr)
+    if fn1 is apply_background_bleed:
+        bleed_mask |= np.any(corrupted != arr, axis=2)
+
+    if random.random() < 0.52:
+        prev = corrupted
+        _, fn2 = _pick_from_table(_OPERATORS_V4, exclude_idx=idx1)
+        corrupted = fn2(corrupted)
+        if fn2 is apply_background_bleed:
+            bleed_mask |= np.any(corrupted != prev, axis=2)
+
+    if random.random() < 0.40:
+        corrupted, b_mask = apply_palette_pocket_bleed(corrupted)
+        bleed_mask |= b_mask
+
+    if random.random() < 0.35:
+        corrupted, s_mask = apply_false_bridge_split_defect(corrupted)
+        split_mask |= s_mask
+
+    if not corrupted.flags.writeable:
+        corrupted = corrupted.copy()
+    corrupted[locked_1px] = arr[locked_1px]
+    bleed_mask &= ~locked_1px
+    split_mask &= ~locked_1px
+    return Image.fromarray(corrupted, mode="RGB"), bleed_mask, split_mask

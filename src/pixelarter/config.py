@@ -17,22 +17,44 @@ class DatasetConfig:
     manifest_path: str | None = None
     art_v4_pool_prob: float = 0.35
     fonts_ui_pool_prob: float = 0.0
+    portraits_micro_pool_prob: float = 0.0
+    complex_silhouettes_pool_prob: float = 0.0
 
     def __post_init__(self):
-        if (
-            isinstance(self.art_v4_pool_prob, bool)
-            or not isinstance(self.art_v4_pool_prob, (int, float))
-            or not math.isfinite(self.art_v4_pool_prob)
-            or not 0.0 <= self.art_v4_pool_prob <= 1.0
+        for field_name in (
+            "art_v4_pool_prob",
+            "fonts_ui_pool_prob",
+            "portraits_micro_pool_prob",
+            "complex_silhouettes_pool_prob",
         ):
-            raise ValueError(
-                f"dataset.art_v4_pool_prob must be a finite float in [0, 1], got {self.art_v4_pool_prob!r}"
+            val = getattr(self, field_name)
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or not 0.0 <= val <= 1.0
+            ):
+                raise ValueError(
+                    f"dataset.{field_name} must be a finite float in [0, 1], got {val!r}"
+                )
+        extra_total = (
+            self.fonts_ui_pool_prob
+            + self.portraits_micro_pool_prob
+            + self.complex_silhouettes_pool_prob
+        )
+        if extra_total > 0.0 and extra_total + self.art_v4_pool_prob >= 1.0:
+            active_names = ", ".join(
+                name
+                for name, val in (
+                    ("fonts_ui", self.fonts_ui_pool_prob),
+                    ("portraits_micro", self.portraits_micro_pool_prob),
+                    ("complex_silhouettes", self.complex_silhouettes_pool_prob),
+                )
+                if val > 0.0
             )
-        p = self.fonts_ui_pool_prob
-        if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0 <= p <= 1:
-            raise ValueError("dataset.fonts_ui_pool_prob must be a finite float in [0, 1]")
-        if p > 0 and p + self.art_v4_pool_prob >= 1:
-            raise ValueError("fonts_ui and art_v4 must leave positive probability for other works")
+            raise ValueError(
+                f"Named dataset pools ({active_names}) must leave positive probability for base/other works"
+            )
 
 
 @dataclass
@@ -192,6 +214,7 @@ class TrainingConfig:
         "selective_refiner_v3",
         "selective_refiner_v4",
         "selective_refiner_v5",
+        "selective_refiner_v6",
     ] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
@@ -239,6 +262,7 @@ class TrainingConfig:
             "selective_refiner_v3",
             "selective_refiner_v4",
             "selective_refiner_v5",
+            "selective_refiner_v6",
         ):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
@@ -344,6 +368,7 @@ class DegradationConfig:
         "unified_art_v2",
         "unified_art_v3",
         "unified_art_v4",
+        "unified_art_v5",
     ] = "baseline"
 
     def __post_init__(self):
@@ -366,6 +391,7 @@ class DegradationConfig:
             "unified_art_v2",
             "unified_art_v3",
             "unified_art_v4",
+            "unified_art_v5",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 
