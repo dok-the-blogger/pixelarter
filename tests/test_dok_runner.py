@@ -324,3 +324,153 @@ def test_export_split_manifest_from_curator_jsonl_and_cli(tmp_path: Path) -> Non
     assert rc == 0
     cli_data = json.loads(cli_out.read_text(encoding="utf-8"))
     assert cli_data["isolation_mode"] == "blind_locked"
+
+
+def test_eval_scorecard_parses_real_lab_runner_ai_digest(tmp_path: Path) -> None:
+    lab_dir = tmp_path / "lab_real"
+    lab_dir.mkdir()
+    (lab_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    (lab_dir / "lab-data.js").write_text("window.LAB_DATA={};", encoding="utf-8")
+    real_digest = {
+        "schema_version": "pixelarter_lab_digest/v2",
+        "default_a": "stage9e",
+        "default_b": "stage10",
+        "models": [
+            {"alias": "stage9e", "job_id": "job-9e", "role": "champion", "architecture": "unet_v3"},
+            {"alias": "stage10", "job_id": "job-10", "role": "challenger", "architecture": "unet_v3"},
+        ],
+        "paired": {
+            "leaderboard": [
+                {
+                    "alias": "stage9e",
+                    "job_id": "job-9e",
+                    "balanced": 0.953638,
+                    "restoration": 0.921,
+                    "preservation": 0.986,
+                    "cases": {"hero": 0.94},
+                },
+                {
+                    "alias": "stage10",
+                    "job_id": "job-10",
+                    "balanced": 0.953381,
+                    "restoration": 0.919,
+                    "preservation": 0.988,
+                    "cases": {"hero": 0.93},
+                },
+            ]
+        },
+        "quasi_paired": {
+            "leaderboard": [
+                {"alias": "stage9e", "balanced": 0.9012, "boundary_f1": 0.934},
+                {"alias": "stage10", "balanced": 0.9105, "boundary_f1": 0.941},
+            ]
+        },
+        "strokes": {
+            "leaderboard": [
+                {"alias": "stage9e", "join_rate": 0.018},
+                {"alias": "stage10", "join_rate": 0.015},
+            ]
+        },
+        "wild": {
+            "models": {
+                "stage9e": {"idempotency_l1": 0.0041},
+                "stage10": {"idempotency_l1": 0.0038},
+            }
+        },
+    }
+    (lab_dir / "ai_digest.json").write_text(json.dumps(real_digest), encoding="utf-8")
+
+    # Explicit alias selection (stage9e)
+    out_9e = tmp_path / "eval_9e"
+    sc_9e = build_eval_scorecard(
+        out_dir=out_9e,
+        model_id="m-9e",
+        model_alias="stage9e",
+        eval_dataset_id="ds-calib",
+        profile_id="prof-default",
+        profile_name="default",
+        lab_dir=lab_dir,
+        gates_spec=[
+            {"metric": "paired.balanced", "op": ">=", "threshold": 0.95},
+            {"metric": "strokes-v1.join_rate", "op": "<=", "threshold": 0.02},
+        ],
+    )
+    assert sc_9e["model_alias"] == "stage9e"
+    assert sc_9e["profile_id"] == "prof-default"
+    assert sc_9e["profile_name"] == "default"
+    assert sc_9e["metrics"]["paired.balanced"] == pytest.approx(0.953638)
+    assert sc_9e["metrics"]["quasi.balanced"] == pytest.approx(0.9012)
+    assert sc_9e["metrics"]["strokes-v1.join_rate"] == pytest.approx(0.018)
+    assert sc_9e["metrics"]["wild.idempotency_l1"] == pytest.approx(0.0041)
+    assert all(g["passed"] for g in sc_9e["gates"])
+
+    # Fallback to default_b (stage10) when no alias is specified
+    out_10 = tmp_path / "eval_10"
+    sc_10 = build_eval_scorecard(
+        out_dir=out_10,
+        model_id="m-10",
+        eval_dataset_id="ds-calib",
+        lab_dir=lab_dir,
+    )
+    assert sc_10["model_alias"] == "stage10"
+    assert sc_10["metrics"]["paired.balanced"] == pytest.approx(0.953381)
+    assert sc_10["metrics"]["quasi.balanced"] == pytest.approx(0.9105)
+    assert sc_10["metrics"]["wild.idempotency_l1"] == pytest.approx(0.0038)
+
+
+def test_export_import_bundle_and_cli(tmp_path: Path) -> None:
+    lab_dir = tmp_path / "lab_export"
+    lab_dir.mkdir()
+    runs_root = tmp_path / "runs"
+    (runs_root / "job-9e").mkdir(parents=True)
+    ckpt_9e = runs_root / "job-9e" / "latest_model.pth"
+    ckpt_9e.write_bytes(b"fake-9e-weights")
+
+    digest = {
+        "default_a": "stage9e",
+        "default_b": "stage10",
+        "models": [
+            {"alias": "stage9e", "job_id": "job-9e", "role": "champion", "architecture": "unet_v3"},
+            {"alias": "stage10", "job_id": "job-10", "role": "challenger", "architecture": "unet_v3"},
+        ],
+        "paired": {
+            "leaderboard": [
+                {"alias": "stage9e", "job_id": "job-9e", "balanced": 0.9536},
+                {"alias": "stage10", "job_id": "job-10", "balanced": 0.9534},
+            ]
+        },
+    }
+    (lab_dir / "ai_digest.json").write_text(json.dumps(digest), encoding="utf-8")
+
+    out_bundle = tmp_path / "bundle.json"
+    rc = main(
+        [
+            "export_import_bundle",
+            "--lab-dir",
+            str(lab_dir),
+            "--eval-dataset-id",
+            "ds-calib-v5",
+            "--runs-root",
+            str(runs_root),
+            "--profile-name",
+            "illust",
+            "--out",
+            str(out_bundle),
+        ]
+    )
+    assert rc == 0
+    assert out_bundle.is_file()
+
+    bundle = json.loads(out_bundle.read_text(encoding="utf-8"))
+    assert len(bundle["profiles"]) == 1
+    assert bundle["profiles"][0]["name"] == "illust"
+    assert len(bundle["models"]) == 2
+    assert all(m["role"] == "challenger" for m in bundle["models"])
+    assert len(bundle["locations"]) == 1
+    assert bundle["locations"][0]["verified_sha256"] == sha256_file(ckpt_9e)
+    assert bundle["locations"][0]["status"] == "verified"
+    assert len(bundle["evaluations"]) == 2
+    by_model = {ev["model_id"]: ev for ev in bundle["evaluations"]}
+    assert by_model["pixelarter-job-9e"]["metrics"]["paired.balanced"] == pytest.approx(0.9536)
+    assert by_model["pixelarter-job-10"]["metrics"]["paired.balanced"] == pytest.approx(0.9534)
+    assert by_model["pixelarter-job-9e"]["profile_id"] == bundle["profiles"][0]["profile_id"]
