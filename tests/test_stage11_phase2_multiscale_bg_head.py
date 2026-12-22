@@ -115,14 +115,14 @@ def test_stage11_differential_lr_groups() -> None:
         multiscale_region_context=True,
         exterior_bg_head=True,
     )
-    groups = model.build_optimizer_param_groups(base_lr=1.5e-4, stem_lr_mult=0.2)
+    groups = model.build_optimizer_param_groups(base_lr=1.5e-4, stem_lr_mult=0.30)
     assert len(groups) == 2
     fast_ids = {id(p) for p in groups[0]["params"]}
     backbone_ids = {id(p) for p in groups[1]["params"]}
     assert groups[0]["group_name"] == "region_and_heads"
     assert groups[1]["group_name"] == "backbone"
     assert groups[0]["lr"] == pytest.approx(1.5e-4)
-    assert groups[1]["lr"] == pytest.approx(3.0e-5)
+    assert groups[1]["lr"] == pytest.approx(4.5e-5)
 
     for name, param in model.named_parameters():
         if name.startswith(
@@ -291,6 +291,7 @@ def test_stage11_yaml_and_dok_runner_preflight_cpu(tmp_path: Path) -> None:
     assert cfg.model.multiscale_region_context is True
     assert cfg.model.exterior_bg_head is True
     assert cfg.training.loss == "selective_refiner_v6"
+    assert cfg.training.stem_lr_mult == pytest.approx(0.30)
     assert cfg.degradation.profile == "unified_art_v5"
     assert cfg.dataset.portraits_micro_pool_prob == pytest.approx(0.18)
     assert cfg.dataset.complex_silhouettes_pool_prob == pytest.approx(0.12)
@@ -350,7 +351,7 @@ model:
 training:
   epochs: 2
   lr: 0.00015
-  stem_lr_mult: 0.2
+  stem_lr_mult: 0.30
   device: "cpu"
   save_dir: "{tmp_path / 'run_out'}"
   log_every_n_steps: 2
@@ -387,5 +388,7 @@ degradation:
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"dok_runner preflight failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert proc.returncode == 0, (
+        f"dok_runner preflight failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
     assert (out_dir / "preflight_receipt.json").is_file()
