@@ -474,3 +474,129 @@ def test_export_import_bundle_and_cli(tmp_path: Path) -> None:
     assert by_model["pixelarter-job-9e"]["metrics"]["paired.balanced"] == pytest.approx(0.9536)
     assert by_model["pixelarter-job-10"]["metrics"]["paired.balanced"] == pytest.approx(0.9534)
     assert by_model["pixelarter-job-9e"]["profile_id"] == bundle["profiles"][0]["profile_id"]
+
+
+def test_export_split_manifest_format_independent_png_vs_pixelart(tmp_path: Path) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from pixelarter.formats.pixelart import save_pixelart
+    from pixelarter.models.pixelart import PixelArtImage
+
+    # 16x16 pixel art with index 0 transparent, 1 red, 2 blue, 3 cream
+    indices = np.zeros((16, 16), dtype=np.uint8)
+    indices[2:14, 3:13] = 1
+    indices[4:10, 5:11] = 2
+    indices[5:7, 6:8] = 3
+    indices[5:7, 9:10] = 3
+    palette = ["#000000", "#cc2233", "#2244aa", "#f5deb3"]
+
+    pa_dir = tmp_path / "pa_dir"
+    png_dir = tmp_path / "png_dir"
+    pa_dir.mkdir()
+    png_dir.mkdir()
+
+    pa_path = pa_dir / "portrait.pixelart"
+    save_pixelart(
+        PixelArtImage(
+            width=16,
+            height=16,
+            palette_mode="embedded",
+            palette_id=None,
+            palette=palette,
+            transparent_index=0,
+            indices=indices,
+            metadata={},
+        ),
+        pa_path,
+    )
+
+    # Save the exact same logical pixels as PNG, with intentionally different hidden RGB under alpha=0
+    rgba = np.zeros((16, 16, 4), dtype=np.uint8)
+    rgba[:, :, :3] = (17, 250, 99)  # hidden RGB where alpha == 0
+    rgb_map = {1: (0xCC, 0x22, 0x33), 2: (0x22, 0x44, 0xAA), 3: (0xF5, 0xDE, 0xB3)}
+    for idx, rgb in rgb_map.items():
+        mask = indices == idx
+        rgba[mask, :3] = rgb
+        rgba[mask, 3] = 255
+    png_path = png_dir / "portrait.png"
+    Image.fromarray(rgba, mode="RGBA").save(png_path)
+
+    # Raw container hashes MUST differ, while exported logical hashes and dhash64 MUST match
+    assert sha256_file(pa_path) != sha256_file(png_path)
+
+    pa_manifest = export_split_manifest(
+        source=pa_dir,
+        name="calib43_quasi",
+        split_role="calib",
+        out_path=tmp_path / "pa_manifest.json",
+        pool="portraits_micro",
+    )
+    png_manifest = export_split_manifest(
+        source=png_dir,
+        name="curator_inbox",
+        split_role="train",
+        out_path=tmp_path / "png_manifest.json",
+        pool="portraits_micro",
+    )
+
+    pa_item = pa_manifest["items"][0]
+    png_item = png_manifest["items"][0]
+    assert pa_item["item_hash"] == png_item["item_hash"]
+    assert pa_item["item_hash"] != sha256_file(pa_path)
+    assert pa_item["perceptual_hash"] is not None
+    assert len(pa_item["perceptual_hash"]) == 16
+    assert pa_item["perceptual_hash"] == png_item["perceptual_hash"]
+    assert pa_item["pool"] == "portraits_micro"
+    assert png_item["pool"] == "portraits_micro"
+
+    # Curator JSONL row with raw PNG sha256 and missing dhash must still emit logical pixel hash + dhash64 + tags
+    jsonl = pa_dir / "train_v6.jsonl"
+    jsonl.write_text(
+        json.dumps(
+            {
+                "path": "portrait.pixelart",
+                "sha256": sha256_file(png_path),
+                "author_id": "spritecollab:artist-42",
+                "source_group": "spritecollab:pmd",
+                "pool": "portraits_micro",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    jsonl_manifest = export_split_manifest(
+        source=jsonl,
+        name="train_v6",
+        split_role="train",
+        out_path=tmp_path / "jsonl_manifest.json",
+    )
+    row_item = jsonl_manifest["items"][0]
+    assert row_item["item_hash"] == pa_item["item_hash"]
+    assert row_item["perceptual_hash"] == pa_item["perceptual_hash"]
+    assert row_item["pool"] == "portraits_micro"
+    assert row_item["author_id"] == "spritecollab:artist-42"
+    assert row_item["source_group"] == "spritecollab:pmd"
+    assert row_item["group_id"] == "spritecollab:pmd"
+
+    # CLI --pool forwarding on directory source
+    cli_out = tmp_path / "cli_dir_manifest.json"
+    rc = main(
+        [
+            "export_split_manifest",
+            "--source",
+            str(png_dir),
+            "--name",
+            "train_v6_silhouettes",
+            "--split-role",
+            "train",
+            "--pool",
+            "complex_silhouettes",
+            "--out",
+            str(cli_out),
+        ]
+    )
+    assert rc == 0
+    cli_data = json.loads(cli_out.read_text(encoding="utf-8"))
+    assert cli_data["items"][0]["pool"] == "complex_silhouettes"
+    assert cli_data["items"][0]["item_hash"] == pa_item["item_hash"]
