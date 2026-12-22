@@ -372,31 +372,147 @@ def _flatten_numeric(prefix: str, obj: Any, out: dict[str, float]) -> None:
         out[prefix] = float(obj)
 
 
+def _select_leaderboard_row(
+    rows: list[dict[str, Any]], target_alias: str | None
+) -> dict[str, Any] | None:
+    if not rows:
+        return None
+    if target_alias:
+        for row in rows:
+            if row.get("alias") == target_alias or row.get("job_id") == target_alias:
+                return row
+    if len(rows) == 1:
+        return rows[0]
+    return None
+
+
+def _extract_row_numeric_fields(row: dict[str, Any], prefix: str, out: dict[str, float]) -> dict[str, Any]:
+    """Extract numeric fields from a LabRunner leaderboard row into flat metrics + compact slice dict."""
+    skip_keys = {"alias", "role", "job_id", "architecture", "loss_function", "checkpoint_sha256", "profile"}
+    compact: dict[str, Any] = {}
+    for k, v in row.items():
+        if k in skip_keys:
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[f"{prefix}.{k}"] = float(v)
+            compact[k] = float(v)
+        elif isinstance(v, dict):
+            sub_flat: dict[str, float] = {}
+            _flatten_numeric(f"{prefix}.{k}", v, sub_flat)
+            out.update(sub_flat)
+            if k != "cases":
+                for sk, sv in v.items():
+                    if isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                        compact[f"{k}.{sk}"] = float(sv)
+    return compact
+
+
+def _ingest_leaderboard_section(
+    section: dict[str, Any],
+    *,
+    slice_name: str,
+    resolved_alias: str | None,
+    slices: dict[str, dict[str, Any]],
+    metrics: dict[str, float],
+) -> str | None:
+    lb = section.get("leaderboard")
+    if isinstance(lb, list):
+        row = _select_leaderboard_row([r for r in lb if isinstance(r, dict)], resolved_alias)
+        if row is not None:
+            if resolved_alias is None and isinstance(row.get("alias"), str):
+                resolved_alias = row["alias"]
+            compact = _extract_row_numeric_fields(row, slice_name, metrics)
+            if compact:
+                slices.setdefault(slice_name, {}).update(compact)
+        return resolved_alias
+    models_map = section.get("models")
+    if isinstance(models_map, dict) and resolved_alias and isinstance(models_map.get(resolved_alias), dict):
+        compact = _extract_row_numeric_fields(models_map[resolved_alias], slice_name, metrics)
+        if compact:
+            slices.setdefault(slice_name, {}).update(compact)
+    return resolved_alias
+
+
+def _ingest_legacy_flat_slices(
+    digest: dict[str, Any],
+    *,
+    slices: dict[str, dict[str, Any]],
+    metrics: dict[str, float],
+) -> None:
+    for slice_key in EVAL_SLICE_KEYS:
+        val = digest.get(slice_key)
+        if isinstance(val, dict) and "leaderboard" not in val and "models" not in val:
+            numeric_only = {
+                k: v for k, v in val.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+            if numeric_only:
+                slices.setdefault(slice_key, {}).update(numeric_only)
+    if isinstance(digest.get("metrics"), dict):
+        _flatten_numeric("", digest["metrics"], metrics)
+
+
+def _extract_lab_digest_for_alias(
+    digest: dict[str, Any],
+    *,
+    target_alias: str | None,
+    slices: dict[str, dict[str, Any]],
+    metrics: dict[str, float],
+) -> str | None:
+    """Ingest both real LabRunner.publish ai_digest.json (leaderboards) and legacy flat slice dicts."""
+    resolved_alias = (
+        target_alias
+        or (digest.get("default_b") if isinstance(digest.get("default_b"), str) else None)
+        or (digest.get("default_a") if isinstance(digest.get("default_a"), str) else None)
+    )
+    leaderboard_map = (
+        ("paired", "paired"),
+        ("quasi_paired", "quasi"),
+        ("strokes", "strokes-v1"),
+        ("train_strokes", "train_strokes"),
+        ("wild", "wild"),
+    )
+    for digest_key, slice_name in leaderboard_map:
+        section = digest.get(digest_key)
+        if isinstance(section, dict):
+            resolved_alias = _ingest_leaderboard_section(
+                section,
+                slice_name=slice_name,
+                resolved_alias=resolved_alias,
+                slices=slices,
+                metrics=metrics,
+            )
+    _ingest_legacy_flat_slices(digest, slices=slices, metrics=metrics)
+    return resolved_alias
+
+
 def _ingest_lab_dir(
     lab_dir: Path,
     slices: dict[str, dict[str, Any]],
     metrics: dict[str, float],
     model_a: str | None,
     model_b: str | None,
-) -> tuple[str, list[str]]:
+    model_alias: str | None = None,
+) -> tuple[str, list[str], str | None]:
     report_files = sorted(
         p.relative_to(lab_dir).as_posix()
         for p in lab_dir.rglob("*")
         if p.is_file() and p.name != "lab-data.js"
     )
+    resolved_alias: str | None = model_alias or model_b or model_a
     digest_path = lab_dir / "ai_digest.json"
     if digest_path.is_file():
         digest = json.loads(digest_path.read_text(encoding="utf-8"))
-        for slice_key in EVAL_SLICE_KEYS:
-            if isinstance(digest.get(slice_key), dict):
-                slices[slice_key].update(digest[slice_key])
-        if isinstance(digest.get("metrics"), dict):
-            _flatten_numeric("", digest["metrics"], metrics)
+        resolved_alias = _extract_lab_digest_for_alias(
+            digest,
+            target_alias=resolved_alias,
+            slices=slices,
+            metrics=metrics,
+        )
     if model_a and model_b and (lab_dir / "lab-data.js").is_file():
         sel = selective_report(lab_dir, model_a, model_b)
         if isinstance(sel, dict):
             _flatten_numeric("selective", sel.get("summary", sel), metrics)
-    return str(lab_dir), report_files
+    return str(lab_dir), report_files, resolved_alias
 
 
 def _evaluate_gates(
@@ -428,6 +544,8 @@ def build_eval_scorecard(
     model_id: str | None = None,
     model_alias: str | None = None,
     eval_dataset_id: str | None = None,
+    profile_id: str | None = None,
+    profile_name: str | None = None,
     lab_dir: Path | None = None,
     model_a: str | None = None,
     model_b: str | None = None,
@@ -444,10 +562,11 @@ def build_eval_scorecard(
     metrics: dict[str, float] = {}
     report_bundle_uri: str | None = None
     report_bundle_files: list[str] = []
+    resolved_alias = model_alias
 
     if lab_dir is not None and lab_dir.is_dir():
-        report_bundle_uri, report_bundle_files = _ingest_lab_dir(
-            lab_dir, slices, metrics, model_a, model_b
+        report_bundle_uri, report_bundle_files, resolved_alias = _ingest_lab_dir(
+            lab_dir, slices, metrics, model_a, model_b, model_alias=model_alias
         )
 
     for s_name, s_vals in (slice_metrics or {}).items():
@@ -465,8 +584,10 @@ def build_eval_scorecard(
         "schema_version": "dok_eval_scorecard/v1",
         "project": "pixelarter",
         "model_id": model_id,
-        "model_alias": model_alias or model_b or model_a,
+        "model_alias": resolved_alias or model_alias or model_b or model_a,
         "eval_dataset_id": eval_dataset_id,
+        "profile_id": profile_id,
+        "profile_name": profile_name,
         "metrics": metrics,
         "slices": {k: v for k, v in slices.items() if v},
         "gates": _evaluate_gates(gates_spec, metrics),
@@ -583,6 +704,147 @@ def export_split_manifest(
 
 
 # ----------------------------------------------------------------------
+# Action 5: export_import_bundle (compact bundle for DOK Models models_import)
+# ----------------------------------------------------------------------
+def _collect_digest_aliases(digest: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    meta_by_alias: dict[str, dict[str, Any]] = {}
+    for m in digest.get("models") or []:
+        if isinstance(m, dict) and isinstance(m.get("alias"), str):
+            meta_by_alias[m["alias"]] = m
+    for sec_key in ("paired", "quasi_paired", "strokes", "wild"):
+        sec = digest.get(sec_key)
+        lb = sec.get("leaderboard") if isinstance(sec, dict) else None
+        if isinstance(lb, list):
+            for row in lb:
+                if isinstance(row, dict) and isinstance(row.get("alias"), str):
+                    meta_by_alias.setdefault(row["alias"], row)
+    return meta_by_alias
+
+
+def _resolve_run_checkpoint(
+    runs_root: Path | None, job_id: str | None, model_id: str
+) -> tuple[str | None, int | None, dict[str, Any] | None]:
+    if runs_root is None or not job_id:
+        return None, None, None
+    ckpt = runs_root / job_id / LATEST_CHECKPOINT
+    if not ckpt.is_file():
+        return None, None, None
+    sha_hex = sha256_file(ckpt)
+    size_bytes = ckpt.stat().st_size
+    loc = {
+        "model_id": model_id,
+        "location_type": "workspace",
+        "uri": ckpt.relative_to(runs_root).as_posix(),
+        "status": "verified",
+        "verified_sha256": sha_hex,
+    }
+    return sha_hex, size_bytes, loc
+
+
+def export_import_bundle(
+    *,
+    lab_dirs: Sequence[Path],
+    out_path: Path,
+    eval_dataset_id: str | None = None,
+    runs_root: Path | None = None,
+    profile_name: str = "default",
+    profile_params: dict[str, Any] | None = None,
+    device: str = "cpu",
+    precision: str = "fp32",
+    code_sha: str | None = None,
+) -> dict[str, Any]:
+    """Assemble a compact `models_import` bundle from one or more Lab directories with ai_digest.json."""
+    if not lab_dirs:
+        raise ValueError("Provide at least one lab_dir containing ai_digest.json")
+
+    prof_params = dict(profile_params or {"mode": profile_name})
+    prof_sha = hashlib.sha256(
+        json.dumps(prof_params, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    profile_id = f"pixelarter-profile-{profile_name}-{prof_sha[:8]}"
+    profiles: list[dict[str, Any]] = [
+        {
+            "profile_id": profile_id,
+            "project": "pixelarter",
+            "name": profile_name,
+            "params": prof_params,
+            "description": f"Exported Pixelarter inference profile '{profile_name}'",
+        }
+    ]
+    models_by_id: dict[str, dict[str, Any]] = {}
+    locations: list[dict[str, Any]] = []
+    evaluations: list[dict[str, Any]] = []
+    repro_base = {
+        "code_sha": code_sha or _git_head_sha(),
+        "device": device,
+        "precision": precision,
+        "framework": "pytorch",
+    }
+
+    for lab_dir in lab_dirs:
+        digest_path = lab_dir / "ai_digest.json"
+        if not digest_path.is_file():
+            raise FileNotFoundError(f"ai_digest.json not found in {lab_dir}")
+        digest = json.loads(digest_path.read_text(encoding="utf-8"))
+
+        for alias, meta in sorted(_collect_digest_aliases(digest).items()):
+            job_id = str(meta.get("job_id") or "").strip() or None
+            model_id = f"pixelarter-{job_id}" if job_id else f"pixelarter-alias-{alias}"
+            sha_hex, size_bytes, loc = _resolve_run_checkpoint(runs_root, job_id, model_id)
+            if loc is not None:
+                locations.append(loc)
+            models_by_id.setdefault(
+                model_id,
+                {
+                    "model_id": model_id,
+                    "project": "pixelarter",
+                    "name": alias,
+                    "origin": "internal",
+                    "kind": "weights",
+                    "role": "challenger",
+                    "sha256": sha_hex,
+                    "size_bytes": size_bytes,
+                    "format": "pth_fp32",
+                    "compute_run_id": job_id,
+                    "metadata": {
+                        "alias": alias,
+                        "lab_role": meta.get("role"),
+                        "architecture": meta.get("architecture"),
+                    },
+                },
+            )
+            slices: dict[str, dict[str, Any]] = {}
+            metrics: dict[str, float] = {}
+            _extract_lab_digest_for_alias(digest, target_alias=alias, slices=slices, metrics=metrics)
+            if metrics and eval_dataset_id:
+                eval_key = hashlib.sha256(
+                    f"{model_id}:{eval_dataset_id}:{profile_id}:{lab_dir.name}".encode()
+                ).hexdigest()[:12]
+                evaluations.append(
+                    {
+                        "eval_id": f"eval-{eval_key}",
+                        "model_id": model_id,
+                        "eval_dataset_id": eval_dataset_id,
+                        "profile_id": profile_id,
+                        "metrics": metrics,
+                        "reproducibility": repro_base,
+                        "report_bundle_uri": str(lab_dir),
+                        "owner_verdict": "pending",
+                    }
+                )
+
+    bundle: dict[str, Any] = {
+        "profiles": profiles,
+        "models": list(models_by_id.values()),
+        "locations": locations,
+        "evaluations": evaluations,
+        "promotions": [],
+    }
+    _atomic_write_json(out_path, bundle)
+    return bundle
+
+
+# ----------------------------------------------------------------------
 # CLI entrypoint (`python -m pixelarter.dok_runner`)
 # ----------------------------------------------------------------------
 def _build_parser() -> argparse.ArgumentParser:
@@ -627,6 +889,19 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_exp.add_argument("--out", type=Path, default=None)
     p_exp.add_argument("--source-dataset", type=str, default=None)
+
+    p_imp = sub.add_parser(
+        "export_import_bundle",
+        help="Export compact models_import JSON bundle from Lab ai_digest.json directories",
+    )
+    p_imp.add_argument("--lab-dir", type=Path, action="append", required=True)
+    p_imp.add_argument("--eval-dataset-id", type=str, default=None)
+    p_imp.add_argument("--runs-root", type=Path, default=None)
+    p_imp.add_argument("--profile-name", type=str, default="default")
+    p_imp.add_argument("--profile-params-json", type=Path, default=None)
+    p_imp.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    p_imp.add_argument("--precision", type=str, default="fp32")
+    p_imp.add_argument("--out", type=Path, default=None)
     return parser
 
 
@@ -686,6 +961,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             precision=args.precision,
         )
         print(json.dumps(scorecard, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.action == "export_import_bundle":
+        out_path = args.out or (env_out / "models_import_bundle.json")
+        prof_params = (
+            json.loads(args.profile_params_json.read_text(encoding="utf-8"))
+            if args.profile_params_json is not None
+            else None
+        )
+        bundle = export_import_bundle(
+            lab_dirs=args.lab_dir,
+            out_path=out_path,
+            eval_dataset_id=args.eval_dataset_id,
+            runs_root=args.runs_root,
+            profile_name=args.profile_name,
+            profile_params=prof_params,
+            device=args.device,
+            precision=args.precision,
+        )
+        print(
+            json.dumps(
+                {
+                    "status": "exported",
+                    "out": str(out_path),
+                    "models": len(bundle["models"]),
+                    "locations": len(bundle["locations"]),
+                    "evaluations": len(bundle["evaluations"]),
+                }
+            )
+        )
         return 0
 
     out_path = args.out or (env_out / "split_manifest.json")
