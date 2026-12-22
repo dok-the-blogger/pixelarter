@@ -922,9 +922,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
 
     def _run_multiscale_pyramid(self, feat: torch.Tensor) -> torch.Tensor:
         _, _, h, w = feat.shape
-        mult = 8 if self.uses_region_aware_context else 4
-        pad_h = (-h) % mult
-        pad_w = (-w) % mult
+        pad_h = (-h) % 4
+        pad_w = (-w) % 4
         feat_pad = F.pad(feat, (0, pad_w, 0, pad_h), mode="replicate") if (pad_h or pad_w) else feat
 
         half = self.down_half(feat_pad)
@@ -952,8 +951,20 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             and self.up_eighth_proj is not None
             and self.scale_eighth is not None
         ):
-            eighth = self.region_attn(self.down_eighth(quarter))
-            eighth_up = F.interpolate(eighth, size=feat_pad.shape[-2:], mode="nearest")
+            qh, qw = quarter.shape[-2:]
+            q_pad_h = qh % 2
+            q_pad_w = qw % 2
+            quarter_pad = (
+                F.pad(quarter, (0, q_pad_w, 0, q_pad_h), mode="replicate")
+                if (q_pad_h or q_pad_w)
+                else quarter
+            )
+            eighth = self.region_attn(self.down_eighth(quarter_pad))
+            eighth_up = F.interpolate(
+                eighth,
+                size=(quarter_pad.shape[-2] * 4, quarter_pad.shape[-1] * 4),
+                mode="nearest",
+            )
             eighth_up = self.up_eighth_proj(eighth_up)[:, :, :h, :w]
             out = out + self.scale_eighth.to(feat.dtype) * eighth_up
         return out

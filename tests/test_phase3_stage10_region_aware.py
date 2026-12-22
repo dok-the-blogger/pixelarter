@@ -54,17 +54,22 @@ def test_stage10_warm_start_from_stage9e_is_bit_exact_at_step_0():
     # Warm-start Stage 10 from Stage 9E state_dict with strict=True via pre-hook backfill.
     m10.load_state_dict(m9e.state_dict(), strict=True)
 
-    f_raw = torch.rand(2, 3, 53, 71)
-    src = torch.rand(2, 3, 53, 71)
-    vis = torch.ones(2, 1, 53, 71)
-    with torch.no_grad():
-        c9, l9, p9 = m9e.forward_train_aux(f_raw, source_rgb=src, visible_mask=vis, refine_mode=0.0)
-        c10, l10, p10 = m10.forward_train_aux(
-            f_raw, source_rgb=src, visible_mask=vis, refine_mode=0.0
-        )
-    assert torch.allclose(c9, c10, atol=1e-6)
-    assert torch.allclose(l9, l10, atol=1e-6)
-    assert torch.allclose(p9, p10, atol=1e-6)
+    # Cover both mod-8 residues where (-h)%4 == (-h)%8 (53x71, 64x64)
+    # and mod-8 residues 1..4 where naive mult=8 padding diverges from Stage 9E.
+    for h, w in ((53, 71), (52, 68), (49, 65), (50, 66), (51, 67), (64, 64)):
+        f_raw = torch.rand(2, 3, h, w)
+        src = torch.rand(2, 3, h, w)
+        vis = torch.ones(2, 1, h, w)
+        with torch.no_grad():
+            c9, l9, p9 = m9e.forward_train_aux(
+                f_raw, source_rgb=src, visible_mask=vis, refine_mode=0.0
+            )
+            c10, l10, p10 = m10.forward_train_aux(
+                f_raw, source_rgb=src, visible_mask=vis, refine_mode=0.0
+            )
+        assert torch.allclose(c9, c10, atol=1e-6), f"comp mismatch at {h}x{w}"
+        assert torch.allclose(l9, l10, atol=1e-6), f"logits mismatch at {h}x{w}"
+        assert torch.allclose(p9, p10, atol=1e-6), f"prop mismatch at {h}x{w}"
 
 
 def test_stage10_forward_backward_gradient_flow_and_non_mult8_canvas():

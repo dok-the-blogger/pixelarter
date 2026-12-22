@@ -809,6 +809,18 @@ def _snap_bleed_to_palette(
     return blended
 
 
+def _bleed_region_priority(orig_packed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return per-pixel (border_contact_count, color_area) to separate exterior bg from fg."""
+    uniq, inv, counts = np.unique(orig_packed.ravel(), return_inverse=True, return_counts=True)
+    area_map = counts[inv].reshape(orig_packed.shape)
+    border = np.concatenate(
+        [orig_packed[0, :], orig_packed[-1, :], orig_packed[1:-1, 0], orig_packed[1:-1, -1]]
+    )
+    border_counts = np.bincount(np.searchsorted(uniq, border), minlength=len(uniq))
+    border_map = border_counts[inv].reshape(orig_packed.shape)
+    return border_map, area_map
+
+
 def _collect_bleed_boundary_pairs(
     arr: np.ndarray,
     orig_packed: np.ndarray,
@@ -817,6 +829,7 @@ def _collect_bleed_boundary_pairs(
 ) -> np.ndarray | None:
     h, w, _ = arr.shape
     arr_i16 = arr.astype(np.int16)
+    border_map, area_map = _bleed_region_priority(orig_packed)
     pair_lists: list[np.ndarray] = []
     for dy, dx in _NEIGHBOR4:
         y0_f, y1_f = max(0, -dy), h - max(0, dy)
@@ -824,9 +837,17 @@ def _collect_bleed_boundary_pairs(
         y0_b, y1_b = y0_f + dy, y1_f + dy
         x0_b, x1_b = x0_f + dx, x1_f + dx
         l1 = np.abs(arr_i16[y0_f:y1_f, x0_f:x1_f] - arr_i16[y0_b:y1_b, x0_b:x1_b]).sum(axis=2)
+        bf = border_map[y0_f:y1_f, x0_f:x1_f]
+        bb = border_map[y0_b:y1_b, x0_b:x1_b]
+        af = area_map[y0_f:y1_f, x0_f:x1_f]
+        ab = area_map[y0_b:y1_b, x0_b:x1_b]
+        sf = orig_same8[y0_f:y1_f, x0_f:x1_f]
+        sb = orig_same8[y0_b:y1_b, x0_b:x1_b]
+        bg_dominates = (bb > bf) | ((bb == bf) & ((ab > af) | ((ab == af) & (sb > sf))))
         hit = (
             eligible_fg[y0_f:y1_f, x0_f:x1_f]
-            & (orig_same8[y0_b:y1_b, x0_b:x1_b] >= 4)
+            & (sb >= 4)
+            & bg_dominates
             & (orig_packed[y0_f:y1_f, x0_f:x1_f] != orig_packed[y0_b:y1_b, x0_b:x1_b])
             & (l1 >= 56)
         )
