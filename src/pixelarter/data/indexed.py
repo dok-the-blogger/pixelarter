@@ -25,6 +25,7 @@ from pixelarter.palette.registry import get_builtin_palette
 
 from .corpus import resolve_pixelart_sources_with_pools
 from .degradations import DegradationPipeline, bilinear_round_trip, reflect_coords
+from .pseudo_pixelart import detect_exterior_background_mask
 from .single_pixel import choose_replacement_color, sample_replacement_count
 from .strokes import ArcStroke, Stroke
 
@@ -498,6 +499,7 @@ class IndexedPixelartDataset(Dataset):
         self._opening_anchor_prob = 0.0
         self._arc_anchor_share = 0.35
         self._emit_v6_masks = False
+        self._exterior_bg_cache: dict[Path, np.ndarray] = {}
         self._teacher_cache: Any = None
         self._teacher_mix_prob = 0.38
 
@@ -570,6 +572,14 @@ class IndexedPixelartDataset(Dataset):
     def set_pass1_teacher_cache(self, cache: Any, *, real_mix_prob: float = 0.38) -> None:
         self._teacher_cache = cache
         self._teacher_mix_prob = float(real_mix_prob)
+
+    def _get_exterior_bg_u8(self, path: Path, work: _DecodedWork) -> np.ndarray:
+        cached = self._exterior_bg_cache.get(path)
+        if cached is not None:
+            return cached
+        ext_bg = detect_exterior_background_mask(work.rgb(work.indices)).astype(np.uint8)
+        self._exterior_bg_cache[path] = ext_bg
+        return ext_bg
 
     def __len__(self) -> int:
         return self.epoch_length
@@ -1029,8 +1039,12 @@ class IndexedPixelartDataset(Dataset):
                     if split_crop_u8 is not None
                     else np.zeros((self.target_size, self.target_size), dtype=np.float32)
                 )
+                ext_bg_full = self._get_exterior_bg_u8(chosen_path, work)
+                ext_bg_crop = ext_bg_full[np.ix_(ys[center], xs[center])]
+                ext_bg_t = (t_valid & (ext_bg_crop > 0)).astype(np.float32)
                 result["bleed_mask"] = torch.from_numpy(bleed_t).unsqueeze(0)
                 result["bridge_split_mask"] = torch.from_numpy(split_t).unsqueeze(0)
+                result["exterior_bg_mask"] = torch.from_numpy(ext_bg_t).unsqueeze(0)
         return result
 
 

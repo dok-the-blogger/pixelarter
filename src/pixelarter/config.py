@@ -86,6 +86,8 @@ class ModelConfig:
     curve_context_blocks: int | None = None
     film_conditioning: bool | None = None
     region_aware_context: bool | None = None
+    multiscale_region_context: bool | None = None
+    exterior_bg_head: bool | None = None
     gradient_checkpointing: bool | Literal["partial"] | None = None
 
     def __post_init__(self):
@@ -112,15 +114,15 @@ class ModelConfig:
                 "model.curve_context_blocks must be a non-negative int or None, "
                 f"got {self.curve_context_blocks!r}"
             )
-        if self.film_conditioning is not None and type(self.film_conditioning) is not bool:
-            raise ValueError(
-                f"model.film_conditioning must be a bool or None, got {self.film_conditioning!r}"
-            )
-        if self.region_aware_context is not None and type(self.region_aware_context) is not bool:
-            raise ValueError(
-                "model.region_aware_context must be a bool or None, "
-                f"got {self.region_aware_context!r}"
-            )
+        for flag_name in (
+            "film_conditioning",
+            "region_aware_context",
+            "multiscale_region_context",
+            "exterior_bg_head",
+        ):
+            val = getattr(self, flag_name)
+            if val is not None and type(val) is not bool:
+                raise ValueError(f"model.{flag_name} must be a bool or None, got {val!r}")
         if self.gradient_checkpointing is not None:
             if self.name != "selective_multiscale_refiner_cnn":
                 raise ValueError("model.gradient_checkpointing requires a selective refiner")
