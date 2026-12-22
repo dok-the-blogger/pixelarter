@@ -156,7 +156,7 @@ def run_preflight(
     *,
     config_path: Path,
     out_dir: Path,
-    device: str = "cpu",
+    device: str | None = None,
     verify_resume: bool = True,
     code_sha: str | None = None,
 ) -> dict[str, Any]:
@@ -166,7 +166,8 @@ def run_preflight(
     cfg = load_config(str(config_path))
     cfg_sha = sha256_file(config_path)
 
-    use_cuda = device == "cuda" and torch.cuda.is_available()
+    requested_device = str(device or getattr(cfg.training, "device", "cpu") or "cpu").lower()
+    use_cuda = requested_device.startswith("cuda") and torch.cuda.is_available()
     torch_device = torch.device("cuda" if use_cuda else "cpu")
 
     torch.manual_seed(42)
@@ -211,7 +212,13 @@ def run_preflight(
     )
 
     ckpt_mode = str(getattr(cfg.training, "activation_checkpointing", "none") or "none")
-    precision = "bf16" if bool(getattr(cfg.training, "use_amp", False)) and use_cuda else "fp32"
+    amp_mode = str(getattr(cfg.training, "amp", "off") or "off").lower()
+    if use_cuda and (amp_mode in ("bf16", "auto") or bool(getattr(cfg.training, "use_amp", False))):
+        precision = "bf16"
+    elif use_cuda and amp_mode == "fp16":
+        precision = "fp16"
+    else:
+        precision = "fp32"
     receipt: dict[str, Any] = {
         "schema_version": "dok_preflight_receipt/v1",
         "project": "pixelarter",
@@ -293,7 +300,12 @@ def _apply_dataset_override(config: Config, train_ds_path: Path | None) -> Confi
         )
     if hasattr(config.dataset, "manifest_path"):
         return dataclasses.replace(
-            config, dataset=dataclasses.replace(config.dataset, manifest_path=str(train_ds_path))
+            config,
+            dataset=dataclasses.replace(
+                config.dataset,
+                data_dir=str(train_ds_path),
+                manifest_path=str(train_ds_path),
+            ),
         )
     return config
 
@@ -666,6 +678,18 @@ def _row_to_manifest_item(
         ).encode("utf-8")
         item_hash = hashlib.sha256(canonical).hexdigest()
 
+    file_sha = row.get("file_sha256") or (sha256_file(candidate) if candidate is not None else None)
+    rel_posix = Path(str(rel_path)).as_posix() if rel_path else None
+    safe_rel = (
+        rel_posix
+        if (
+            rel_posix
+            and ":" not in rel_posix
+            and not rel_posix.startswith("/")
+            and all(part not in ("", ".", "..") and part.strip() == part for part in rel_posix.split("/"))
+        )
+        else None
+    )
     src_group = row.get("source_group") or source_group(row) or None
     group_id = row.get("group_id") or row.get("family_id") or src_group or None
     author_id = row.get("author_id") or row.get("artist") or row.get("author") or None
@@ -674,13 +698,15 @@ def _row_to_manifest_item(
     src_ds = row.get("source_dataset") or pool or default_dataset
     return {
         "item_hash": str(item_hash).strip().lower(),
+        "file_sha256": str(file_sha).strip().lower() if file_sha else None,
         "group_id": str(group_id).strip() if group_id else None,
         "source_group": str(src_group).strip() if src_group else None,
         "author_id": str(author_id).strip() if author_id else None,
         "perceptual_hash": str(phash).strip().lower() if phash else None,
         "pool": str(pool).strip() if pool else None,
         "source_dataset": str(src_ds).strip() if src_ds else None,
-        "rel_path": str(rel_path) if rel_path else None,
+        "path": safe_rel,
+        "rel_path": rel_posix,
     }
 
 
@@ -711,22 +737,29 @@ def _load_split_items(
             for row in rows
         ]
     if source.is_dir():
+        manifest_jsonl = source / "manifest.jsonl"
+        if manifest_jsonl.is_file():
+            return _load_split_items(manifest_jsonl, default_dataset, default_pool=default_pool)
         pool_val = default_pool.strip() if default_pool else None
         items: list[dict[str, Any]] = []
         for p in sorted(source.rglob("*")):
             if not (p.is_file() and p.suffix.lower() in _IMAGE_EXTS):
                 continue
             pixel_sha, dhash_hex = _compute_image_fingerprints(p)
+            fsha = sha256_file(p)
+            rel_posix = p.relative_to(source).as_posix()
             items.append(
                 {
-                    "item_hash": pixel_sha or sha256_file(p),
+                    "item_hash": pixel_sha or fsha,
+                    "file_sha256": fsha,
                     "group_id": None,
                     "source_group": None,
                     "author_id": None,
                     "perceptual_hash": dhash_hex,
                     "pool": pool_val,
                     "source_dataset": default_dataset,
-                    "rel_path": p.relative_to(source).as_posix(),
+                    "path": rel_posix,
+                    "rel_path": rel_posix,
                 }
             )
         return items
@@ -923,7 +956,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pre = sub.add_parser("preflight", help="Run deterministic dry-run and write preflight_receipt.json")
     p_pre.add_argument("--config", type=Path, required=True)
     p_pre.add_argument("--out-dir", type=Path, default=None)
-    p_pre.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    p_pre.add_argument("--device", choices=("cpu", "cuda"), default=None)
     p_pre.add_argument("--skip-resume-check", action="store_true")
 
     p_train = sub.add_parser("train", help="Run training from DOK_JOB_SPEC_FILE")
