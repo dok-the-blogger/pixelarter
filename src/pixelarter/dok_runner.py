@@ -265,10 +265,9 @@ def run_preflight(
             "unit_seconds": unit_seconds,
             "ckpt_mode": ckpt_mode,
             "batch_size": batch_size,
-            "spatial": spatial,
             "precision": precision,
         },
-        "notes": None,
+        "notes": f"spatial={spatial}",
     }
     _atomic_write_json(out_dir / "preflight_receipt.json", receipt)
     return receipt
