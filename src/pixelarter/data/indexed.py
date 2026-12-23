@@ -310,6 +310,7 @@ class _DecodedWork:
     visible_count: int
     visible_coords: np.ndarray | None
     unique_visible_colors: tuple[tuple[int, int, int], ...]
+    exterior_bg_u8: np.ndarray | None = None
 
     def rgb(self, indices: np.ndarray) -> np.ndarray:
         rgb = self.palette[indices]
@@ -320,12 +321,14 @@ class _DecodedWork:
     @property
     def cache_bytes(self) -> int:
         vis_bytes = 0 if self.visible_coords is None else self.visible_coords.nbytes
+        ext_bg_bytes = 0 if self.exterior_bg_u8 is None else self.exterior_bg_u8.nbytes
         return (
             self.indices.nbytes
             + self.palette.nbytes
             + self.palette_f32.nbytes
             + self.isolated_coords.nbytes
             + vis_bytes
+            + ext_bg_bytes
             + 1024
         )
 
@@ -419,6 +422,34 @@ class _WorkCache:
         self._used_bytes += size
         return work
 
+    def attach_exterior_bg(
+        self, path: Path, work: _DecodedWork, ext_bg: np.ndarray
+    ) -> np.ndarray:
+        if not self.limit_bytes:
+            return ext_bg
+        if self._pid != os.getpid():
+            self._reset()
+            return ext_bg
+        with self._lock:
+            entry = self._entries.get(path)
+            if entry is None or entry[1] is not work:
+                return ext_bg
+            if work.exterior_bg_u8 is not None:
+                self._entries.move_to_end(path)
+                return work.exterior_bg_u8
+            extra = ext_bg.nbytes
+            if work.cache_bytes + extra > self.limit_bytes:
+                del self._entries[path]
+                self._used_bytes -= work.cache_bytes
+                return ext_bg
+            work.exterior_bg_u8 = ext_bg
+            self._used_bytes += extra
+            self._entries.move_to_end(path)
+            while self._used_bytes > self.limit_bytes:
+                _, (_, oldest) = self._entries.popitem(last=False)
+                self._used_bytes -= oldest.cache_bytes
+            return ext_bg
+
 
 def _sample_work_replacements(work: _DecodedWork) -> list[_PatchReplacement]:
     """Sample O(k) whole-work sparse pixel replacements without materializing full RGB."""
@@ -499,7 +530,6 @@ class IndexedPixelartDataset(Dataset):
         self._opening_anchor_prob = 0.0
         self._arc_anchor_share = 0.35
         self._emit_v6_masks = False
-        self._exterior_bg_cache: dict[Path, np.ndarray] = {}
         self._teacher_cache: Any = None
         self._teacher_mix_prob = 0.38
 
@@ -574,12 +604,11 @@ class IndexedPixelartDataset(Dataset):
         self._teacher_mix_prob = float(real_mix_prob)
 
     def _get_exterior_bg_u8(self, path: Path, work: _DecodedWork) -> np.ndarray:
-        cached = self._exterior_bg_cache.get(path)
+        cached = work.exterior_bg_u8
         if cached is not None:
             return cached
         ext_bg = detect_exterior_background_mask(work.rgb(work.indices)).astype(np.uint8)
-        self._exterior_bg_cache[path] = ext_bg
-        return ext_bg
+        return self._cache.attach_exterior_bg(path, work, ext_bg)
 
     def __len__(self) -> int:
         return self.epoch_length

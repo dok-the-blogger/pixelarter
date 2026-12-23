@@ -12,6 +12,7 @@ Lab/Selective evaluation, and Curator dataset manifests:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import io
@@ -180,9 +181,30 @@ def run_preflight(
     expected_artifact_bytes = int(buf.tell())
 
     in_ch = int(getattr(cfg.model, "in_channels", 3))
-    patch_size = int(getattr(cfg.dataset, "input_size", 64))
-    spatial = min(max(patch_size, 16), 64)
-    batch_size = min(int(getattr(cfg.dataloader, "batch_size", 4)), 4)
+    patch_size = max(int(getattr(cfg.dataset, "input_size", 64)), 16)
+    cfg_batch_size = max(int(getattr(cfg.dataloader, "batch_size", 4)), 1)
+    if use_cuda:
+        spatial = patch_size
+        batch_size = cfg_batch_size
+    else:
+        spatial = min(patch_size, 64)
+        batch_size = min(cfg_batch_size, 4)
+
+    amp_mode = str(getattr(cfg.training, "amp", "off") or "off").lower()
+    use_amp_flag = bool(getattr(cfg.training, "use_amp", False))
+    autocast_dtype: torch.dtype | None = None
+    if use_cuda and (amp_mode in ("bf16", "auto") or use_amp_flag):
+        if torch.cuda.is_bf16_supported():
+            precision = "bf16"
+            autocast_dtype = torch.bfloat16
+        else:
+            precision = "fp16"
+            autocast_dtype = torch.float16
+    elif use_cuda and amp_mode == "fp16":
+        precision = "fp16"
+        autocast_dtype = torch.float16
+    else:
+        precision = "fp32"
 
     if use_cuda:
         torch.cuda.reset_peak_memory_stats(torch_device)
@@ -190,11 +212,17 @@ def run_preflight(
     model.train()
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
     x = torch.randn(batch_size, in_ch, spatial, spatial, device=torch_device)
+    autocast_ctx = (
+        torch.amp.autocast("cuda", dtype=autocast_dtype)
+        if autocast_dtype is not None
+        else contextlib.nullcontext()
+    )
 
     t0 = time.perf_counter()
-    out = model(x)
-    out_tensor = out[0] if isinstance(out, tuple) else out
-    loss = out_tensor.float().pow(2).mean()
+    with autocast_ctx:
+        out = model(x)
+        out_tensor = out[0] if isinstance(out, tuple) else out
+        loss = out_tensor.float().pow(2).mean()
     opt.zero_grad(set_to_none=True)
     loss.backward()
     opt.step()
@@ -206,19 +234,20 @@ def run_preflight(
     )
 
     resume_verified, resume_max_abs_diff = (
-        _verify_resume_roundtrip(model, opt, cfg, torch_device, batch_size, in_ch, spatial)
+        _verify_resume_roundtrip(
+            model,
+            opt,
+            cfg,
+            torch_device,
+            min(batch_size, 4),
+            in_ch,
+            min(spatial, 64),
+        )
         if verify_resume
         else (False, None)
     )
 
     ckpt_mode = str(getattr(cfg.training, "activation_checkpointing", "none") or "none")
-    amp_mode = str(getattr(cfg.training, "amp", "off") or "off").lower()
-    if use_cuda and (amp_mode in ("bf16", "auto") or bool(getattr(cfg.training, "use_amp", False))):
-        precision = "bf16"
-    elif use_cuda and amp_mode == "fp16":
-        precision = "fp16"
-    else:
-        precision = "fp32"
     receipt: dict[str, Any] = {
         "schema_version": "dok_preflight_receipt/v1",
         "project": "pixelarter",
@@ -235,7 +264,8 @@ def run_preflight(
             "vram_peak_mib": vram_peak_mib,
             "unit_seconds": unit_seconds,
             "ckpt_mode": ckpt_mode,
-            "batch_size": int(getattr(cfg.dataloader, "batch_size", batch_size)),
+            "batch_size": batch_size,
+            "spatial": spatial,
             "precision": precision,
         },
         "notes": None,

@@ -659,3 +659,124 @@ def test_export_split_manifest_dir_with_manifest_jsonl_and_file_sha256(tmp_path:
     overridden = _apply_dataset_override(smoke_cfg, ds_dir / "manifest.jsonl")
     assert overridden.dataset.data_dir == str(ds_dir / "manifest.jsonl")
     assert overridden.dataset.manifest_path == str(ds_dir / "manifest.jsonl")
+
+
+def test_preflight_cpu_reports_actual_capped_batch_spatial_and_fp32(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "stage11_like.yaml"
+    cfg = {
+        "model": {
+            "name": "residual_cnn",
+            "in_channels": 3,
+            "out_channels": 3,
+            "base_channels": 8,
+            "num_blocks": 1,
+            "head_type": "rgb",
+        },
+        "dataset": {
+            "data_dir": str(tmp_path / "data"),
+            "input_size": 160,
+            "target_size": 64,
+        },
+        "dataloader": {
+            "batch_size": 16,
+            "num_workers": 0,
+        },
+        "training": {
+            "epochs": 1,
+            "lr": 1e-4,
+            "save_dir": str(tmp_path / "run"),
+            "device": "cuda",
+            "amp": "bf16",
+        },
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=True), encoding="utf-8")
+    receipt = run_preflight(
+        config_path=cfg_path,
+        out_dir=tmp_path / "out",
+        device="cpu",
+        verify_resume=False,
+    )
+    assert receipt["device"] == "cpu"
+    assert receipt["gpu_profile"]["batch_size"] == 4
+    assert receipt["gpu_profile"]["spatial"] == 64
+    assert receipt["gpu_profile"]["precision"] == "fp32"
+
+
+def test_preflight_cuda_uses_autocast_and_full_batch_and_spatial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    import torch
+
+    cfg_path = tmp_path / "stage11_cuda.yaml"
+    cfg = {
+        "model": {
+            "name": "residual_cnn",
+            "in_channels": 3,
+            "out_channels": 3,
+            "base_channels": 8,
+            "num_blocks": 1,
+            "head_type": "rgb",
+        },
+        "dataset": {
+            "data_dir": str(tmp_path / "data"),
+            "input_size": 96,
+            "target_size": 32,
+        },
+        "dataloader": {
+            "batch_size": 6,
+            "num_workers": 0,
+        },
+        "training": {
+            "epochs": 1,
+            "lr": 1e-4,
+            "save_dir": str(tmp_path / "run"),
+            "device": "cuda",
+            "amp": "bf16",
+        },
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=True), encoding="utf-8")
+
+    observed: dict[str, object] = {}
+    real_device = torch.device
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = torch.nn.Conv2d(3, 3, kernel_size=1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            observed["input_shape"] = tuple(x.shape)
+            return self.conv(x)
+
+    @contextlib.contextmanager
+    def _fake_autocast(device_type: str, dtype: torch.dtype | None = None, **kwargs: object):
+        observed["autocast"] = (device_type, dtype)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _dev=None: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev=None: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _dev=None: 512 * 1024 * 1024)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _idx=0: "Mock RTX 3090")
+    monkeypatch.setattr(torch.amp, "autocast", _fake_autocast)
+    monkeypatch.setattr("pixelarter.dok_runner.build_model", lambda _cfg: _DummyModel())
+    monkeypatch.setattr(
+        "pixelarter.dok_runner.torch.device",
+        lambda spec: real_device("cpu") if str(spec) == "cuda" else real_device(spec),
+    )
+
+    receipt = run_preflight(
+        config_path=cfg_path,
+        out_dir=tmp_path / "out",
+        device="cuda",
+        verify_resume=False,
+    )
+    assert observed["input_shape"] == (6, 3, 96, 96)
+    assert observed["autocast"] == ("cuda", torch.bfloat16)
+    assert receipt["gpu_profile"]["batch_size"] == 6
+    assert receipt["gpu_profile"]["spatial"] == 96
+    assert receipt["gpu_profile"]["precision"] == "bf16"
+    assert receipt["gpu_profile"]["vram_peak_mib"] == 512.0

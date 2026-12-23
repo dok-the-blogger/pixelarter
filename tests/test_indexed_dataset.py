@@ -257,3 +257,59 @@ def test_concurrent_reads_of_one_work_decode_once(tmp_path):
 def test_invalid_cache_budget(tmp_path, budget):
     with pytest.raises(ValueError, match="pixelart_cache_mib"):
         dataset(tmp_path, pixelart_cache_mib=budget)
+
+
+def test_exterior_bg_mask_respects_cache_budget_eviction_and_worker_pickle(
+    tmp_path, monkeypatch
+):
+    from pixelarter.data.indexed import detect_exterior_background_mask
+
+    for name in ("a", "b", "c"):
+        rows = np.zeros((600, 600), dtype=np.int32)
+        rows[200:400, 200:400] = 1
+        write_work(tmp_path, rows, ["#000000", "#ff8800"])
+        (tmp_path / "work.pixelart").rename(tmp_path / f"{name}.pixelart")
+
+    # 1. Zero cache budget must not retain exterior_bg_u8 across calls.
+    no_cache = dataset(tmp_path, pixelart_cache_mib=0)
+    no_cache.enable_selective_refiner(emit_v6_masks=True)
+    path_a = tmp_path / "a.pixelart"
+    monkeypatch.setattr("pixelarter.data.indexed.choice", lambda _choices: path_a)
+    with patch(
+        "pixelarter.data.indexed.detect_exterior_background_mask",
+        wraps=detect_exterior_background_mask,
+    ) as detect_zero:
+        work1 = no_cache._cache.load(path_a)
+        no_cache._get_exterior_bg_u8(path_a, work1)
+        work2 = no_cache._cache.load(path_a)
+        no_cache._get_exterior_bg_u8(path_a, work2)
+    assert detect_zero.call_count == 2
+    assert no_cache._cache._used_bytes == 0
+
+    # 2. Tight 1 MiB budget accounts for exterior_bg_u8 (~360 KB) + indices (~360 KB) = ~720 KB
+    # per 600x600 work, so attaching mask to 'b' must evict 'a' and keep used_bytes <= limit_bytes.
+    bounded = dataset(tmp_path, pixelart_cache_mib=1)
+    bounded.enable_selective_refiner(emit_v6_masks=True)
+    path_b = tmp_path / "b.pixelart"
+    with patch(
+        "pixelarter.data.indexed.detect_exterior_background_mask",
+        wraps=detect_exterior_background_mask,
+    ) as detect_bounded:
+        wa = bounded._cache.load(path_a)
+        bounded._get_exterior_bg_u8(path_a, wa)
+        bounded._get_exterior_bg_u8(path_a, wa)
+        assert detect_bounded.call_count == 1
+        assert bounded._cache._used_bytes <= bounded._cache.limit_bytes
+
+        wb = bounded._cache.load(path_b)
+        bounded._get_exterior_bg_u8(path_b, wb)
+        assert detect_bounded.call_count == 2
+        assert bounded._cache._used_bytes <= bounded._cache.limit_bytes
+        assert path_a not in bounded._cache._entries
+        assert path_b in bounded._cache._entries
+
+    # 3. Pickling for DataLoader worker starts with an empty cache and no separate mask dict.
+    assert not hasattr(bounded, "_exterior_bg_cache")
+    worker_copy = pickle.loads(pickle.dumps(bounded))
+    assert worker_copy._cache._used_bytes == 0
+    assert len(worker_copy._cache._entries) == 0
