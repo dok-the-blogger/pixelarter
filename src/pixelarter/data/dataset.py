@@ -27,6 +27,7 @@ from .indexed import (
     mcu_subwindow_bounds,
     pixelart_files,
 )
+from .pseudo_pixelart import detect_exterior_background_mask
 from .single_pixel import choose_replacement_color, sample_replacement_count
 
 __all__ = [
@@ -91,6 +92,7 @@ class PixelartDataset(Dataset):
         self._gap_anchor_prob = 0.0
         self._opening_anchor_prob = 0.0
         self._arc_anchor_share = 0.35
+        self._emit_v6_masks = False
         self._teacher_cache: Any = None
         self._teacher_mix_prob = 0.38
 
@@ -269,6 +271,8 @@ class PixelartDataset(Dataset):
         line_tips = ()
         refine_mode = 0.0
         is_clean_source = False
+        bleed_crop_u8: np.ndarray | None = None
+        split_crop_u8: np.ndarray | None = None
         if entry is not None:
             f_raw_u8 = entry.pass1_u8[np.ix_(ys, xs)].copy()
             source_u8 = entry.source_u8[np.ix_(ys, xs)].copy()
@@ -293,6 +297,10 @@ class PixelartDataset(Dataset):
             line_tips = getattr(entry, "line_tips", ())
             refine_mode = float(getattr(entry, "refine_mode", 0.0))
             is_clean_source = bool(getattr(entry, "is_clean_source", False))
+            bleed_u8 = getattr(entry, "bleed_mask_u8", None)
+            split_u8 = getattr(entry, "bridge_split_mask_u8", None)
+            bleed_crop_u8 = bleed_u8[np.ix_(ys, xs)].copy() if bleed_u8 is not None else None
+            split_crop_u8 = split_u8[np.ix_(ys, xs)].copy() if split_u8 is not None else None
         else:
             if replacements:
                 deg_work = arr.copy()
@@ -302,8 +310,14 @@ class PixelartDataset(Dataset):
                 deg_work = arr
                 is_clean_source = True
             else:
-                deg_img, refine_mode, is_clean_source = self.pipeline.apply_with_mode(img)
+                deg_img, refine_mode, is_clean_source, bleed_b, split_b = (
+                    self.pipeline.apply_with_masks(img)
+                )
                 deg_work = np.asarray(deg_img, dtype=np.uint8)
+                if bleed_b is not None:
+                    bleed_crop_u8 = bleed_b.astype(np.uint8, copy=False)[np.ix_(ys, xs)].copy()
+                if split_b is not None:
+                    split_crop_u8 = split_b.astype(np.uint8, copy=False)[np.ix_(ys, xs)].copy()
             patch_u8 = deg_work[np.ix_(ys, xs)].copy()
             use_global = (
                 None
@@ -354,7 +368,7 @@ class PixelartDataset(Dataset):
             clean_arcs=clean_arcs,
             line_tips=line_tips,
         )
-        return {
+        out = {
             "f_raw": f_raw_t,
             "source_rgb": source_t,
             "visible_full": vis_full,
@@ -373,6 +387,25 @@ class PixelartDataset(Dataset):
             "sampled_gaps": _sampled_gaps(gaps, t_ys[t_yv], t_xs[t_xv]),
             "sampled_arc_gaps": _sampled_arc_gaps(arc_gaps, t_ys[t_yv], t_xs[t_xv]),
         }
+        if self._emit_v6_masks:
+            t_valid = np.outer(t_yv, t_xv)
+            bleed_t = (
+                (t_valid & (bleed_crop_u8[center, center] > 0)).astype(np.float32)
+                if bleed_crop_u8 is not None
+                else np.zeros((self.target_size, self.target_size), dtype=np.float32)
+            )
+            split_t = (
+                (t_valid & (split_crop_u8[center, center] > 0)).astype(np.float32)
+                if split_crop_u8 is not None
+                else np.zeros((self.target_size, self.target_size), dtype=np.float32)
+            )
+            ext_bg_full = detect_exterior_background_mask(arr).astype(np.uint8)
+            ext_bg_crop = ext_bg_full[np.ix_(t_ys, t_xs)]
+            ext_bg_t = (t_valid & (ext_bg_crop > 0)).astype(np.float32)
+            out["bleed_mask"] = torch.from_numpy(bleed_t).unsqueeze(0)
+            out["bridge_split_mask"] = torch.from_numpy(split_t).unsqueeze(0)
+            out["exterior_bg_mask"] = torch.from_numpy(ext_bg_t).unsqueeze(0)
+        return out
 
     def _select_raster_anchor(
         self, path: Path, arr: np.ndarray
@@ -451,7 +484,7 @@ class PixelartDataset(Dataset):
     def _indexed_item(self, idx):
         sample = self.indexed_dataset[idx]
         if self._selective_refiner_mode:
-            return {
+            out = {
                 "f_raw": sample["f_raw"],
                 "source_rgb": sample["source_rgb"],
                 "visible_full": sample["visible_full"],
@@ -470,6 +503,10 @@ class PixelartDataset(Dataset):
                 "sampled_gaps": sample["sampled_gaps"],
                 "sampled_arc_gaps": sample["sampled_arc_gaps"],
             }
+            for key in ("bleed_mask", "bridge_split_mask", "exterior_bg_mask"):
+                if key in sample:
+                    out[key] = sample[key]
+            return out
         if self.stroke_visibility:
             visible = sample["valid_mask"] & ~sample["transparent_mask"]
             batch = sample["input_rgb"], sample["target_rgb"], visible

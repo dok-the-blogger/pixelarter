@@ -353,7 +353,7 @@ training:
   lr: 0.00015
   stem_lr_mult: 0.30
   device: "cpu"
-  save_dir: "{tmp_path / 'run_out'}"
+  save_dir: "{tmp_path / "run_out"}"
   log_every_n_steps: 2
   loss: "selective_refiner_v6"
   seed: 11024
@@ -392,3 +392,153 @@ degradation:
         f"dok_runner preflight failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
     assert (out_dir / "preflight_receipt.json").is_file()
+
+
+def test_pixelart_dataset_forwards_v6_masks_indexed_and_raster(tmp_path: Path) -> None:
+    """PixelartDataset must forward v6 masks in both indexed and raster selective_refiner modes."""
+    from PIL import Image
+
+    from pixelarter.data.dataset import PixelartDataset
+
+    # 1. Indexed mode (.pixelart)
+    indexed_dir = tmp_path / "indexed"
+    indexed_dir.mkdir()
+    for i in range(4):
+        _write_pixelart_with_bg_and_pocket(indexed_dir / f"sample_{i}.pixelart", size=32)
+
+    ds_indexed = PixelartDataset(
+        DatasetConfig(
+            data_dir=str(indexed_dir),
+            input_size=24,
+            target_size=16,
+        ),
+        DegradationConfig(enabled=True, profile="unified_art_v5"),
+    )
+    ds_indexed.enable_selective_refiner(emit_v6_masks=True)
+
+    sample_idx = ds_indexed[0]
+    for key in ("bleed_mask", "bridge_split_mask", "exterior_bg_mask"):
+        assert key in sample_idx, f"missing {key} in indexed PixelartDataset sample"
+        tensor = sample_idx[key]
+        assert tensor.shape == (1, 16, 16), f"{key} shape mismatch: {tensor.shape}"
+        assert tensor.dtype == torch.float32
+        assert torch.all((tensor == 0.0) | (tensor == 1.0))
+
+    assert any(float(ds_indexed[i]["exterior_bg_mask"].sum()) > 0.0 for i in range(len(ds_indexed)))
+
+    # 2. Raster mode (.png)
+    raster_dir = tmp_path / "raster"
+    raster_dir.mkdir()
+    arr = np.zeros((32, 32, 3), dtype=np.uint8)
+    arr[:, :] = (32, 64, 128)  # exterior sky
+    arr[6:26, 6:26] = (16, 16, 16)  # dark silhouette ring
+    arr[9:23, 9:23] = (232, 192, 160)  # interior foreground
+    arr[12:18, 12:18] = (32, 64, 128)  # enclosed pocket with same RGB as sky
+    Image.fromarray(arr).save(raster_dir / "sample_0.png")
+
+    ds_raster = PixelartDataset(
+        DatasetConfig(
+            data_dir=str(raster_dir),
+            input_size=24,
+            target_size=16,
+        ),
+        DegradationConfig(enabled=True, profile="unified_art_v5"),
+    )
+    ds_raster.enable_selective_refiner(emit_v6_masks=True)
+
+    sample_ras = ds_raster[0]
+    for key in ("bleed_mask", "bridge_split_mask", "exterior_bg_mask"):
+        assert key in sample_ras, f"missing {key} in raster PixelartDataset sample"
+        tensor = sample_ras[key]
+        assert tensor.shape == (1, 16, 16), f"{key} shape mismatch: {tensor.shape}"
+        assert tensor.dtype == torch.float32
+        assert torch.all((tensor == 0.0) | (tensor == 1.0))
+
+    assert any(float(ds_raster[0]["exterior_bg_mask"].sum()) > 0.0 for _ in range(8))
+
+
+def test_stage11_train_loop_consumes_v6_masks_and_updates_exterior_bg_head(
+    tmp_path: Path,
+) -> None:
+    """End-to-end train_loop must receive v6 masks, log loss_exterior_bg, and train exterior_bg_head."""
+    from pixelarter.config import Config, DataLoaderConfig, TrainingConfig
+    from pixelarter.training.loop import train_loop
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    for i in range(6):
+        _write_pixelart_with_bg_and_pocket(data_dir / f"art_{i}.pixelart", size=32)
+
+    save_dir = tmp_path / "run_out"
+    cfg = Config(
+        dataset=DatasetConfig(
+            data_dir=str(data_dir),
+            input_size=24,
+            target_size=16,
+            epoch_length=6,
+        ),
+        dataloader=DataLoaderConfig(
+            batch_size=2,
+            num_workers=0,
+            shuffle=True,
+            persistent_workers=False,
+            pin_memory=False,
+            prefetch_factor=None,
+        ),
+        model=ModelConfig(
+            name="selective_multiscale_refiner_cnn",
+            in_channels=3,
+            out_channels=3,
+            head_type="rgb",
+            base_channels=16,
+            num_blocks=2,
+            region_aware_context=True,
+            multiscale_region_context=True,
+            exterior_bg_head=True,
+        ),
+        training=TrainingConfig(
+            epochs=1,
+            lr=1e-3,
+            stem_lr_mult=0.30,
+            device="cpu",
+            save_dir=str(save_dir),
+            log_every_n_steps=1,
+            loss="selective_refiner_v6",
+            seed=11024,
+            amp="off",
+            checkpoint_optimizer="final_weights_only",
+        ),
+        degradation=DegradationConfig(
+            enabled=True,
+            profile="unified_art_v5",
+        ),
+    )
+
+    torch.manual_seed(11024)
+    init_model = build_model(cfg.model)
+    init_bg_weights = {
+        k: v.detach().clone()
+        for k, v in init_model.state_dict().items()
+        if k.startswith("exterior_bg_head.")
+    }
+    assert init_bg_weights, "expected exterior_bg_head parameters"
+
+    train_loop(cfg)
+
+    metrics_path = save_dir / "training_metrics.json"
+    assert metrics_path.is_file()
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    last_components = metrics.get("last_loss_components", {})
+    assert "loss_exterior_bg" in last_components, (
+        f"loss_exterior_bg missing from last_loss_components: {last_components}"
+    )
+    assert np.isfinite(float(last_components["loss_exterior_bg"]))
+    assert float(last_components["loss_exterior_bg"]) > 0.0
+
+    final_ckpt = torch.load(save_dir / "latest_model.pth", map_location="cpu", weights_only=True)
+    state_dict = final_ckpt["model_state_dict"] if "model_state_dict" in final_ckpt else final_ckpt
+    max_delta = max(
+        float((state_dict[k].float() - init_bg_weights[k].float()).abs().max())
+        for k in init_bg_weights
+    )
+    assert max_delta > 0.0, "exterior_bg_head received zero updates during train_loop"
