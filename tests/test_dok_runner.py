@@ -698,7 +698,8 @@ def test_preflight_cpu_reports_actual_capped_batch_spatial_and_fp32(tmp_path: Pa
     )
     assert receipt["device"] == "cpu"
     assert receipt["gpu_profile"]["batch_size"] == 4
-    assert receipt["gpu_profile"]["spatial"] == 64
+    assert "spatial" not in receipt["gpu_profile"]
+    assert receipt["notes"] == "spatial=64"
     assert receipt["gpu_profile"]["precision"] == "fp32"
 
 
@@ -777,6 +778,7 @@ def test_preflight_cuda_uses_autocast_and_full_batch_and_spatial(
     assert observed["input_shape"] == (6, 3, 96, 96)
     assert observed["autocast"] == ("cuda", torch.bfloat16)
     assert receipt["gpu_profile"]["batch_size"] == 6
-    assert receipt["gpu_profile"]["spatial"] == 96
+    assert "spatial" not in receipt["gpu_profile"]
+    assert receipt["notes"] == "spatial=96"
     assert receipt["gpu_profile"]["precision"] == "bf16"
     assert receipt["gpu_profile"]["vram_peak_mib"] == 512.0
