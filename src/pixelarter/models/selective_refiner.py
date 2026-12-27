@@ -570,6 +570,11 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         region_aware_context: bool | None = None,
         multiscale_region_context: bool | None = None,
         exterior_bg_head: bool | None = None,
+        grid_parity_input: bool | None = None,
+        dither_gate_head: bool | None = None,
+        default_dither_gate_threshold: float | None = None,
+        default_dither_gate_high_threshold: float | None = None,
+        default_dither_gate_max_component_pixels: int | None = None,
         default_refine_mode: float = 0.0,
         gradient_checkpointing: bool | Literal["partial"] | None = None,
     ):
@@ -601,6 +606,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             or resolved_multiscale_region
         )
         resolved_exterior_bg = bool(exterior_bg_head) if exterior_bg_head is not None else False
+        resolved_grid_parity = bool(grid_parity_input) if grid_parity_input is not None else False
+        resolved_dither_gate = bool(dither_gate_head) if dither_gate_head is not None else False
 
         self.in_channels = in_channels
         self.base_channels = base_channels
@@ -613,6 +620,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         self.uses_region_aware_context = resolved_region
         self.uses_multiscale_region_context = resolved_multiscale_region
         self.uses_exterior_bg_head = resolved_exterior_bg
+        self.uses_grid_parity_input = resolved_grid_parity
+        self.uses_dither_gate_head = resolved_dither_gate
         if (
             gradient_checkpointing is not None
             and type(gradient_checkpointing) is not bool
@@ -638,6 +647,21 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             None
             if default_gate_bridge_guard_delta is None
             else float(default_gate_bridge_guard_delta)
+        )
+        self.default_dither_gate_threshold = (
+            None
+            if default_dither_gate_threshold is None
+            else float(default_dither_gate_threshold)
+        )
+        self.default_dither_gate_high_threshold = (
+            None
+            if default_dither_gate_high_threshold is None
+            else float(default_dither_gate_high_threshold)
+        )
+        self.default_dither_gate_max_component_pixels = (
+            None
+            if default_dither_gate_max_component_pixels is None
+            else int(default_dither_gate_max_component_pixels)
         )
 
         # Input channels: [x_corrupt (3), f_raw (3), x_corrupt - f_raw (3), visible (1)] = 10.
@@ -774,6 +798,13 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             multiscale_region=resolved_multiscale_region,
             exterior_bg=resolved_exterior_bg,
         )
+        self._init_stage12_modules(
+            base_channels=base_channels,
+            gate_hidden=gate_hidden,
+            init_gate_bias=init_gate_bias,
+            grid_parity=resolved_grid_parity,
+            dither_gate=resolved_dither_gate,
+        )
 
         self._register_load_state_dict_pre_hook(self._upgrade_legacy_state_dict)
 
@@ -821,6 +852,34 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         else:
             self.exterior_bg_head = None
             self.exterior_bg_inject = None
+
+    def _init_stage12_modules(
+        self,
+        *,
+        base_channels: int,
+        gate_hidden: int,
+        init_gate_bias: float,
+        grid_parity: bool,
+        dither_gate: bool,
+    ) -> None:
+        if grid_parity:
+            self.grid_parity_inject: nn.Conv2d | None = nn.Conv2d(
+                3, base_channels, kernel_size=1, bias=False
+            )
+            nn.init.zeros_(self.grid_parity_inject.weight)
+        else:
+            self.grid_parity_inject = None
+
+        if dither_gate:
+            self.dither_gate_head: nn.Sequential | None = nn.Sequential(
+                nn.Conv2d(base_channels, gate_hidden, kernel_size=3, padding=1),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(gate_hidden, 1, kernel_size=1),
+            )
+            nn.init.normal_(self.dither_gate_head[-1].weight, mean=0.0, std=0.01)
+            nn.init.constant_(self.dither_gate_head[-1].bias, float(init_gate_bias))
+        else:
+            self.dither_gate_head = None
 
     def _upgrade_legacy_state_dict(
         self,
@@ -872,6 +931,16 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 f"{prefix}exterior_bg_head.0.weight",
                 ("exterior_bg_head.", "exterior_bg_inject."),
             ),
+            (
+                self.uses_grid_parity_input,
+                f"{prefix}grid_parity_inject.weight",
+                ("grid_parity_inject.",),
+            ),
+            (
+                self.uses_dither_gate_head,
+                f"{prefix}dither_gate_head.0.weight",
+                ("dither_gate_head.",),
+            ),
         ]
         for enabled, sentinel_key, mod_prefixes in groups:
             if not enabled or sentinel_key in state_dict:
@@ -894,6 +963,8 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         "scale_quarter_region",
         "exterior_bg_head.",
         "exterior_bg_inject.",
+        "grid_parity_inject.",
+        "dither_gate_head.",
         "decision_head.",
         "coarse_proj.",
         "pointer_head.",
@@ -1108,11 +1179,63 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             out = out + self.scale_eighth.to(feat.dtype) * eighth_up
         return out
 
+    @staticmethod
+    def _build_grid_parity_features(
+        batch_size: int,
+        height: int,
+        width: int,
+        *,
+        grid_origin: tuple[int, int] | list[tuple[int, int]] | None,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Build `(B, 3, H, W)` Walsh-Hadamard 2x2 grid parity channels `(py, px, py*px)` in `{-1, +1}`."""
+        ys = torch.arange(height, device=device, dtype=torch.long)
+        xs = torch.arange(width, device=device, dtype=torch.long)
+        if grid_origin is None:
+            y_offs = torch.zeros(batch_size, 1, device=device, dtype=torch.long)
+            x_offs = torch.zeros(batch_size, 1, device=device, dtype=torch.long)
+        elif isinstance(grid_origin, tuple) and len(grid_origin) == 2:
+            y_offs = torch.full((batch_size, 1), int(grid_origin[0]), device=device, dtype=torch.long)
+            x_offs = torch.full((batch_size, 1), int(grid_origin[1]), device=device, dtype=torch.long)
+        else:
+            if len(grid_origin) != batch_size:
+                raise ValueError(
+                    f"grid_origin list length {len(grid_origin)} must match batch_size {batch_size}"
+                )
+            y_offs = torch.tensor(
+                [[int(pt[0])] for pt in grid_origin], device=device, dtype=torch.long
+            )
+            x_offs = torch.tensor(
+                [[int(pt[1])] for pt in grid_origin], device=device, dtype=torch.long
+            )
+        py = (((ys.unsqueeze(0) + y_offs) & 1).to(dtype=dtype) * 2.0 - 1.0).view(
+            batch_size, 1, height, 1
+        ).expand(batch_size, 1, height, width)
+        px = (((xs.unsqueeze(0) + x_offs) & 1).to(dtype=dtype) * 2.0 - 1.0).view(
+            batch_size, 1, 1, width
+        ).expand(batch_size, 1, height, width)
+        p_diag = py * px
+        return torch.cat((py, px, p_diag), dim=1)
+
     def _extract_features(
-        self, inp: torch.Tensor, mode_vec: torch.Tensor | None = None
+        self,
+        inp: torch.Tensor,
+        mode_vec: torch.Tensor | None = None,
+        grid_origin: tuple[int, int] | list[tuple[int, int]] | None = None,
     ) -> torch.Tensor:
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
         feat = self.stem(inp)
+        if self.grid_parity_inject is not None:
+            parity = self._build_grid_parity_features(
+                inp.shape[0],
+                inp.shape[2],
+                inp.shape[3],
+                grid_origin=grid_origin,
+                device=feat.device,
+                dtype=feat.dtype,
+            )
+            feat = feat + self.grid_parity_inject(parity)
         feat = self._run_trunk_stage(
             feat,
             self.pre_blocks,
@@ -1161,13 +1284,15 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         gate_threshold: float | None = None,
         return_coarse: bool = False,
         return_exterior_bg: bool = False,
+        return_dither_gate: bool = False,
+        grid_origin: tuple[int, int] | list[tuple[int, int]] | None = None,
     ) -> tuple:
-        """Return `(composed_rgb, edit_logits, proposed_rgb[, coarse_rgb][, exterior_bg_logits])`."""
+        """Return `(composed_rgb, edit_logits, proposed_rgb[, coarse_rgb][, exterior_bg_logits][, dither_logits])`."""
         inp, vis = self._build_input_tensor(f_raw, source_rgb, visible_mask)
         mode_vec = (
             self._resolve_refine_mode(refine_mode, f_raw) if self.uses_film_conditioning else None
         )
-        feat = self._extract_features(inp, mode_vec=mode_vec)
+        feat = self._extract_features(inp, mode_vec=mode_vec, grid_origin=grid_origin)
         exterior_bg_logits: torch.Tensor | None = None
         if self.exterior_bg_head is not None and self.exterior_bg_inject is not None:
             exterior_bg_logits = self.exterior_bg_head(feat).float()
@@ -1199,6 +1324,11 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             coarse_ste = coarse_clamped
 
         edit_logits = self.decision_head(feat).float()
+        dither_logits = (
+            self.dither_gate_head(feat).float()
+            if return_dither_gate and self.dither_gate_head is not None
+            else None
+        )
         proposed_rgb = self.pointer_head(feat, coarse_clamped.to(feat.dtype), cand_palette)
 
         s = self._resolve_strength(polish_strength, f_raw)
@@ -1214,19 +1344,14 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         out = f_raw.float() + (s * gate) * (proposed_rgb.float() - f_raw.float())
         if not self.training:
             out = out.clamp(0.0, 1.0)
-        if return_exterior_bg:
-            if return_coarse:
-                return (
-                    out.to(f_raw.dtype),
-                    edit_logits,
-                    proposed_rgb,
-                    coarse_ste,
-                    exterior_bg_logits,
-                )
-            return out.to(f_raw.dtype), edit_logits, proposed_rgb, exterior_bg_logits
+        outputs: list[torch.Tensor | None] = [out.to(f_raw.dtype), edit_logits, proposed_rgb]
         if return_coarse:
-            return out.to(f_raw.dtype), edit_logits, proposed_rgb, coarse_ste
-        return out.to(f_raw.dtype), edit_logits, proposed_rgb
+            outputs.append(coarse_ste)
+        if return_exterior_bg:
+            outputs.append(exterior_bg_logits)
+        if return_dither_gate:
+            outputs.append(dither_logits)
+        return tuple(outputs)
 
     def forward(
         self,
@@ -1251,6 +1376,61 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         )
         return out
 
+    @staticmethod
+    def _compose_infer_active_mask(
+        edit_prob_canvas: np.ndarray,
+        vis_bool: np.ndarray,
+        thresh: float,
+        high_thresh: float | None,
+        max_comp: int | None,
+        dither_prob_canvas: np.ndarray | None,
+        ext_bg_prob_canvas: np.ndarray | None,
+        dither_thresh: float | None,
+        dither_high_thresh: float | None,
+        dither_max_comp: int | None,
+    ) -> np.ndarray:
+        active_full = hysteresis_gate_mask(
+            edit_prob_canvas, vis_bool, thresh, high_thresh, max_component_pixels=max_comp
+        )
+        if dither_prob_canvas is not None and dither_thresh is not None:
+            interior_vis = (
+                vis_bool & (ext_bg_prob_canvas < 0.5) if ext_bg_prob_canvas is not None else vis_bool
+            )
+            dither_active = hysteresis_gate_mask(
+                dither_prob_canvas,
+                interior_vis,
+                dither_thresh,
+                dither_high_thresh,
+                max_component_pixels=dither_max_comp,
+            )
+            active_full = active_full | dither_active
+        return active_full
+
+    @staticmethod
+    def _scatter_tile_batch(
+        batch: list[tuple[int, int]],
+        target: int,
+        height: int,
+        width: int,
+        prob_center: np.ndarray,
+        blended_u8: np.ndarray,
+        dither_center: np.ndarray | None,
+        ext_bg_center: np.ndarray | None,
+        edit_prob_canvas: np.ndarray,
+        proposed_canvas: np.ndarray,
+        dither_prob_canvas: np.ndarray | None,
+        ext_bg_prob_canvas: np.ndarray | None,
+    ) -> None:
+        for idx, (y, x) in enumerate(batch):
+            h_cur = min(target, height - y)
+            w_cur = min(target, width - x)
+            edit_prob_canvas[y : y + h_cur, x : x + w_cur] = prob_center[idx, :h_cur, :w_cur]
+            proposed_canvas[y : y + h_cur, x : x + w_cur] = blended_u8[idx, :h_cur, :w_cur]
+            if dither_prob_canvas is not None and dither_center is not None:
+                dither_prob_canvas[y : y + h_cur, x : x + w_cur] = dither_center[idx, :h_cur, :w_cur]
+            if ext_bg_prob_canvas is not None and ext_bg_center is not None:
+                ext_bg_prob_canvas[y : y + h_cur, x : x + w_cur] = ext_bg_center[idx, :h_cur, :w_cur]
+
     @torch.inference_mode()
     def infer_full_canvas_aux(
         self,
@@ -1268,6 +1448,9 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         gate_high_threshold: float | None = None,
         gate_max_component_pixels: int | None = None,
         gate_bridge_guard_delta: float | None = None,
+        dither_gate_threshold: float | None = None,
+        dither_gate_high_threshold: float | None = None,
+        dither_gate_max_component_pixels: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Full-canvas tiled Pass-2 inference returning `(out_canvas_u8, edit_prob_f32, proposed_u8)`."""
         if batch_size < 1 or not 0 < target <= window:
@@ -1311,6 +1494,23 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             if gate_bridge_guard_delta is None
             else float(gate_bridge_guard_delta)
         )
+        dither_thresh = (
+            self.default_dither_gate_threshold
+            if dither_gate_threshold is None
+            else float(dither_gate_threshold)
+        )
+        dither_high_thresh = (
+            self.default_dither_gate_high_threshold
+            if dither_gate_high_threshold is None
+            else float(dither_gate_high_threshold)
+        )
+        dither_max_comp = (
+            self.default_dither_gate_max_component_pixels
+            if dither_gate_max_component_pixels is None
+            else int(dither_gate_max_component_pixels)
+        )
+        use_dither_gate = self.dither_gate_head is not None and dither_thresh is not None
+        use_ext_bg_for_dither = use_dither_gate and self.exterior_bg_head is not None
         global_pal = extract_global_canvas_palette(f_raw_u8)
 
         before = (window - target) // 2
@@ -1332,6 +1532,12 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         # Start from an exact copy of F_raw_u8 so every rejected pixel stays bit-for-bit identical.
         out_canvas = f_raw_u8.copy()
         edit_prob_canvas = np.zeros((height, width), dtype=np.float32)
+        dither_prob_canvas = (
+            np.zeros((height, width), dtype=np.float32) if use_dither_gate else None
+        )
+        ext_bg_prob_canvas = (
+            np.zeros((height, width), dtype=np.float32) if use_ext_bg_for_dither else None
+        )
         proposed_canvas = f_raw_u8.copy()
 
         for start in range(0, len(coords), batch_size):
@@ -1345,8 +1551,9 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             v_tiles = torch.stack(
                 [v_tensor[:, y : y + window, x : x + window] for y, x in batch]
             ).to(device)
+            tile_origins = [(y - before, x - before) for y, x in batch]
 
-            _, edit_logits, proposed_rgb = self.forward_train_aux(
+            aux_out = self.forward_train_aux(
                 f_tiles,
                 source_rgb=s_tiles,
                 visible_mask=v_tiles,
@@ -1354,7 +1561,15 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 refine_mode=mode_val,
                 global_palette=global_pal,
                 hard_gate=False,
+                return_exterior_bg=use_ext_bg_for_dither,
+                return_dither_gate=use_dither_gate,
+                grid_origin=tile_origins,
             )
+            edit_logits = aux_out[1]
+            proposed_rgb = aux_out[2]
+            ext_bg_logits = aux_out[3] if use_ext_bg_for_dither else None
+            dither_logits = aux_out[-1] if use_dither_gate else None
+
             edit_prob = torch.sigmoid(edit_logits)
             blended = (
                 f_tiles.float() + strength * (proposed_rgb.float() - f_tiles.float())
@@ -1362,6 +1577,20 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
 
             prob_center = (
                 edit_prob[:, 0, before : before + target, before : before + target].cpu().numpy()
+            )
+            dither_center = (
+                torch.sigmoid(dither_logits)[:, 0, before : before + target, before : before + target]
+                .cpu()
+                .numpy()
+                if dither_logits is not None
+                else None
+            )
+            ext_bg_center = (
+                torch.sigmoid(ext_bg_logits)[:, 0, before : before + target, before : before + target]
+                .cpu()
+                .numpy()
+                if ext_bg_logits is not None
+                else None
             )
             blended_u8 = (
                 (
@@ -1374,18 +1603,32 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
                 .round()
                 .astype(np.uint8)
             )
-            for idx, (y, x) in enumerate(batch):
-                h_cur = min(target, height - y)
-                w_cur = min(target, width - x)
-                edit_prob_canvas[y : y + h_cur, x : x + w_cur] = prob_center[idx, :h_cur, :w_cur]
-                proposed_canvas[y : y + h_cur, x : x + w_cur] = blended_u8[idx, :h_cur, :w_cur]
+            self._scatter_tile_batch(
+                batch,
+                target,
+                height,
+                width,
+                prob_center,
+                blended_u8,
+                dither_center,
+                ext_bg_center,
+                edit_prob_canvas,
+                proposed_canvas,
+                dither_prob_canvas,
+                ext_bg_prob_canvas,
+            )
 
-        active_full = hysteresis_gate_mask(
+        active_full = self._compose_infer_active_mask(
             edit_prob_canvas,
             vis_u8 > 0,
             thresh,
             high_thresh,
-            max_component_pixels=max_comp,
+            max_comp,
+            dither_prob_canvas,
+            ext_bg_prob_canvas,
+            dither_thresh,
+            dither_high_thresh,
+            dither_max_comp,
         )
         if (
             bridge_guard is not None
@@ -1423,6 +1666,9 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
         gate_high_threshold: float | None = None,
         gate_max_component_pixels: int | None = None,
         gate_bridge_guard_delta: float | None = None,
+        dither_gate_threshold: float | None = None,
+        dither_gate_high_threshold: float | None = None,
+        dither_gate_max_component_pixels: int | None = None,
     ) -> np.ndarray:
         """Full-canvas tiled Pass-2 inference with exact bitwise pass-through on rejected pixels."""
         out_canvas, _, _ = self.infer_full_canvas_aux(
@@ -1439,6 +1685,9 @@ class SelectiveMultiScaleRefinerCNN(nn.Module):
             gate_high_threshold=gate_high_threshold,
             gate_max_component_pixels=gate_max_component_pixels,
             gate_bridge_guard_delta=gate_bridge_guard_delta,
+            dither_gate_threshold=dither_gate_threshold,
+            dither_gate_high_threshold=dither_gate_high_threshold,
+            dither_gate_max_component_pixels=dither_gate_max_component_pixels,
         )
         return out_canvas
 
@@ -1568,6 +1817,11 @@ class SelectiveRefinerLoss(nn.Module):
         split_gate_weight: float = 0.0,
         split_focal_boost: float = 0.0,
         exterior_bg_aux_weight: float = 0.0,
+        isthmus_protect_weight: float = 0.0,
+        dither_proposal_weight: float = 0.0,
+        dither_gate_weight: float = 0.0,
+        dither_focal_boost: float = 0.0,
+        dither_checker_weight: float = 0.0,
     ):
         super().__init__()
         self.residual_error_eps = float(residual_error_eps)
@@ -1608,6 +1862,11 @@ class SelectiveRefinerLoss(nn.Module):
         self.split_gate_weight = float(split_gate_weight)
         self.split_focal_boost = float(split_focal_boost)
         self.exterior_bg_aux_weight = float(exterior_bg_aux_weight)
+        self.isthmus_protect_weight = float(isthmus_protect_weight)
+        self.dither_proposal_weight = float(dither_proposal_weight)
+        self.dither_gate_weight = float(dither_gate_weight)
+        self.dither_focal_boost = float(dither_focal_boost)
+        self.dither_checker_weight = float(dither_checker_weight)
 
     @classmethod
     def v2(cls) -> SelectiveRefinerLoss:
@@ -1731,6 +1990,108 @@ class SelectiveRefinerLoss(nn.Module):
             split_focal_boost=3.5,
             exterior_bg_aux_weight=0.35,
         )
+
+    @classmethod
+    def v7(cls) -> SelectiveRefinerLoss:
+        """Construct Stage 12 loss adding thin-silhouette isthmus protection & bold 2x2 dither supervision."""
+        return cls(
+            false_edit_weight=6.0,
+            miss_edit_weight=2.25,
+            false_edit_rgb_weight=5.0,
+            harmful_flip_weight=5.0,
+            gap_proposal_weight=1.75,
+            coarse_proposal_weight=0.90,
+            right_proposal_weight=0.40,
+            gap_gate_weight=1.30,
+            gap_focal_boost=3.0,
+            opening_protect_weight=1.60,
+            false_gate_margin=0.10,
+            false_gate_margin_weight=55.0,
+            auth1px_proposal_weight=1.25,
+            auth1px_gate_weight=1.0,
+            chord_protect_weight=2.0,
+            tip_protect_weight=1.75,
+            arc_proposal_weight=2.35,
+            arc_gate_weight=1.95,
+            arc_focal_boost=4.0,
+            helpful_seed_logit_target=5.0,
+            helpful_seed_logit_weight=0.18,
+            logit_false_margin=-2.0,
+            logit_false_margin_weight=0.35,
+            f_defect_proposal_weight=1.35,
+            f_defect_gate_weight=1.15,
+            bleed_proposal_weight=2.10,
+            bleed_gate_weight=1.80,
+            bleed_focal_boost=3.5,
+            split_proposal_weight=2.25,
+            split_gate_weight=1.65,
+            split_focal_boost=3.5,
+            exterior_bg_aux_weight=0.35,
+            isthmus_protect_weight=2.40,
+            dither_proposal_weight=1.85,
+            dither_gate_weight=1.60,
+            dither_focal_boost=3.0,
+            dither_checker_weight=0.80,
+        )
+
+    @staticmethod
+    def _checkerboard_2x2_loss(
+        proposed_rgb: torch.Tensor,
+        target: torch.Tensor,
+        dither_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """2x2 checkerboard contrast L1 loss rewarding sharp Bayer alternation over muddy ramps."""
+        if proposed_rgb.shape[-2] < 2 or proposed_rgb.shape[-1] < 2:
+            return torch.zeros((), device=proposed_rgb.device, dtype=torch.float32)
+        p = proposed_rgb.float()
+        t = target.float()
+        p_chk = 0.25 * (p[:, :, :-1, :-1] - p[:, :, :-1, 1:] - p[:, :, 1:, :-1] + p[:, :, 1:, 1:])
+        t_chk = 0.25 * (t[:, :, :-1, :-1] - t[:, :, :-1, 1:] - t[:, :, 1:, :-1] + t[:, :, 1:, 1:])
+        block_mask = (
+            (dither_mask[:, :, :-1, :-1]
+             + dither_mask[:, :, :-1, 1:]
+             + dither_mask[:, :, 1:, :-1]
+             + dither_mask[:, :, 1:, 1:]) > 0.5
+        ).float()
+        denom = block_mask.sum()
+        if denom.item() <= 0.0:
+            return torch.zeros((), device=proposed_rgb.device, dtype=torch.float32)
+        diff = (p_chk - t_chk).abs().mean(dim=1, keepdim=True)
+        return (diff * block_mask).sum() / denom.clamp_min(1.0)
+
+    def _compute_dither_head_loss(
+        self,
+        dither_logits: torch.Tensor,
+        dither_err: torch.Tensor,
+        is_f_right: torch.Tensor,
+        isthmus_right: torch.Tensor | None,
+    ) -> torch.Tensor:
+        logits_f = dither_logits.float()
+        bce_map = F.binary_cross_entropy_with_logits(logits_f, dither_err, reduction="none")
+        non_dither_right = is_f_right * (1.0 - dither_err)
+        weights = self.false_edit_weight * non_dither_right + self.miss_edit_weight * dither_err
+        base = (bce_map * weights).sum() / weights.sum().clamp_min(1.0)
+        p_detach = torch.sigmoid(logits_f).detach()
+        if dither_err.sum().item() > 0.0:
+            pos = self._focal_masked_bce(
+                bce_map, p_detach, dither_err, self.dither_focal_boost, 1.25
+            )
+            base = base + pos
+        probs_f = torch.sigmoid(logits_f)
+        if non_dither_right.sum().item() > 0.0 and self.false_gate_margin_weight > 0.0:
+            excess = (F.relu(probs_f - self.false_gate_margin) ** 2) * non_dither_right
+            base = base + 0.5 * self.false_gate_margin_weight * (
+                excess.sum() / non_dither_right.sum().clamp_min(1.0)
+            )
+        if (
+            self.isthmus_protect_weight > 0.0
+            and isthmus_right is not None
+            and isthmus_right.sum().item() > 0.0
+        ):
+            base = base + 0.5 * self.isthmus_protect_weight * self._masked_protect_term(
+                bce_map, probs_f, None, isthmus_right
+            )
+        return base
 
     def _rgb_oklab_error_map(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         l1 = (pred.float() - target.float()).abs().mean(dim=1, keepdim=True)
@@ -1915,7 +2276,8 @@ class SelectiveRefinerLoss(nn.Module):
         chord_right: torch.Tensor | None,
         tip_right: torch.Tensor | None,
         false_logit_sample_mult: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        isthmus_right: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         zero = torch.zeros((), device=logits_f.device, dtype=torch.float32)
         total_neg = zero
         loss_gate_prot = zero
@@ -1945,6 +2307,17 @@ class SelectiveRefinerLoss(nn.Module):
             loss_gate_tip = self._masked_protect_term(bce_map, probs_f, logit_excess_map, tip_right)
             total_neg = total_neg + self.tip_protect_weight * loss_gate_tip
 
+        loss_gate_isthmus = zero
+        if (
+            self.isthmus_protect_weight > 0.0
+            and isthmus_right is not None
+            and isthmus_right.sum().item() > 0.0
+        ):
+            loss_gate_isthmus = self._masked_protect_term(
+                bce_map, probs_f, logit_excess_map, isthmus_right
+            )
+            total_neg = total_neg + self.isthmus_protect_weight * loss_gate_isthmus
+
         if self.false_gate_margin_weight > 0.0 and is_f_right.sum().item() > 0.0:
             right_denom = is_f_right.sum().clamp_min(1.0)
             excess = (F.relu(probs_f - self.false_gate_margin) ** 2) * is_f_right
@@ -1954,7 +2327,7 @@ class SelectiveRefinerLoss(nn.Module):
                 total_neg = total_neg + self.logit_false_margin_weight * (
                     (logit_excess_map * mult * is_f_right).sum() / right_denom
                 )
-        return total_neg, loss_gate_prot, loss_gate_chord, loss_gate_tip
+        return total_neg, loss_gate_prot, loss_gate_chord, loss_gate_tip, loss_gate_isthmus
 
     def _compute_gate_loss(
         self,
@@ -1972,7 +2345,11 @@ class SelectiveRefinerLoss(nn.Module):
         false_logit_sample_mult: torch.Tensor | None = None,
         bleed_err: torch.Tensor | None = None,
         split_err: torch.Tensor | None = None,
+        isthmus_right: torch.Tensor | None = None,
+        dither_err: torch.Tensor | None = None,
+        has_separate_dither_head: bool = False,
     ) -> tuple[
+        torch.Tensor,
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -1995,7 +2372,13 @@ class SelectiveRefinerLoss(nn.Module):
             bleed_err=bleed_err,
             split_err=split_err,
         )
-        neg_gate, loss_gate_prot, loss_gate_chord, loss_gate_tip = (
+        if self.dither_gate_weight > 0.0 and dither_err is not None and dither_err.sum().item() > 0.0:
+            p_detach = torch.sigmoid(logits_f).detach()
+            dither_scale = 0.35 if has_separate_dither_head else 0.50
+            pos_gate = pos_gate + (dither_scale * self.dither_gate_weight) * self._focal_masked_bce(
+                bce_map, p_detach, dither_err, self.dither_focal_boost, 1.25
+            )
+        neg_gate, loss_gate_prot, loss_gate_chord, loss_gate_tip, loss_gate_isthmus = (
             self._compute_protected_gate_terms(
                 logits_f,
                 bce_map,
@@ -2004,6 +2387,7 @@ class SelectiveRefinerLoss(nn.Module):
                 chord_right,
                 tip_right,
                 false_logit_sample_mult,
+                isthmus_right=isthmus_right,
             )
         )
         return (
@@ -2013,6 +2397,7 @@ class SelectiveRefinerLoss(nn.Module):
             loss_gate_chord,
             loss_gate_tip,
             loss_gate_arc,
+            loss_gate_isthmus,
         )
 
     def _compute_proposal_loss(
@@ -2031,6 +2416,7 @@ class SelectiveRefinerLoss(nn.Module):
         f_defect_err: torch.Tensor | None = None,
         bleed_err: torch.Tensor | None = None,
         split_err: torch.Tensor | None = None,
+        dither_err: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         prop_err = self._rgb_oklab_error_map(proposed_rgb, target)
         if coarse_rgb is not None and self.coarse_proposal_weight > 0.0:
@@ -2100,6 +2486,13 @@ class SelectiveRefinerLoss(nn.Module):
             ):
                 loss_split_prop = (prop_err * split_err).sum() / split_err.sum().clamp_min(1.0)
                 total_prop = total_prop + self.split_proposal_weight * loss_split_prop
+            if (
+                self.dither_proposal_weight > 0.0
+                and dither_err is not None
+                and dither_err.sum().item() > 0.0
+            ):
+                loss_dither_prop = (prop_err * dither_err).sum() / dither_err.sum().clamp_min(1.0)
+                total_prop = total_prop + self.dither_proposal_weight * loss_dither_prop
             return total_prop, loss_gap, loss_arc
         err_cnt = is_f_wrong.sum()
         loss_err = (
@@ -2190,6 +2583,9 @@ class SelectiveRefinerLoss(nn.Module):
         bridge_split_mask: torch.Tensor | None = None,
         exterior_bg_logits: torch.Tensor | None = None,
         exterior_bg_mask: torch.Tensor | None = None,
+        dither_mask: torch.Tensor | None = None,
+        isthmus_mask: torch.Tensor | None = None,
+        dither_logits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         b, _, h, w = edit_logits.shape
         if visible_mask is None:
@@ -2217,6 +2613,8 @@ class SelectiveRefinerLoss(nn.Module):
         split_m = self._optional_vis_mask(
             bridge_split_mask, (b, 1, h, w), vis, "bridge_split_mask"
         )
+        dither_m = self._optional_vis_mask(dither_mask, (b, 1, h, w), vis, "dither_mask")
+        isthmus_m = self._optional_vis_mask(isthmus_mask, (b, 1, h, w), vis, "isthmus_mask")
 
         vis_denom = vis.sum().clamp_min(1.0)
         uses_v5_extras = (
@@ -2241,6 +2639,7 @@ class SelectiveRefinerLoss(nn.Module):
             arc_err = is_f_wrong * arc_gap_m if arc_gap_m is not None else None
             bleed_err = is_f_wrong * bleed_m if bleed_m is not None else None
             split_err = is_f_wrong * split_m if split_m is not None else None
+            dither_err = is_f_wrong * dither_m if dither_m is not None else None
             if gap_m.sum().item() > 0.0:
                 gap_ring = (
                     F.max_pool2d(gap_m, kernel_size=3, stride=1, padding=1) > 0.5
@@ -2273,6 +2672,7 @@ class SelectiveRefinerLoss(nn.Module):
 
         chord_right = chord_m * is_f_right if chord_m is not None else None
         tip_right = tip_m * is_f_right if tip_m is not None else None
+        isthmus_right = isthmus_m * is_f_right if isthmus_m is not None else None
         (
             loss_gate,
             loss_gate_gap,
@@ -2280,6 +2680,7 @@ class SelectiveRefinerLoss(nn.Module):
             loss_gate_chord,
             loss_gate_tip,
             loss_gate_arc,
+            loss_gate_isthmus,
         ) = self._compute_gate_loss(
             edit_logits,
             is_f_wrong,
@@ -2295,6 +2696,9 @@ class SelectiveRefinerLoss(nn.Module):
             false_logit_sample_mult=false_logit_mult,
             bleed_err=bleed_err,
             split_err=split_err,
+            isthmus_right=isthmus_right,
+            dither_err=dither_err,
+            has_separate_dither_head=dither_logits is not None,
         )
         loss_proposal, loss_prop_gap, loss_prop_arc = self._compute_proposal_loss(
             proposed_rgb,
@@ -2311,6 +2715,7 @@ class SelectiveRefinerLoss(nn.Module):
             f_defect_err=f_defect_err,
             bleed_err=bleed_err,
             split_err=split_err,
+            dither_err=dither_err,
         )
 
         # 3. Composed output loss + explicit asymmetric penalty for damaging already-correct F_raw.
@@ -2349,6 +2754,24 @@ class SelectiveRefinerLoss(nn.Module):
             )
             loss_exterior_bg = (ext_bce * vis).sum() / vis_denom
 
+        loss_dither_head: torch.Tensor | None = None
+        if (
+            self.dither_gate_weight > 0.0
+            and dither_logits is not None
+            and dither_err is not None
+        ):
+            loss_dither_head = self._compute_dither_head_loss(
+                dither_logits, dither_err, is_f_right, isthmus_right
+            )
+
+        loss_dither_checker: torch.Tensor | None = None
+        if (
+            self.dither_checker_weight > 0.0
+            and dither_m is not None
+            and dither_m.sum().item() > 0.0
+        ):
+            loss_dither_checker = self._checkerboard_2x2_loss(proposed_rgb, target, dither_m)
+
         total = (
             self.gate_loss_weight * loss_gate
             + self.proposal_loss_weight * loss_proposal
@@ -2358,6 +2781,16 @@ class SelectiveRefinerLoss(nn.Module):
             + (
                 self.exterior_bg_aux_weight * loss_exterior_bg
                 if loss_exterior_bg is not None
+                else 0.0
+            )
+            + (
+                self.dither_gate_weight * loss_dither_head
+                if loss_dither_head is not None
+                else 0.0
+            )
+            + (
+                self.dither_checker_weight * loss_dither_checker
+                if loss_dither_checker is not None
                 else 0.0
             )
         )
@@ -2498,6 +2931,37 @@ class SelectiveRefinerLoss(nn.Module):
                         ),
                     }
                     if self.tip_protect_weight > 0.0
+                    else {}
+                ),
+                **(
+                    {
+                        "loss_gate_isthmus": float(loss_gate_isthmus.item()),
+                        "isthmus_false_edit_rate": (
+                            float((isthmus_right * accepted.float()).sum().item())
+                            / float(isthmus_right.sum().item())
+                            if isthmus_right is not None and isthmus_right.sum().item() > 0
+                            else 0.0
+                        ),
+                    }
+                    if self.isthmus_protect_weight > 0.0
+                    else {}
+                ),
+                **(
+                    {
+                        "dither_f_error_pixels": float(dither_err.sum().item()),
+                        **(
+                            {"loss_dither_head": float(loss_dither_head.item())}
+                            if loss_dither_head is not None
+                            else {}
+                        ),
+                        **(
+                            {"loss_dither_checker": float(loss_dither_checker.item())}
+                            if loss_dither_checker is not None
+                            else {}
+                        ),
+                    }
+                    if dither_err is not None
+                    and (self.dither_gate_weight > 0.0 or self.dither_checker_weight > 0.0)
                     else {}
                 ),
                 **(

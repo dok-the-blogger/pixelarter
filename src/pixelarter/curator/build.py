@@ -14,6 +14,7 @@ from pixelarter.curator.library import inside, scan
 from pixelarter.curator.ranking import (
     RATINGS,
     coverage,
+    is_native_dither_candidate,
     is_strict_auto_candidate,
     lab_signals,
     plan,
@@ -242,15 +243,29 @@ def _summary(train, pool, skipped, config, guard, signals, feedback, table, stat
         },
         "auto_strict_pass": {
             "enabled": bool(config.get("auto_strict_pass", False)),
-            "eligible": sum(is_strict_auto_candidate(r) for r in pool),
+            "eligible": sum(
+                is_strict_auto_candidate(
+                    r, allow_native_dither=bool(config.get("allow_native_dither", False))
+                )
+                for r in pool
+            ),
             "selected": sum(
-                r.get("decision") == "train" and r.get("selection_mode") == "auto_strict_pass"
+                r.get("decision") == "train"
+                and r.get("selection_mode") in ("auto_strict_pass", "auto_native_dither")
                 for r in pool
             ),
             "manual_selected": sum(
                 r.get("decision") == "train" and r.get("selection_mode") == "manual" for r in pool
             ),
             "feed_caps": dict(config.get("feed_caps") or {}),
+        },
+        "native_dither_amnesty": {
+            "enabled": bool(config.get("allow_native_dither", False)),
+            "eligible": sum(is_native_dither_candidate(r) for r in pool),
+            "selected": sum(
+                r.get("decision") == "train" and r.get("selection_mode") == "auto_native_dither"
+                for r in pool
+            ),
         },
         "breakdown": _breakdown(train, pool, skipped),
         "demozoo": _demozoo_stats(pool, skipped),
@@ -286,6 +301,7 @@ def build(
     folder: Path,
     *,
     auto_strict_pass: bool | None = None,
+    allow_native_dither: bool | None = None,
     limit: int | None = None,
     feed_caps: dict[str, int] | None = None,
 ):
@@ -293,6 +309,7 @@ def build(
         return _build(
             folder.resolve(),
             auto_strict_pass=auto_strict_pass,
+            allow_native_dither=allow_native_dither,
             limit=limit,
             feed_caps=feed_caps,
         )
@@ -302,12 +319,15 @@ def _build(
     folder,
     *,
     auto_strict_pass: bool | None = None,
+    allow_native_dither: bool | None = None,
     limit: int | None = None,
     feed_caps: dict[str, int] | None = None,
 ):
     config = dict(_read(inside(folder, folder / "curator.json")))
     if auto_strict_pass is not None:
         config["auto_strict_pass"] = bool(auto_strict_pass)
+    if allow_native_dither is not None:
+        config["allow_native_dither"] = bool(allow_native_dither)
     if limit is not None:
         config["limit"] = int(limit)
     if feed_caps is not None:

@@ -88,6 +88,8 @@ class ModelConfig:
     region_aware_context: bool | None = None
     multiscale_region_context: bool | None = None
     exterior_bg_head: bool | None = None
+    grid_parity_input: bool | None = None
+    dither_gate_head: bool | None = None
     gradient_checkpointing: bool | Literal["partial"] | None = None
 
     def __post_init__(self):
@@ -119,6 +121,8 @@ class ModelConfig:
             "region_aware_context",
             "multiscale_region_context",
             "exterior_bg_head",
+            "grid_parity_input",
+            "dither_gate_head",
         ):
             val = getattr(self, flag_name)
             if val is not None and type(val) is not bool:
@@ -217,6 +221,7 @@ class TrainingConfig:
         "selective_refiner_v4",
         "selective_refiner_v5",
         "selective_refiner_v6",
+        "selective_refiner_v7",
     ] = "mse"
     seed: int | None = None
     lr_schedule: Literal["constant", "cosine"] = "constant"
@@ -265,6 +270,7 @@ class TrainingConfig:
             "selective_refiner_v4",
             "selective_refiner_v5",
             "selective_refiner_v6",
+            "selective_refiner_v7",
         ):
             raise ValueError(f"Unknown training loss: {self.loss!r}")
         if self.seed is not None and (type(self.seed) is not int or self.seed < 0):
@@ -371,6 +377,7 @@ class DegradationConfig:
         "unified_art_v3",
         "unified_art_v4",
         "unified_art_v5",
+        "unified_art_v6",
     ] = "baseline"
 
     def __post_init__(self):
@@ -394,6 +401,7 @@ class DegradationConfig:
             "unified_art_v3",
             "unified_art_v4",
             "unified_art_v5",
+            "unified_art_v6",
         ):
             raise ValueError(f"Unknown degradation profile: {self.profile!r}")
 

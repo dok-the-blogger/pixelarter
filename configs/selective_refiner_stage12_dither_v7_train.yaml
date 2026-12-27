@@ -1,0 +1,73 @@
+# Stage 12 Dither Boldness + Thin-Silhouette Isthmus Guard (24 epochs, differential LR)
+# Warm-start pinned to Stage 11 champion (`pixelarter-5e897010-9a0f-540e-8f1a-654550ad592b`,
+# `stage11-hyst-998-85-c6`) over frozen Stage 8.7 F Pass-1 teacher
+# (`--teacher-weights <stage87.pt> --init-weights <stage11.pt>`).
+# - Architecture: builds on Stage 11 (`region_aware_context` + `multiscale_region_context` +
+#   `exterior_bg_head`) and adds zero-init Walsh-Hadamard 2x2 grid parity injection
+#   (`grid_parity_input: true`, exact global canvas parity across tiles) plus a dedicated
+#   interior `dither_gate_head: true` so bold dithering can fire independently of surgical
+#   exterior-edge hysteresis (`hyst-998-85-c6`).
+# - Synthesis (`unified_art_v6`): filters thin-silhouette wedges/isthmuses out of
+#   `apply_false_bridge_split_defect` (native fix for false silhouette cutouts) and adds
+#   `apply_ramp_to_dither_defect` (flattens authentic 2x2 Bayer dither into banded ramps)
+#   emitting exact `dither_mask` and `isthmus_mask` tensors.
+# - Objective (`selective_refiner_v7`): adds `isthmus_protect_weight=2.40`,
+#   `dither_proposal_weight=1.85`, `dither_gate_weight=1.60`, and 2x2 checkerboard
+#   structural contrast loss (`dither_checker_weight=0.80`).
+# - Dataset: targets Train v7 (curated with `--allow-native-dither` 1x native amnesty);
+#   can also run smoke/baseline directly on Train v6 (`train_v6.jsonl`).
+dataset:
+  data_dir: "pixelarter/datasets/merged/train_v7.jsonl"
+  input_size: 160
+  target_size: 64
+  epoch_length: 5000
+  source_format: "pixelart"
+  pixelart_cache_mib: 512
+  art_v4_pool_prob: 0.40
+  fonts_ui_pool_prob: 0.10
+  portraits_micro_pool_prob: 0.18
+  complex_silhouettes_pool_prob: 0.12
+
+dataloader:
+  batch_size: 16
+  num_workers: 4
+  shuffle: true
+  persistent_workers: true
+  pin_memory: true
+  prefetch_factor: 4
+
+model:
+  name: "selective_multiscale_refiner_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 224
+  num_blocks: 24
+  region_aware_context: true
+  multiscale_region_context: true
+  exterior_bg_head: true
+  grid_parity_input: true
+  dither_gate_head: true
+
+training:
+  epochs: 24
+  lr: 0.00015
+  stem_lr_mult: 0.30
+  device: "cuda"
+  save_dir: "runs/selective_refiner_stage12_dither_v7"
+  log_every_n_steps: 50
+  loss: "selective_refiner_v7"
+  seed: 12024
+  lr_schedule: "cosine"
+  min_lr: 0.00001
+  lr_decay_start_epoch: 3
+  lr_decay_end_epoch: 24
+  warmup_epochs: 2
+  amp: "bf16"
+  max_grad_norm: 1.0
+  checkpoint_optimizer: "final_weights_only"
+  checkpoint_every_epochs: 6
+
+degradation:
+  enabled: true
+  profile: "unified_art_v6"

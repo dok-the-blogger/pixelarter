@@ -787,8 +787,12 @@ class IndexedPixelartDataset(Dataset):
             vis_full_u8 = entry.visible_u8[np.ix_(ys, xs)].copy()
             bleed_u8 = getattr(entry, "bleed_mask_u8", None)
             split_u8 = getattr(entry, "bridge_split_mask_u8", None)
+            dither_u8 = getattr(entry, "dither_mask_u8", None)
+            isthmus_u8 = getattr(entry, "isthmus_mask_u8", None)
             bleed_crop = bleed_u8[np.ix_(ys, xs)].copy() if bleed_u8 is not None else None
             split_crop = split_u8[np.ix_(ys, xs)].copy() if split_u8 is not None else None
+            dither_crop = dither_u8[np.ix_(ys, xs)].copy() if dither_u8 is not None else None
+            isthmus_crop = isthmus_u8[np.ix_(ys, xs)].copy() if isthmus_u8 is not None else None
             use_global = None if random() < GLOBAL_PALETTE_DROPOUT_PROB else entry.global_palette
             cand_np = build_single_tile_stage82_palette(
                 f_raw_u8,
@@ -810,6 +814,8 @@ class IndexedPixelartDataset(Dataset):
                 bool(getattr(entry, "is_clean_source", False)),
                 bleed_crop,
                 split_crop,
+                dither_crop,
+                isthmus_crop,
             )
 
         full_rgb = work.rgb(work.indices)
@@ -817,6 +823,8 @@ class IndexedPixelartDataset(Dataset):
         is_clean_source = False
         bleed_full: np.ndarray | None = None
         split_full: np.ndarray | None = None
+        dither_full: np.ndarray | None = None
+        isthmus_full: np.ndarray | None = None
         if replacements is not None:
             full_deg = full_rgb.copy()
             for ry, rx, new_rgb in replacements:
@@ -825,8 +833,8 @@ class IndexedPixelartDataset(Dataset):
             full_deg = full_rgb
             is_clean_source = True
         else:
-            deg_img, refine_mode, is_clean_source, bleed_full, split_full = (
-                self.pipeline.apply_with_masks(Image.fromarray(full_rgb, mode="RGB"))
+            deg_img, refine_mode, is_clean_source, bleed_full, split_full, dither_full, isthmus_full = (
+                self.pipeline.apply_with_stage12_masks(Image.fromarray(full_rgb, mode="RGB"))
             )
             full_deg = np.asarray(deg_img, dtype=np.uint8)
         patch_u8 = full_deg[np.ix_(ys, xs)].copy()
@@ -838,6 +846,16 @@ class IndexedPixelartDataset(Dataset):
         split_crop = (
             split_full[np.ix_(ys, xs)].astype(np.uint8, copy=True)
             if split_full is not None
+            else None
+        )
+        dither_crop = (
+            dither_full[np.ix_(ys, xs)].astype(np.uint8, copy=True)
+            if dither_full is not None
+            else None
+        )
+        isthmus_crop = (
+            isthmus_full[np.ix_(ys, xs)].astype(np.uint8, copy=True)
+            if isthmus_full is not None
             else None
         )
         if work.transparent_index is None:
@@ -874,6 +892,8 @@ class IndexedPixelartDataset(Dataset):
             bool(is_clean_source),
             bleed_crop,
             split_crop,
+            dither_crop,
+            isthmus_crop,
         )
 
     def _render_input_tensor(
@@ -967,6 +987,8 @@ class IndexedPixelartDataset(Dataset):
         is_clean_source = False
         bleed_crop_u8: np.ndarray | None = None
         split_crop_u8: np.ndarray | None = None
+        dither_crop_u8: np.ndarray | None = None
+        isthmus_crop_u8: np.ndarray | None = None
         if self._selective_refiner_mode:
             (
                 input_rgb,
@@ -983,6 +1005,8 @@ class IndexedPixelartDataset(Dataset):
                 is_clean_source,
                 bleed_crop_u8,
                 split_crop_u8,
+                dither_crop_u8,
+                isthmus_crop_u8,
             ) = self._render_selective_refiner_patch(chosen_path, work, ys, xs, replacements)
         elif self._return_candidate_palette:
             input_rgb, cand_palette = self._render_global_conditioned_patch(
@@ -1071,9 +1095,21 @@ class IndexedPixelartDataset(Dataset):
                 ext_bg_full = self._get_exterior_bg_u8(chosen_path, work)
                 ext_bg_crop = ext_bg_full[np.ix_(ys[center], xs[center])]
                 ext_bg_t = (t_valid & (ext_bg_crop > 0)).astype(np.float32)
+                dither_t = (
+                    (t_valid & (dither_crop_u8[center, center] > 0)).astype(np.float32)
+                    if dither_crop_u8 is not None
+                    else np.zeros((self.target_size, self.target_size), dtype=np.float32)
+                )
+                isthmus_t = (
+                    (t_valid & (isthmus_crop_u8[center, center] > 0)).astype(np.float32)
+                    if isthmus_crop_u8 is not None
+                    else np.zeros((self.target_size, self.target_size), dtype=np.float32)
+                )
                 result["bleed_mask"] = torch.from_numpy(bleed_t).unsqueeze(0)
                 result["bridge_split_mask"] = torch.from_numpy(split_t).unsqueeze(0)
                 result["exterior_bg_mask"] = torch.from_numpy(ext_bg_t).unsqueeze(0)
+                result["dither_mask"] = torch.from_numpy(dither_t).unsqueeze(0)
+                result["isthmus_mask"] = torch.from_numpy(isthmus_t).unsqueeze(0)
         return result
 
 

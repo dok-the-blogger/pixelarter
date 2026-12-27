@@ -273,6 +273,8 @@ class PixelartDataset(Dataset):
         is_clean_source = False
         bleed_crop_u8: np.ndarray | None = None
         split_crop_u8: np.ndarray | None = None
+        dither_crop_u8: np.ndarray | None = None
+        isthmus_crop_u8: np.ndarray | None = None
         if entry is not None:
             f_raw_u8 = entry.pass1_u8[np.ix_(ys, xs)].copy()
             source_u8 = entry.source_u8[np.ix_(ys, xs)].copy()
@@ -299,8 +301,12 @@ class PixelartDataset(Dataset):
             is_clean_source = bool(getattr(entry, "is_clean_source", False))
             bleed_u8 = getattr(entry, "bleed_mask_u8", None)
             split_u8 = getattr(entry, "bridge_split_mask_u8", None)
+            dither_u8 = getattr(entry, "dither_mask_u8", None)
+            isthmus_u8 = getattr(entry, "isthmus_mask_u8", None)
             bleed_crop_u8 = bleed_u8[np.ix_(ys, xs)].copy() if bleed_u8 is not None else None
             split_crop_u8 = split_u8[np.ix_(ys, xs)].copy() if split_u8 is not None else None
+            dither_crop_u8 = dither_u8[np.ix_(ys, xs)].copy() if dither_u8 is not None else None
+            isthmus_crop_u8 = isthmus_u8[np.ix_(ys, xs)].copy() if isthmus_u8 is not None else None
         else:
             if replacements:
                 deg_work = arr.copy()
@@ -310,14 +316,18 @@ class PixelartDataset(Dataset):
                 deg_work = arr
                 is_clean_source = True
             else:
-                deg_img, refine_mode, is_clean_source, bleed_b, split_b = (
-                    self.pipeline.apply_with_masks(img)
+                deg_img, refine_mode, is_clean_source, bleed_b, split_b, dither_b, isthmus_b = (
+                    self.pipeline.apply_with_stage12_masks(img)
                 )
                 deg_work = np.asarray(deg_img, dtype=np.uint8)
                 if bleed_b is not None:
                     bleed_crop_u8 = bleed_b.astype(np.uint8, copy=False)[np.ix_(ys, xs)].copy()
                 if split_b is not None:
                     split_crop_u8 = split_b.astype(np.uint8, copy=False)[np.ix_(ys, xs)].copy()
+                if dither_b is not None:
+                    dither_crop_u8 = dither_b.astype(np.uint8, copy=False)[np.ix_(ys, xs)].copy()
+                if isthmus_b is not None:
+                    isthmus_crop_u8 = isthmus_b.astype(np.uint8, copy=False)[np.ix_(ys, xs)].copy()
             patch_u8 = deg_work[np.ix_(ys, xs)].copy()
             use_global = (
                 None
@@ -402,9 +412,21 @@ class PixelartDataset(Dataset):
             ext_bg_full = detect_exterior_background_mask(arr).astype(np.uint8)
             ext_bg_crop = ext_bg_full[np.ix_(t_ys, t_xs)]
             ext_bg_t = (t_valid & (ext_bg_crop > 0)).astype(np.float32)
+            dither_t = (
+                (t_valid & (dither_crop_u8[center, center] > 0)).astype(np.float32)
+                if dither_crop_u8 is not None
+                else np.zeros((self.target_size, self.target_size), dtype=np.float32)
+            )
+            isthmus_t = (
+                (t_valid & (isthmus_crop_u8[center, center] > 0)).astype(np.float32)
+                if isthmus_crop_u8 is not None
+                else np.zeros((self.target_size, self.target_size), dtype=np.float32)
+            )
             out["bleed_mask"] = torch.from_numpy(bleed_t).unsqueeze(0)
             out["bridge_split_mask"] = torch.from_numpy(split_t).unsqueeze(0)
             out["exterior_bg_mask"] = torch.from_numpy(ext_bg_t).unsqueeze(0)
+            out["dither_mask"] = torch.from_numpy(dither_t).unsqueeze(0)
+            out["isthmus_mask"] = torch.from_numpy(isthmus_t).unsqueeze(0)
         return out
 
     def _select_raster_anchor(
@@ -503,7 +525,7 @@ class PixelartDataset(Dataset):
                 "sampled_gaps": sample["sampled_gaps"],
                 "sampled_arc_gaps": sample["sampled_arc_gaps"],
             }
-            for key in ("bleed_mask", "bridge_split_mask", "exterior_bg_mask"):
+            for key in ("bleed_mask", "bridge_split_mask", "exterior_bg_mask", "dither_mask", "isthmus_mask"):
                 if key in sample:
                     out[key] = sample[key]
             return out
