@@ -858,6 +858,8 @@ class Pass1TeacherCache:
             self._stroke_stats["smooth_mode_works"] += 1
         bleed_u8 = bleed_b.astype(np.uint8, copy=False) if bleed_b is not None else None
         split_u8 = split_b.astype(np.uint8, copy=False) if split_b is not None else None
+        dither_u8 = dither_b.astype(np.uint8, copy=False) if dither_b is not None else None
+        isthmus_u8 = isthmus_b.astype(np.uint8, copy=False) if isthmus_b is not None else None
         return (
             source_u8,
             gaps,
@@ -866,6 +868,8 @@ class Pass1TeacherCache:
             bool(is_clean_id and not gaps and not arc_gaps),
             bleed_u8,
             split_u8,
+            dither_u8,
+            isthmus_u8,
         )
 
     def _render_one(
