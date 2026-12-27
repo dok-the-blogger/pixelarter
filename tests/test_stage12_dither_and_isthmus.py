@@ -327,3 +327,15 @@ def test_stage12_train_yaml_loads_and_builds() -> None:
     assert isinstance(small, SelectiveMultiScaleRefinerCNN)
     assert small.uses_grid_parity_input is True
     assert small.uses_dither_gate_head is True
+
+
+def test_stage12_smoke_yaml_matches_train_architecture() -> None:
+    train_cfg = load_config(Path("configs/selective_refiner_stage12_dither_v7_train.yaml"))
+    smoke_cfg = load_config(Path("configs/selective_refiner_stage12_dither_v7_smoke.yaml"))
+    assert smoke_cfg.model == train_cfg.model
+    assert smoke_cfg.training.loss == train_cfg.training.loss == "selective_refiner_v7"
+    assert smoke_cfg.degradation.profile == train_cfg.degradation.profile == "unified_art_v6"
+    assert smoke_cfg.training.epochs == 1
+    assert smoke_cfg.dataset.epoch_length == 320
+    assert smoke_cfg.dataloader.batch_size == 16
+    assert smoke_cfg.dataloader.num_workers == 0

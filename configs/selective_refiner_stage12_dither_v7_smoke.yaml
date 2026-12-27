@@ -1,0 +1,54 @@
+# Stage 12 Dither Boldness + Thin-Silhouette Isthmus Guard — RTX 3090 local smoke config
+# Exact Stage 12 architecture (`grid_parity_input` + `dither_gate_head` over Stage 11),
+# loss (`selective_refiner_v7`), `unified_art_v6` degradation, and Train v7 5-pool mix,
+# bounded to 1 epoch x 320 samples (20 steps @ batch 16) for $0 local verification.
+dataset:
+  data_dir: "pixelarter/datasets/merged/train_v7.jsonl"
+  input_size: 160
+  target_size: 64
+  epoch_length: 320
+  source_format: "pixelart"
+  pixelart_cache_mib: 512
+  art_v4_pool_prob: 0.40
+  fonts_ui_pool_prob: 0.10
+  portraits_micro_pool_prob: 0.18
+  complex_silhouettes_pool_prob: 0.12
+
+dataloader:
+  batch_size: 16
+  num_workers: 0
+  shuffle: true
+  persistent_workers: false
+  pin_memory: true
+  prefetch_factor: null
+
+model:
+  name: "selective_multiscale_refiner_cnn"
+  in_channels: 3
+  out_channels: 3
+  head_type: "rgb"
+  base_channels: 224
+  num_blocks: 24
+  region_aware_context: true
+  multiscale_region_context: true
+  exterior_bg_head: true
+  grid_parity_input: true
+  dither_gate_head: true
+
+training:
+  epochs: 1
+  lr: 0.00015
+  stem_lr_mult: 0.30
+  device: "cuda"
+  save_dir: "runs/selective_refiner_stage12_dither_v7_smoke"
+  log_every_n_steps: 5
+  loss: "selective_refiner_v7"
+  seed: 12024
+  lr_schedule: "constant"
+  amp: "bf16"
+  max_grad_norm: 1.0
+  checkpoint_optimizer: "final_weights_only"
+
+degradation:
+  enabled: true
+  profile: "unified_art_v6"
