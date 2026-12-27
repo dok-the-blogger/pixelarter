@@ -114,6 +114,8 @@ def _load_torch_model(entry: ModelEntry, device: str) -> torch.nn.Module:
         k.startswith("region_attn_quarter.") for k in state
     )
     has_exterior_bg = is_selective and any(k.startswith("exterior_bg_head.") for k in state)
+    has_grid_parity = is_selective and any(k.startswith("grid_parity_inject.") for k in state)
+    has_dither_gate = is_selective and any(k.startswith("dither_gate_head.") for k in state)
     network = build_model(
         ModelConfig(
             name=entry.architecture,
@@ -122,6 +124,8 @@ def _load_torch_model(entry: ModelEntry, device: str) -> torch.nn.Module:
             region_aware_context=True if has_region_ctx else None,
             multiscale_region_context=True if has_multiscale_region_ctx else None,
             exterior_bg_head=True if has_exterior_bg else None,
+            grid_parity_input=True if has_grid_parity else None,
+            dither_gate_head=True if has_dither_gate else None,
         )
     )
     network.load_state_dict(state, strict=True)

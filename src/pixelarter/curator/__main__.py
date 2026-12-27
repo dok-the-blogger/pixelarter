@@ -62,6 +62,11 @@ def main():
         default=[],
         help="Cap selected works from a specific feed as FEED=N (e.g. --feed-cap lpc=25)",
     )
+    parser.add_argument(
+        "--allow-native-dither",
+        action="store_true",
+        help="With --auto-strict-pass, also admit native 1x works flagged for genuine dither/hatching craft",
+    )
     args = parser.parse_args()
     if (args.feed and not args.collect) or (args.collect and args.tag):
         parser.error("Use --feed with --collect and --tag with --fetch")
@@ -88,6 +93,7 @@ def main():
             build(
                 folder,
                 auto_strict_pass=True if args.auto_strict_pass else None,
+                allow_native_dither=True if args.allow_native_dither else None,
                 limit=args.draft_limit,
                 feed_caps=feed_caps,
             ),

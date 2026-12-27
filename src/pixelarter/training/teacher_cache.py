@@ -207,6 +207,8 @@ class SelectiveTeacherEntry:
     is_clean_source: bool = False
     bleed_mask_u8: np.ndarray | None = None
     bridge_split_mask_u8: np.ndarray | None = None
+    dither_mask_u8: np.ndarray | None = None
+    isthmus_mask_u8: np.ndarray | None = None
 
 
 def _extract_saved_model_dict(checkpoint: dict) -> tuple[dict | None, dict | None]:
@@ -772,15 +774,17 @@ class Pass1TeacherCache:
         bool,
         np.ndarray | None,
         np.ndarray | None,
+        np.ndarray | None,
+        np.ndarray | None,
     ]:
-        """Stage 9E/10/11 50/50 pre-degradation & clean-geometry post-degradation injection."""
+        """Stage 9E/10/11/12 50/50 pre-degradation & clean-geometry post-degradation injection."""
         rng = work_rng if work_rng is not None else self._rng
         if random.random() < self.clean_teacher_prob:
             source_u8 = clean_u8.copy()
             self._stroke_stats["clean_works"] += 1
             if bool(rng.random() < 0.50):
                 self._stroke_stats["pure_clean_works"] += 1
-                return source_u8, (), (), 0.0, True, None, None
+                return source_u8, (), (), 0.0, True, None, None, None, None
             source_u8, gaps = self._maybe_inject_stroke_gaps(
                 clean_u8,
                 visible_u8,
@@ -798,7 +802,7 @@ class Pass1TeacherCache:
                 arc_pool=arc_pool,
                 work_rng=rng,
             )
-            return source_u8, gaps, arc_gaps, 0.0, (not gaps and not arc_gaps), None, None
+            return source_u8, gaps, arc_gaps, 0.0, (not gaps and not arc_gaps), None, None, None, None
 
         self._stroke_stats["degraded_works"] += 1
         pre_inject = bool(rng.random() < 0.50)
@@ -820,13 +824,13 @@ class Pass1TeacherCache:
                 arc_pool=arc_pool,
                 work_rng=rng,
             )
-            degraded_img, refine_mode, is_clean_id, bleed_b, split_b = (
-                self.degrader.apply_with_masks(Image.fromarray(pre_u8, mode="RGB"))
+            degraded_img, refine_mode, is_clean_id, bleed_b, split_b, dither_b, isthmus_b = (
+                self.degrader.apply_with_stage12_masks(Image.fromarray(pre_u8, mode="RGB"))
             )
             source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
         else:
-            degraded_img, refine_mode, is_clean_id, bleed_b, split_b = (
-                self.degrader.apply_with_masks(Image.fromarray(clean_u8, mode="RGB"))
+            degraded_img, refine_mode, is_clean_id, bleed_b, split_b, dither_b, isthmus_b = (
+                self.degrader.apply_with_stage12_masks(Image.fromarray(clean_u8, mode="RGB"))
             )
             source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
             source_u8, gaps = self._maybe_inject_stroke_gaps(
@@ -917,6 +921,8 @@ class Pass1TeacherCache:
 
             bleed_mask_u8: np.ndarray | None = None
             bridge_split_mask_u8: np.ndarray | None = None
+            dither_mask_u8: np.ndarray | None = None
+            isthmus_mask_u8: np.ndarray | None = None
             if self.pre_degrade_strokes:
                 (
                     source_u8,
@@ -926,6 +932,8 @@ class Pass1TeacherCache:
                     is_clean_source,
                     bleed_mask_u8,
                     bridge_split_mask_u8,
+                    dither_mask_u8,
+                    isthmus_mask_u8,
                 ) = self._render_source_v5(
                     clean_u8,
                     visible_u8,
@@ -941,8 +949,8 @@ class Pass1TeacherCache:
                     self._stroke_stats["clean_works"] += 1
                     is_clean_id = True
                 else:
-                    degraded_img, refine_mode, is_clean_id, bleed_b, split_b = (
-                        self.degrader.apply_with_masks(Image.fromarray(clean_u8, mode="RGB"))
+                    degraded_img, refine_mode, is_clean_id, bleed_b, split_b, dither_b, isthmus_b = (
+                        self.degrader.apply_with_stage12_masks(Image.fromarray(clean_u8, mode="RGB"))
                     )
                     source_u8 = np.ascontiguousarray(degraded_img.convert("RGB"), dtype=np.uint8)
                     bleed_mask_u8 = (
@@ -950,6 +958,12 @@ class Pass1TeacherCache:
                     )
                     bridge_split_mask_u8 = (
                         split_b.astype(np.uint8, copy=False) if split_b is not None else None
+                    )
+                    dither_mask_u8 = (
+                        dither_b.astype(np.uint8, copy=False) if dither_b is not None else None
+                    )
+                    isthmus_mask_u8 = (
+                        isthmus_b.astype(np.uint8, copy=False) if isthmus_b is not None else None
                     )
                     self._stroke_stats["degraded_works"] += 1
                 source_u8, gaps = self._maybe_inject_stroke_gaps(
@@ -1029,6 +1043,8 @@ class Pass1TeacherCache:
                 is_clean_source=is_clean_source,
                 bleed_mask_u8=bleed_mask_u8,
                 bridge_split_mask_u8=bridge_split_mask_u8,
+                dither_mask_u8=dither_mask_u8,
+                isthmus_mask_u8=isthmus_mask_u8,
             )
             return pair, entry
 

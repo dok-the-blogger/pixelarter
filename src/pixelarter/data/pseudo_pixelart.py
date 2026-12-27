@@ -1201,10 +1201,76 @@ def apply_palette_pocket_bleed(
     return out, bleed_mask
 
 
+def compute_thin_silhouette_isthmus_mask(
+    arr: np.ndarray,
+    exterior_bg: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return bool mask of narrow (<=3px) foreground silhouette wedges/isthmuses bordering exterior_bg.
+
+    Protects thin dragon wing tips, horns, fingers, and narrow silhouette necks from
+    false cutout notches ("выемки") caused by overly aggressive bridge-split supervision.
+    """
+    h, w, _ = arr.shape
+    if h < 5 or w < 5:
+        return np.zeros((h, w), dtype=bool)
+    ext_bg = (
+        detect_exterior_background_mask(arr)
+        if exterior_bg is None
+        else np.asarray(exterior_bg, dtype=bool)
+    )
+    fg = ~ext_bg
+    if not np.any(fg) or not np.any(ext_bg):
+        return np.zeros((h, w), dtype=bool)
+
+    pad = np.pad(ext_bg, ((2, 2), (2, 2)), mode="constant", constant_values=False)
+
+    def _shift(dy: int, dx: int) -> np.ndarray:
+        return pad[2 + dy : 2 + dy + h, 2 + dx : 2 + dx + w]
+
+    # Must border exterior_bg (4-connected) or sit 1px inside a thin silhouette tip.
+    touches_bg_4 = _shift(-1, 0) | _shift(1, 0) | _shift(0, -1) | _shift(0, 1)
+    touches_bg_diag = _shift(-1, -1) | _shift(-1, 1) | _shift(1, -1) | _shift(1, 1)
+    near_bg = touches_bg_4 | touches_bg_diag
+
+    # Narrow along at least one of the 4 axes: exterior_bg on BOTH opposite sides within 1..2px.
+    narrow = np.zeros((h, w), dtype=bool)
+    for dy, dx in ((1, 0), (0, 1), (1, 1), (1, -1)):
+        side_pos = _shift(dy, dx) | _shift(2 * dy, 2 * dx)
+        side_neg = _shift(-dy, -dx) | _shift(-2 * dy, -2 * dx)
+        narrow |= side_pos & side_neg
+
+    return fg & near_bg & narrow
+
+
+def _is_thin_silhouette_bridge_blocked(
+    ay: int,
+    ax: int,
+    by: int,
+    bx: int,
+    dy: int,
+    dx: int,
+    gap_len: int,
+    exterior_bg: np.ndarray | None,
+    isthmus_mask: np.ndarray | None,
+) -> bool:
+    if exterior_bg is None or isthmus_mask is None:
+        return False
+    if exterior_bg[ay, ax] or exterior_bg[by, bx]:
+        return True
+    if any(isthmus_mask[ay + dy * s, ax + dx * s] for s in range(1, gap_len + 1)):
+        return True
+    if isthmus_mask[ay, ax] or isthmus_mask[by, bx]:
+        return any(exterior_bg[ay + dy * s, ax + dx * s] for s in range(1, gap_len + 1))
+    return False
+
+
 def _mine_multitone_bridge_candidates(
     arr: np.ndarray,
     orig_same8: np.ndarray,
     locked_1px: np.ndarray,
+    *,
+    exterior_bg: np.ndarray | None = None,
+    isthmus_mask: np.ndarray | None = None,
 ) -> list[tuple[int, int, int, int, int, tuple[int, int]]]:
     """Find opposing multi-tone 1-2px stroke/feature pairs separated by 1..4px smooth gaps.
 
@@ -1259,7 +1325,12 @@ def _mine_multitone_bridge_candidates(
                     hits = hits[::stride]
                 for hy, hx in hits:
                     ay, ax = int(hy) + y_start, int(hx) + x_start
-                    candidates.append((ay, ax, dy, dx, gap_len, (ay + dy * span, ax + dx * span)))
+                    by, bx = ay + dy * span, ax + dx * span
+                    if _is_thin_silhouette_bridge_blocked(
+                        ay, ax, by, bx, dy, dx, gap_len, exterior_bg, isthmus_mask
+                    ):
+                        continue
+                    candidates.append((ay, ax, dy, dx, gap_len, (by, bx)))
     return candidates
 
 
@@ -1309,10 +1380,14 @@ def _paint_false_bridge(
 def apply_false_bridge_split_defect(
     arr: np.ndarray,
     rng: np.random.Generator | None = None,
+    *,
+    filter_thin_silhouette: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Synthetically fuse opposing multi-tone 1-2px features across 1..4px clean gaps.
 
     Teaches Pass-2 to cut false bridges (e.g., monobrow fusions) back open to skin/background.
+    When `filter_thin_silhouette=True` (Stage 12), excludes exterior-bg gaps anchored on thin
+    silhouette wedges/isthmuses so Pass-2 does not learn to bite cutouts into wing tips.
     Returns `(corrupted_u8, bridge_split_mask_bool)`.
     """
     h, w, _ = arr.shape
@@ -1326,7 +1401,17 @@ def apply_false_bridge_split_defect(
     orig_packed = _pack_rgb(arr)
     orig_same8 = _same_8_neighbor_counts(orig_packed)
     locked_1px = orig_same8 == 0
-    candidates = _mine_multitone_bridge_candidates(arr, orig_same8, locked_1px)
+    ext_bg = detect_exterior_background_mask(arr) if filter_thin_silhouette else None
+    isthmus = (
+        compute_thin_silhouette_isthmus_mask(arr, ext_bg) if filter_thin_silhouette else None
+    )
+    candidates = _mine_multitone_bridge_candidates(
+        arr,
+        orig_same8,
+        locked_1px,
+        exterior_bg=ext_bg,
+        isthmus_mask=isthmus,
+    )
     if not candidates:
         return out, empty_mask
 
@@ -1384,3 +1469,129 @@ def apply_pseudo_pixelart_v5_defects_with_masks(
     bleed_mask &= ~locked_1px
     split_mask &= ~locked_1px
     return Image.fromarray(corrupted, mode="RGB"), bleed_mask, split_mask
+
+
+def apply_ramp_to_dither_defect(
+    arr: np.ndarray,
+    rng: np.random.Generator | None = None,
+    *,
+    exterior_bg: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Flatten authentic 2x2 dither regions into banded solid ramps to teach Pass-2 dither recovery.
+
+    Finds real checkerboard / ordered dither zones on the clean GT artwork (excluding
+    `exterior_bg` and isolated 1px details) and collapses 1..3 local windows into flat
+    color bands (alternating or dominant tone), simulating Pass-1 / upscaler dither washout.
+    Returns `(corrupted_u8, dither_restore_mask_bool)`.
+    """
+    h, w, _ = arr.shape
+    empty_mask = np.zeros((h, w), dtype=bool)
+    if h < 6 or w < 6:
+        return arr.copy(), empty_mask
+    if rng is None:
+        rng = np.random.default_rng(random.getrandbits(64))
+
+    orig_packed = _pack_rgb(arr)
+    locked_1px = _same_8_neighbor_counts(orig_packed) == 0
+    ext_bg = (
+        detect_exterior_background_mask(arr)
+        if exterior_bg is None
+        else np.asarray(exterior_bg, dtype=bool)
+    )
+    dither_zone = detect_dither_zones(orig_packed) & (~ext_bg) & (~locked_1px)
+    coords = np.argwhere(dither_zone)
+    if len(coords) < 8:
+        return arr.copy(), empty_mask
+
+    out = arr.copy()
+    restore_mask = np.zeros((h, w), dtype=bool)
+    n_windows = int(rng.integers(1, 4))
+    for _ in range(n_windows):
+        cy, cx = coords[int(rng.integers(0, len(coords)))]
+        rad_y = int(rng.integers(5, 15))
+        rad_x = int(rng.integers(5, 15))
+        y0, y1 = max(0, int(cy) - rad_y), min(h, int(cy) + rad_y + 1)
+        x0, x1 = max(0, int(cx) - rad_x), min(w, int(cx) + rad_x + 1)
+        sub_mask = dither_zone[y0:y1, x0:x1]
+        if int(sub_mask.sum()) < 4:
+            continue
+
+        # Collapse 2x2 checkerboards into flat bands: either pick one parity phase or
+        # replace with a quantized mean of the two alternating tones.
+        mode = float(rng.random())
+        sub_arr = arr[y0:y1, x0:x1]
+        sh, sw, _ = sub_arr.shape
+        if mode < 0.55:
+            # Parity collapse: copy even-parity pixel onto odd-parity neighbor (flat band).
+            phase = int(rng.integers(0, 2))
+            collapsed = sub_arr.copy()
+            if sw >= 2:
+                if phase == 0:
+                    collapsed[:, 1::2] = sub_arr[:, 0 : sw - (sw % 2) : 2]
+                else:
+                    collapsed[:, 0 : sw - (sw % 2) : 2] = sub_arr[:, 1::2]
+            out_sub = out[y0:y1, x0:x1]
+            out_sub[sub_mask] = collapsed[sub_mask]
+        else:
+            # Flat median/mean tone across the dithered window (mushy gradient step).
+            pts = sub_arr[sub_mask]
+            mean_rgb = np.clip(np.rint(pts.mean(axis=0)), 0, 255).astype(np.uint8)
+            out_sub = out[y0:y1, x0:x1]
+            out_sub[sub_mask] = mean_rgb
+        restore_mask[y0:y1, x0:x1] |= sub_mask
+
+    out[locked_1px] = arr[locked_1px]
+    restore_mask &= np.any(out != arr, axis=2) & (~locked_1px)
+    return out, restore_mask
+
+
+def apply_pseudo_pixelart_v6_defects_with_masks(
+    img: Image.Image,
+) -> tuple[Image.Image, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Stage 12 quasi-pixel-art defects with topological isthmus guard & ramp-to-dither recovery.
+
+    Returns `(corrupted_img, bleed_mask, split_mask, dither_mask, isthmus_mask)`.
+    """
+    arr = np.asarray(img.convert("RGB"))
+    h, w, _ = arr.shape
+    locked_1px = _same_8_neighbor_counts(_pack_rgb(arr)) == 0
+    ext_bg = detect_exterior_background_mask(arr)
+    isthmus_mask = compute_thin_silhouette_isthmus_mask(arr, ext_bg)
+
+    bleed_mask = np.zeros((h, w), dtype=bool)
+    split_mask = np.zeros((h, w), dtype=bool)
+    dither_mask = np.zeros((h, w), dtype=bool)
+
+    idx1, fn1 = _pick_from_table(_OPERATORS_V4)
+    corrupted = fn1(arr)
+    if fn1 is apply_background_bleed:
+        bleed_mask |= np.any(corrupted != arr, axis=2)
+
+    if random.random() < 0.50:
+        prev = corrupted
+        _, fn2 = _pick_from_table(_OPERATORS_V4, exclude_idx=idx1)
+        corrupted = fn2(corrupted)
+        if fn2 is apply_background_bleed:
+            bleed_mask |= np.any(corrupted != prev, axis=2)
+
+    if random.random() < 0.38:
+        corrupted, b_mask = apply_palette_pocket_bleed(corrupted)
+        bleed_mask |= b_mask
+
+    if random.random() < 0.30:
+        corrupted, s_mask = apply_false_bridge_split_defect(
+            corrupted, filter_thin_silhouette=True
+        )
+        split_mask |= s_mask
+
+    if random.random() < 0.55:
+        corrupted, d_mask = apply_ramp_to_dither_defect(corrupted, exterior_bg=ext_bg)
+        dither_mask |= d_mask
+
+    if not corrupted.flags.writeable:
+        corrupted = corrupted.copy()
+    corrupted[locked_1px] = arr[locked_1px]
+    bleed_mask &= ~locked_1px
+    split_mask &= ~locked_1px
+    dither_mask &= ~locked_1px
+    return Image.fromarray(corrupted, mode="RGB"), bleed_mask, split_mask, dither_mask, isthmus_mask

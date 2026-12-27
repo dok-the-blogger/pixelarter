@@ -297,16 +297,56 @@ def _parse_feed_caps(raw_caps):
     return parsed
 
 
-def is_strict_auto_candidate(row):
+NATIVE_DITHER_REVIEW_REASONS = frozenset({"mixed_pattern", "dense_dither", "hatching"})
+
+
+def is_native_dither_candidate(row):
+    """Unrated 1x native artwork flagged only for genuine dither/hatching craft."""
+    if row.get("rating") is not None:
+        return False
+    if row.get("native") is not True:
+        return False
+    if int(row.get("scale") or 1) != 1:
+        return False
+    if row.get("admission") not in ("train", "train_by_source"):
+        return False
+    structure = row.get("structure") or {}
+    if structure.get("verdict") != "review":
+        return False
+    if structure.get("reason") not in NATIVE_DITHER_REVIEW_REASONS:
+        return False
+    metrics = row.get("metrics") or {}
+    colors = metrics.get("colors")
+    if colors is not None and int(colors) > 64:
+        return False
+    dither_ratio = metrics.get("dither_ratio")
+    if dither_ratio is not None and float(dither_ratio) < 0.12:
+        return False
+    return True
+
+
+def is_strict_auto_candidate(row, *, allow_native_dither: bool = False):
     """Unrated 1x native artwork passing strict structural screening for training only."""
     if row.get("rating") is not None:
         return False
     if row.get("native") is not True:
         return False
-    structure = row.get("structure") or {}
-    if structure.get("verdict") != "pass":
+    if row.get("admission") not in ("train", "train_by_source"):
         return False
-    return row.get("admission") in ("train", "train_by_source")
+    structure = row.get("structure") or {}
+    if structure.get("verdict") == "pass":
+        return True
+    if allow_native_dither and is_native_dither_candidate(row):
+        return True
+    return False
+
+
+def _selection_mode(row):
+    if row.get("rating") in ("star", "more", "use"):
+        return "manual"
+    if (row.get("structure") or {}).get("verdict") == "review":
+        return "auto_native_dither"
+    return "auto_strict_pass"
 
 
 def _allocate(accepted, author_cap, group_cap, limit, feed_caps=None):
@@ -336,9 +376,7 @@ def _allocate(accepted, author_cap, group_cap, limit, feed_caps=None):
             feeds[feed_key] += 1
         row["decision"] = decision
         if decision in {"train", "unseen"}:
-            row["selection_mode"] = (
-                "manual" if row.get("rating") in ("star", "more", "use") else "auto_strict_pass"
-            )
+            row["selection_mode"] = _selection_mode(row)
         else:
             row.pop("selection_mode", None)
         totals[decision] += 1
@@ -359,6 +397,7 @@ def plan(train, pool, config, guards):
         raise ValueError("Expected positive selection limits")
     feed_caps = _parse_feed_caps(config.get("feed_caps"))
     auto_strict_pass = bool(config.get("auto_strict_pass", False))
+    allow_native_dither = bool(config.get("allow_native_dither", False))
     for row in pool:
         row.pop("decision", None)
         row.pop("selection_mode", None)
@@ -366,7 +405,11 @@ def plan(train, pool, config, guards):
     manual = [r for r in pool if r.get("rating") in ("star", "more", "use")]
     manual.sort(key=lambda r: -RATINGS[r["rating"]])
     if auto_strict_pass:
-        auto = [r for r in pool if is_strict_auto_candidate(r)]
+        auto = [
+            r
+            for r in pool
+            if is_strict_auto_candidate(r, allow_native_dither=allow_native_dither)
+        ]
         auto.sort(key=lambda r: (-float(r.get("priority", 0.0)), r.get("id", "")))
         accepted = manual + auto
     else:

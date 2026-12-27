@@ -98,6 +98,8 @@ def build_model(model_config: ModelConfig) -> nn.Module:
             region_aware_context=getattr(model_config, "region_aware_context", None),
             multiscale_region_context=getattr(model_config, "multiscale_region_context", None),
             exterior_bg_head=getattr(model_config, "exterior_bg_head", None),
+            grid_parity_input=getattr(model_config, "grid_parity_input", None),
+            dither_gate_head=getattr(model_config, "dither_gate_head", None),
             gradient_checkpointing=getattr(model_config, "gradient_checkpointing", None),
         )
     return ResidualCNN(

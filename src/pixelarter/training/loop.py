@@ -929,6 +929,8 @@ def _build_criterion(
         return SelectiveRefinerLoss.v5().to(device), None
     if config.training.loss == "selective_refiner_v6":
         return SelectiveRefinerLoss.v6().to(device), None
+    if config.training.loss == "selective_refiner_v7":
+        return SelectiveRefinerLoss.v7().to(device), None
     return nn.L1Loss() if config.training.loss == "l1" else nn.MSELoss(), None
 
 
@@ -1284,39 +1286,45 @@ def _run_selective_refiner_step(
         if "exterior_bg_mask" in batch
         else None
     )
+    dither_mask = (
+        batch["dither_mask"].to(device, non_blocking=non_blocking)
+        if "dither_mask" in batch
+        else None
+    )
+    isthmus_mask = (
+        batch["isthmus_mask"].to(device, non_blocking=non_blocking)
+        if "isthmus_mask" in batch
+        else None
+    )
     th, tw = targets.shape[-2:]
     _, _, in_h, in_w = f_raw.shape
     in_hs, in_ws = (in_h - th) // 2, (in_w - tw) // 2
 
     optimizer.zero_grad(set_to_none=True)
     want_ext_bg = bool(getattr(model, "uses_exterior_bg_head", False))
+    want_dither_gate = bool(getattr(model, "uses_dither_gate_head", False))
     exterior_bg_logits: torch.Tensor | None = None
+    dither_logits: torch.Tensor | None = None
     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        aux_out = model.forward_train_aux(
+            f_raw,
+            source_rgb=source_rgb,
+            visible_mask=visible_full,
+            polish_strength=1.0,
+            refine_mode=refine_mode,
+            palette=cand_pal,
+            hard_gate=False,
+            return_coarse=True,
+            return_exterior_bg=want_ext_bg,
+            return_dither_gate=want_dither_gate,
+        )
+        composed_rgb, edit_logits, proposed_rgb, coarse_rgb = aux_out[:4]
+        idx = 4
         if want_ext_bg:
-            composed_rgb, edit_logits, proposed_rgb, coarse_rgb, exterior_bg_logits = (
-                model.forward_train_aux(
-                    f_raw,
-                    source_rgb=source_rgb,
-                    visible_mask=visible_full,
-                    polish_strength=1.0,
-                    refine_mode=refine_mode,
-                    palette=cand_pal,
-                    hard_gate=False,
-                    return_coarse=True,
-                    return_exterior_bg=True,
-                )
-            )
-        else:
-            composed_rgb, edit_logits, proposed_rgb, coarse_rgb = model.forward_train_aux(
-                f_raw,
-                source_rgb=source_rgb,
-                visible_mask=visible_full,
-                polish_strength=1.0,
-                refine_mode=refine_mode,
-                palette=cand_pal,
-                hard_gate=False,
-                return_coarse=True,
-            )
+            exterior_bg_logits = aux_out[idx]
+            idx += 1
+        if want_dither_gate:
+            dither_logits = aux_out[idx]
     composed_c = composed_rgb[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
     logits_c = edit_logits[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
     proposed_c = proposed_rgb[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
@@ -1324,6 +1332,11 @@ def _run_selective_refiner_step(
     ext_bg_c = (
         exterior_bg_logits[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
         if exterior_bg_logits is not None
+        else None
+    )
+    dither_logits_c = (
+        dither_logits[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
+        if dither_logits is not None
         else None
     )
     f_raw_c = f_raw[:, :, in_hs : in_hs + th, in_ws : in_ws + tw].float()
@@ -1348,6 +1361,9 @@ def _run_selective_refiner_step(
         bridge_split_mask=bridge_split_mask,
         exterior_bg_logits=ext_bg_c,
         exterior_bg_mask=exterior_bg_mask,
+        dither_mask=dither_mask,
+        isthmus_mask=isthmus_mask,
+        dither_logits=dither_logits_c,
     )
     for k, v in batch_comps.items():
         comp_sums[k] = comp_sums.get(k, 0.0) + v
@@ -1371,6 +1387,8 @@ def _accumulate_selective_exposures(
         ("opening_mask", "patches_with_opening"),
         ("bleed_mask", "patches_with_bleed"),
         ("bridge_split_mask", "patches_with_split"),
+        ("dither_mask", "patches_with_dither"),
+        ("isthmus_mask", "patches_with_isthmus"),
     ):
         if key in batch:
             counters[counter_key] += int((batch[key].flatten(1).sum(1) > 0).sum())
@@ -1404,6 +1422,8 @@ def _run_selective_refiner_epoch(
         "patches_with_arc": 0,
         "patches_with_bleed": 0,
         "patches_with_split": 0,
+        "patches_with_dither": 0,
+        "patches_with_isthmus": 0,
         "sampled_arc_events": 0,
     }
     for i, batch in enumerate(progress_bar):
@@ -1804,13 +1824,19 @@ def _build_selective_teacher_cache(
         "selective_refiner_v4",
         "selective_refiner_v5",
         "selective_refiner_v6",
+        "selective_refiner_v7",
     )
     is_v4 = is_selective and config.training.loss == "selective_refiner_v4"
     is_v5 = is_selective and config.training.loss in (
         "selective_refiner_v5",
         "selective_refiner_v6",
+        "selective_refiner_v7",
     )
-    is_v4_data = is_v5 and config.degradation.profile in ("unified_art_v4", "unified_art_v5")
+    is_v4_data = is_v5 and config.degradation.profile in (
+        "unified_art_v4",
+        "unified_art_v5",
+        "unified_art_v6",
+    )
     return Pass1TeacherCache(
         teacher,
         [],
@@ -1932,12 +1958,17 @@ def _attach_teacher_cache_to_dataset(
         "selective_refiner_v4",
         "selective_refiner_v5",
         "selective_refiner_v6",
+        "selective_refiner_v7",
     )
     is_v5 = is_selective and config.training.loss in (
         "selective_refiner_v5",
         "selective_refiner_v6",
+        "selective_refiner_v7",
     )
-    is_v6 = is_selective and config.training.loss == "selective_refiner_v6"
+    is_v6 = is_selective and config.training.loss in (
+        "selective_refiner_v6",
+        "selective_refiner_v7",
+    )
     if teacher_cache is None and teacher_from is not None:
         teacher, t_win, t_tgt = load_pass1_teacher(
             teacher_from,
@@ -2094,7 +2125,7 @@ def _run_training_epochs(
     ckpt_every_epochs = getattr(config.training, "checkpoint_every_epochs", None)
     refresh_every = (
         TEACHER_V5_REFRESH_EVERY_N_EPOCHS
-        if config.training.loss in ("selective_refiner_v5", "selective_refiner_v6")
+        if config.training.loss in ("selective_refiner_v5", "selective_refiner_v6", "selective_refiner_v7")
         else TEACHER_REFRESH_EVERY_N_EPOCHS
     )
     session_seconds = 0.0
