@@ -339,3 +339,46 @@ def test_stage12_smoke_yaml_matches_train_architecture() -> None:
     assert smoke_cfg.dataset.epoch_length == 320
     assert smoke_cfg.dataloader.batch_size == 16
     assert smoke_cfg.dataloader.num_workers == 0
+
+
+def test_teacher_cache_render_source_v5_returns_9_tuple_with_stage12_masks() -> None:
+    import numpy as np
+
+    from pixelarter.training.teacher_cache import Pass1TeacherCache
+
+    class _StubDegrader:
+        def apply_with_stage12_masks(self, img: Image.Image):
+            h, w = img.height, img.width
+            bleed = np.zeros((h, w), dtype=bool)
+            split = np.zeros((h, w), dtype=bool)
+            dither = np.zeros((h, w), dtype=bool)
+            isthmus = np.zeros((h, w), dtype=bool)
+            dither[2:6, 2:6] = True
+            isthmus[1, 1:5] = True
+            return img, 1.0, False, bleed, split, dither, isthmus
+
+    cache = Pass1TeacherCache.__new__(Pass1TeacherCache)
+    cache.clean_teacher_prob = 0.0
+    cache.degrader = _StubDegrader()
+    cache._rng = np.random.default_rng(123)
+    cache._stroke_stats = {
+        "clean_works": 0,
+        "pure_clean_works": 0,
+        "degraded_works": 0,
+        "smooth_mode_works": 0,
+    }
+    cache._maybe_inject_stroke_gaps = lambda clean, vis, src, **kw: (src, ())
+    cache._maybe_inject_arc_gaps = lambda clean, vis, src, **kw: (src, ())
+    cache._occupied_gap_mask = lambda shape, gaps, arcs: None
+
+    clean_u8 = np.zeros((16, 16, 3), dtype=np.uint8)
+    visible_u8 = np.full((16, 16), 255, dtype=np.uint8)
+    res = cache._render_source_v5(clean_u8, visible_u8, None, None, None)
+    assert len(res) == 9
+    _, _, _, refine_mode, is_clean, bleed_u8, split_u8, dither_u8, isthmus_u8 = res
+    assert refine_mode == 1.0
+    assert is_clean is False
+    assert bleed_u8 is not None and bleed_u8.dtype == np.uint8
+    assert split_u8 is not None and split_u8.dtype == np.uint8
+    assert dither_u8 is not None and dither_u8.dtype == np.uint8 and int(dither_u8.sum()) == 16
+    assert isthmus_u8 is not None and isthmus_u8.dtype == np.uint8 and int(isthmus_u8.sum()) == 4
